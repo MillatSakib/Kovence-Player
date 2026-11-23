@@ -38,6 +38,9 @@ class DuckController(QObject):
         self._during_speech_pct = max(0, min(100, int(during_speech_pct)))
         self._otherwise_pct = max(0, min(100, int(otherwise_pct)))
         self._dub_active = bool(dub_active)
+        if self._dub_active and self._during_speech_pct == 0 and self._otherwise_pct == 0:
+            self._mpv.set_volume(0.0)
+            self._mpv.set_mute(True)
         self._update_target()
 
     def set_user_volume(self, vol: int) -> None:
@@ -56,6 +59,7 @@ class DuckController(QObject):
         self._target_factor = 1.0
         self._current_factor = 1.0
         self._timer.stop()
+        self._mpv.set_mute(False)
         self._apply_current()
 
     def _update_target(self) -> None:
@@ -90,7 +94,15 @@ class DuckController(QObject):
         self._apply_current()
 
     def _apply_current(self) -> None:
-        if self._dub_active and self._target_factor == 0.0 and self._current_factor == 0.0:
-            self._mpv.set_volume(0.0)
-        else:
-            self._mpv.set_volume(self._user_volume * self._current_factor)
+        if self._dub_active:
+            if self._during_speech_pct == 0 and self._otherwise_pct == 0:
+                self._mpv.set_volume(0.0)
+                self._mpv.set_mute(True)
+                return
+            if not self._ducked:
+                target_pct = min(self._otherwise_pct, 10) if self._during_speech_pct == 0 else self._otherwise_pct
+                self._mpv.set_volume(self._user_volume * (target_pct / 100.0))
+            else:
+                self._mpv.set_volume(self._user_volume * (self._during_speech_pct / 100.0))
+            return
+        self._mpv.set_volume(self._user_volume * self._current_factor)

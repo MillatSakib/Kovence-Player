@@ -64,6 +64,7 @@ class CacheManager:
         self.max_bytes = max(10 * 1024 * 1024, int(max_gb * 1024 * 1024 * 1024))
         self._lock = threading.RLock()
         self._db_path = self.cache_dir / "livedub_cache.db"
+        self._conn: sqlite3.Connection | None = None
         self._conn = sqlite3.connect(str(self._db_path), timeout=10.0, check_same_thread=False)
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._init_db()
@@ -73,16 +74,21 @@ class CacheManager:
             self.max_bytes = max(10 * 1024 * 1024, int(max_gb * 1024 * 1024 * 1024))
 
     def _connect(self) -> sqlite3.Connection:
-        # Return the single persistent connection (with conn: commits/rollbacks without closing;
-        # avoids leaking 2 FDs per call since sqlite3.Connection.__exit__ does not close).
+        # Return the single persistent connection. Reconnect if it was closed.
+        if self._conn is None:
+            self._conn = sqlite3.connect(str(self._db_path), timeout=10.0, check_same_thread=False)
+            self._conn.execute("PRAGMA journal_mode=WAL")
         return self._conn
 
     def close(self) -> None:
         with self._lock:
             try:
-                self._conn.close()
+                if self._conn is not None:
+                    self._conn.close()
             except Exception:
                 pass
+            finally:
+                self._conn = None
 
     def _init_db(self) -> None:
         with self._lock, self._connect() as conn:
@@ -201,8 +207,8 @@ class CacheManager:
                 return None
 
             dur = float(row[0]) if row else measure_mp3_duration(path)
-            if dur <= 0.0:
-                # Corrupt entry: delete and force regenerate
+            if dur <= 0.25:
+                # Corrupt entry or micro-clip (e.g. broken G2P single-phoneme pop): delete and force regenerate
                 conn.execute("DELETE FROM tts_index WHERE key = ?", (key,))
                 conn.commit()
                 path.unlink(missing_ok=True)
@@ -219,7 +225,7 @@ class CacheManager:
             return path, dur
 
     def put_tts_clip(self, key: str, path: Path, duration: float) -> None:
-        if not path.exists() or duration <= 0.0:
+        if not path.exists() or duration <= 0.25:
             return
         size = path.stat().st_size
         now = time.time()

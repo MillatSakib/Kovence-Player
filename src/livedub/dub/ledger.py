@@ -1,0 +1,124 @@
+"""Disjoint Interval Ledger for tracking rendered audio intervals and unrendered gaps."""
+
+from __future__ import annotations
+
+import threading
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Interval:
+    start: float
+    end: float
+
+    def length(self) -> float:
+        return max(0.0, self.end - self.start)
+
+
+class CoverageLedger:
+    """
+    Thread-safe Disjoint Interval Ledger.
+    Tracks contiguous intervals of successfully rendered dubbed speech.
+    Automatically merges overlapping/adjacent intervals and computes unrendered gaps.
+    """
+
+    def __init__(self, tolerance: float = 0.5) -> None:
+        self._lock = threading.RLock()
+        self._intervals: list[Interval] = []
+        self._tolerance = tolerance  # intervals within 0.5s are merged
+
+    def add_interval(self, start: float, end: float) -> None:
+        if end <= start:
+            return
+        with self._lock:
+            new_start = max(0.0, float(start))
+            new_end = max(new_start, float(end))
+
+            merged: list[Interval] = []
+            placed = False
+
+            for iv in self._intervals:
+                if placed:
+                    merged.append(iv)
+                elif new_end < (iv.start - self._tolerance):
+                    merged.append(Interval(new_start, new_end))
+                    merged.append(iv)
+                    placed = True
+                elif new_start > (iv.end + self._tolerance):
+                    merged.append(iv)
+                else:
+                    # Overlap or within tolerance -> merge
+                    new_start = min(new_start, iv.start)
+                    new_end = max(new_end, iv.end)
+
+            if not placed:
+                merged.append(Interval(new_start, new_end))
+
+            self._intervals = merged
+
+    def get_covered_intervals(self) -> list[Interval]:
+        with self._lock:
+            return list(self._intervals)
+
+    def get_unrendered_gaps(self, total_duration: float, min_gap_s: float = 1.0) -> list[Interval]:
+        """Compute all gaps in [0, total_duration] not yet covered."""
+        with self._lock:
+            if total_duration <= 0.0:
+                return []
+            if not self._intervals:
+                return [Interval(0.0, total_duration)]
+
+            gaps: list[Interval] = []
+            cursor = 0.0
+
+            for iv in self._intervals:
+                if iv.start > (cursor + min_gap_s):
+                    gaps.append(Interval(cursor, min(iv.start, total_duration)))
+                cursor = max(cursor, iv.end)
+                if cursor >= total_duration:
+                    break
+
+            if cursor < (total_duration - min_gap_s):
+                gaps.append(Interval(cursor, total_duration))
+
+            return gaps
+
+    def next_gap_to_fill(
+        self, current_playhead: float, total_duration: float, min_gap_s: float = 1.0
+    ) -> Interval | None:
+        """
+        Returns the earliest unrendered gap from 0.0 to total_duration
+        so that seeking forward or starting in the middle still backfills
+        the complete video.
+        """
+        with self._lock:
+            gaps = self.get_unrendered_gaps(total_duration, min_gap_s)
+            if not gaps:
+                return None
+            return gaps[0]
+
+    def get_coverage_ratio(self, total_duration: float) -> float:
+        if total_duration <= 0.0:
+            return 1.0
+        with self._lock:
+            covered_s = sum(iv.length() for iv in self._intervals)
+            return min(1.0, covered_s / total_duration)
+
+    def is_fully_covered(self, total_duration: float, tolerance_s: float = 2.0) -> bool:
+        """True if virtually all [0, total_duration] is covered."""
+        if total_duration <= 0.0:
+            return True
+        with self._lock:
+            gaps = self.get_unrendered_gaps(total_duration, min_gap_s=tolerance_s)
+            return len(gaps) == 0
+
+    def is_covered(self, start: float, end: float) -> bool:
+        with self._lock:
+            for iv in self._intervals:
+                if iv.start <= (start + self._tolerance) and iv.end >= (end - self._tolerance):
+                    return True
+            return False
+
+    def clear(self) -> None:
+        with self._lock:
+            self._intervals.clear()

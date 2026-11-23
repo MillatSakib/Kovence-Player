@@ -21,10 +21,11 @@ from .asr import ASREngine
 from .audio_export import dub_audio_sidecar_path, export_dub_opus
 from .audio_extract import compute_file_fingerprint, extract_audio_slice
 from .cache import CacheManager, make_asr_key
+from .ledger import CoverageLedger
 from .sentences import Sentence, Word, compute_window_commit, group_into_sentences
 from .timeline import DubSegment, DubTimeline
 from .translate import CachedTranslator, build_translator
-from .tts import AutoTTSProvider, EdgeTTSProvider
+from .tts import AutoTTSProvider, EdgeTTSProvider, OfflineTTSUnavailableError
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +42,9 @@ class DubPipeline(QObject):
     startup_ready = Signal(int)          # generation id
     dub_script_saved = Signal(str)       # path to saved .dub file
     dub_audio_saved = Signal(str)        # path to saved .dub.opus file
+    tts_engine_changed = Signal(str)     # "mithi" or "edge" — which engine synthesized last clip
+    translation_provider_changed = Signal(str)  # display name of active translation provider
+    offline_tts_warning = Signal(str, bool)  # (reason, is_strict) — emitted once when Mithi v1 Flash falls back to Edge TTS
 
     def __init__(
         self,
@@ -76,6 +80,8 @@ class DubPipeline(QObject):
         self._lang_votes: dict[str, int] = {}
         self._degraded: bool = False
         self._startup_emitted: bool = False
+        self._offline_warned: bool = False  # warn only once per pipeline lifetime
+        self._coverage = CoverageLedger()
 
     @property
     def generation(self) -> int:
@@ -124,6 +130,12 @@ class DubPipeline(QObject):
                 self._timeline.reset(window_start=start_pos)
                 self._detected_src_lang = None
                 self._lang_votes.clear()
+                self._coverage.clear()
+                sidecar = self._dub_sidecar_path(file_path)
+                cached = self._load_dub_sidecar(sidecar, self._cfg.dub.target_language)
+                if cached:
+                    for s in cached:
+                        self._coverage.add_interval(float(s["src_start"]), float(s["src_end"]))
 
         self._asr_thread = threading.Thread(
             target=self._asr_worker,
@@ -151,8 +163,11 @@ class DubPipeline(QObject):
 
     @staticmethod
     def _dub_sidecar_path(file_path: str) -> Path | None:
-        if "://" in file_path:
+        if not file_path:
             return None
+        if "://" in file_path:
+            from .stream import StreamManager
+            return StreamManager.get_sidecar_path(file_path)
         p = Path(file_path)
         if p.exists() and p.is_file():
             return p.with_suffix(".dub")
@@ -213,6 +228,18 @@ class DubPipeline(QObject):
             logger.warning("Failed to save .dub sidecar %s: %s", sidecar, exc)
             return False
 
+    def _effective_tts_concurrency(self) -> int:
+        configured = max(1, self._cfg.tts.concurrency)
+        is_mithi = self._cfg.tts.engine == "mithi" or (
+            self._cfg.tts.engine == "auto"
+            and self._auto_tts._mithi.is_available(self._cfg.dub.target_language)
+        )
+        if is_mithi:
+            # Mithi uses 6 PyTorch CPU threads per worker. Cap offline concurrency
+            # to min(2, configured) to avoid CPU contention across P-cores.
+            return min(2, configured)
+        return configured
+
     def _run_from_sidecar(
         self,
         gen: int,
@@ -261,19 +288,40 @@ class DubPipeline(QObject):
                     self._cfg.tts.volume,
                     engine=self._cfg.tts.engine,
                     lang_code=self._cfg.dub.target_language,
-                    speaker_wav=self._cfg.tts.xtts_speaker_wav,
+                    mithi_voice=self._cfg.tts.mithi_voice,
                 )
                 if self._is_stale(gen, token):
                     return
                 seg.clip_path = clip_path
                 seg.clip_duration = dur
                 seg.status = "ready"
+                self.tts_engine_changed.emit(self._auto_tts.last_engine_used)
+            except OfflineTTSUnavailableError as exc:
+                # Offline TTS (Mithi) selected but unavailable — warn once then fall back to Edge TTS
+                if not self._offline_warned:
+                    self._offline_warned = True
+                    self.offline_tts_warning.emit(str(exc), self._cfg.tts.engine == "mithi")
+                try:
+                    clip_path, dur = self._auto_tts.edge.synthesize_cached(
+                        self._cache, txt,
+                        self._cfg.tts.voice, self._cfg.tts.rate,
+                        self._cfg.tts.pitch, self._cfg.tts.volume,
+                    )
+                    if not self._is_stale(gen, token):
+                        seg.clip_path = clip_path
+                        seg.clip_duration = dur
+                        seg.status = "ready"
+                        self._auto_tts.last_engine_used = "edge"
+                        self.tts_engine_changed.emit("edge")
+                except Exception as edge_exc:
+                    logger.warning("Edge TTS fallback also failed for sidecar seg %d (%s)", seg.id, edge_exc)
+                    seg.status = "failed"
             except Exception as exc:
                 logger.warning("TTS failed for sidecar seg %d (%s)", seg.id, exc)
                 seg.status = "failed"
             self._timeline.notify_segment_updated(seg)
 
-        with ThreadPoolExecutor(max_workers=max(1, self._cfg.tts.concurrency)) as pool:
+        with ThreadPoolExecutor(max_workers=self._effective_tts_concurrency()) as pool:
             if startup_group and not self._is_stale(gen, token):
                 list(pool.map(_synth_one, startup_group))
             if not self._is_stale(gen, token) and not self._startup_emitted:
@@ -292,7 +340,7 @@ class DubPipeline(QObject):
         opus_path = dub_audio_sidecar_path(self._file_path)
         if opus_path is None:
             return
-        all_segs = self._timeline.get_all()
+        all_segs = self._timeline.registry.get_all_ready() or self._timeline.get_all()
         if all_segs and export_dub_opus(
             self._duration,
             all_segs,
@@ -350,9 +398,12 @@ class DubPipeline(QObject):
                     win_len = (
                         float(self._cfg.dub.startup_window_seconds)
                         if first_window
-                        else float(self._cfg.dub.buffer_seconds)
+                        else min(35.0, float(self._cfg.dub.buffer_seconds))
                     )
                     end_t = min(cursor + win_len, range_end)
+                    if not first_window and self._coverage.is_covered(cursor, end_t):
+                        cursor = end_t
+                        continue
                     src_lang_cfg = self._cfg.dub.source_language
                     effective_src = (
                         self._detected_src_lang
@@ -559,23 +610,24 @@ class DubPipeline(QObject):
         # 1. Translate
         self.stage_changed.emit("dub.stage.translate")
         texts = [s.src_text for s in segs]
-        try:
-            translated = translator.translate_batch(texts, src_lang, dst_lang)
-            if self._degraded:
-                self._degraded = False
-                self.network_degraded.emit(False, "")
-        except Exception as exc:
-            logger.warning("Translation failed (%s); entering degraded mode.", exc)
-            self._degraded = True
-            self.network_degraded.emit(True, str(exc))
-            for s in segs:
-                s.status = "failed"
-                self._timeline.notify_segment_updated(s)
-            self._timeline.mark_asr_window_done(next_start, is_last)
-            if is_first_window and not self._startup_emitted:
-                self._startup_emitted = True
-                self.startup_ready.emit(gen)
-            return
+        translated: list[str] = []
+        for attempt in range(4):
+            if self._is_stale(gen, token):
+                return
+            try:
+                translated = translator.translate_batch(texts, src_lang, dst_lang)
+                if self._degraded:
+                    self._degraded = False
+                    self.network_degraded.emit(False, "")
+                self.translation_provider_changed.emit(translator.provider_name)
+                break
+            except Exception as exc:
+                logger.warning("Translation attempt %d/4 failed: %s", attempt + 1, exc)
+                if attempt == 3:
+                    logger.warning("All translation attempts failed; falling back to source text to prevent speech drop")
+                    translated = list(texts)
+                else:
+                    time.sleep(2.0 * (attempt + 1))
 
         if self._is_stale(gen, token):
             return
@@ -605,7 +657,7 @@ class DubPipeline(QObject):
                     self._cfg.tts.volume,
                     engine=self._cfg.tts.engine,
                     lang_code=self._cfg.dub.target_language,
-                    speaker_wav=self._cfg.tts.xtts_speaker_wav,
+                    mithi_voice=self._cfg.tts.mithi_voice,
                 )
                 if self._is_stale(gen, token):
                     return
@@ -615,15 +667,70 @@ class DubPipeline(QObject):
                 if self._degraded:
                     self._degraded = False
                     self.network_degraded.emit(False, "")
+                self.tts_engine_changed.emit(self._auto_tts.last_engine_used)
+            except OfflineTTSUnavailableError as exc:
+                # Offline TTS (Mithi) selected but unavailable — warn once then fall back to Edge TTS
+                if not self._offline_warned:
+                    self._offline_warned = True
+                    self.offline_tts_warning.emit(str(exc), self._cfg.tts.engine == "mithi")
+                try:
+                    clip_path, dur = self._auto_tts.edge.synthesize_cached(
+                        self._cache, txt,
+                        self._cfg.tts.voice, self._cfg.tts.rate,
+                        self._cfg.tts.pitch, self._cfg.tts.volume,
+                    )
+                    if not self._is_stale(gen, token):
+                        seg.clip_path = clip_path
+                        seg.clip_duration = dur
+                        seg.status = "ready"
+                        self._auto_tts.last_engine_used = "edge"
+                        self.tts_engine_changed.emit("edge")
+                        if self._degraded:
+                            self._degraded = False
+                            self.network_degraded.emit(False, "")
+                except Exception as edge_exc:
+                    logger.warning("Edge TTS fallback also failed for seg %d (%s)", seg.id, edge_exc)
+                    seg.status = "failed"
+                    if not self._degraded:
+                        self._degraded = True
+                        self.network_degraded.emit(True, str(edge_exc))
             except Exception as exc:
-                logger.warning("TTS failed for seg %d (%s)", seg.id, exc)
-                seg.status = "failed"
-                if not self._degraded:
-                    self._degraded = True
-                    self.network_degraded.emit(True, str(exc))
+                logger.warning("TTS failed for seg %d (%s), retrying with Edge TTS fallback", seg.id, exc)
+                try:
+                    clip_path, dur = self._auto_tts.edge.synthesize_cached(
+                        self._cache, txt,
+                        self._cfg.tts.voice, self._cfg.tts.rate,
+                        self._cfg.tts.pitch, self._cfg.tts.volume,
+                    )
+                    if not self._is_stale(gen, token):
+                        seg.clip_path = clip_path
+                        seg.clip_duration = dur
+                        seg.status = "ready"
+                        self._auto_tts.last_engine_used = "edge"
+                        self.tts_engine_changed.emit("edge")
+                except Exception as final_exc:
+                    logger.warning("Final TTS fallback failed for seg %d (%s)", seg.id, final_exc)
+                    seg.status = "failed"
+            if seg.status == "ready":
+                self._coverage.add_interval(seg.src_start, seg.src_end)
+                try:
+                    sidecar = self._dub_sidecar_path(self._file_path)
+                    all_ready = self._timeline.registry.get_all_ready()
+                    if sidecar and all_ready:
+                        self._save_dub_sidecar(
+                            sidecar,
+                            self._cfg.dub.target_language,
+                            self._detected_src_lang or self._cfg.dub.source_language,
+                            self._duration,
+                            all_ready,
+                        )
+                    if self._coverage.is_fully_covered(self._duration):
+                        self._maybe_export_dub_audio(gen, token)
+                except Exception as save_exc:
+                    logger.debug("Incremental sidecar save error: %s", save_exc)
             self._timeline.notify_segment_updated(seg)
 
-        with ThreadPoolExecutor(max_workers=max(1, self._cfg.tts.concurrency)) as pool:
+        with ThreadPoolExecutor(max_workers=self._effective_tts_concurrency()) as pool:
             list(pool.map(_synth_one, segs))
 
         if not self._is_stale(gen, token):

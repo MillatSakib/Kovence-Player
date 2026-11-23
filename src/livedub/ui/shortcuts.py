@@ -37,6 +37,7 @@ SHORTCUT_LABELS: dict[str, str] = {
     "audio_delay_down": "Audio Delay -100 ms",
     "audio_delay_up": "Audio Delay +100 ms",
     "toggle_dub": "Toggle Live Dubbing",
+    "replay_sentence": "Replay Current Sentence",
     "dub_offset_down": "Dub Offset -100 ms",
     "dub_offset_up": "Dub Offset +100 ms",
     "dub_settings": "Dubbing Settings",

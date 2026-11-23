@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import subprocess
 import tempfile
@@ -15,12 +16,17 @@ from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..constants import FALLBACK_VOICES, SUPPORTED_LANGUAGES, XTTS_SUPPORTED_LANGUAGES
+from ..constants import FALLBACK_VOICES, MITHI_SUPPORTED_LANGUAGES, SUPPORTED_LANGUAGES
 from ..utils.net import apply_ssl_env_for_windows
 from .audio_extract import find_ffmpeg
 from .cache import CacheManager, make_tts_key, measure_mp3_duration
 
 logger = logging.getLogger(__name__)
+
+
+class OfflineTTSUnavailableError(RuntimeError):
+    """Raised when offline TTS (Mithi) is selected but cannot synthesize (unavailable or crashed).
+    Catching this lets the caller decide whether to warn the user and fall back to Edge TTS."""
 
 # Strip emoji / music symbols while keeping normal punctuation and Unicode letters
 _MUSIC_AND_SYMBOL_RE = re.compile(r"[♪♫♬♩★☆✦✧✨🎤🎧🎵🎶🎬🎭]+")
@@ -198,116 +204,316 @@ class EdgeTTSProvider(TTSProvider):
         return fut.result(timeout=20.0)
 
 
-class XTTSProvider:
-    """Offline Coqui XTTS-v2 provider using downloaded `xtts-v2` model."""
+class MithiProvider:
+    """Offline Mithi v1 Flash TTS provider — 11 Indian languages including native Bengali.
+    Downloads model from HuggingFace on first use and caches locally."""
 
     _lock = threading.Lock()
-    _model = None
+    _model: Any = None
     _loaded_dir: str = ""
 
-    def __init__(self, models_dir: Path) -> None:
-        self._model_dir = Path(models_dir) / "xtts-v2"
+    # Languages natively supported by Mithi v1 Flash
+    SUPPORTED_LANGUAGES = MITHI_SUPPORTED_LANGUAGES
 
-    def is_available(self, lang_code: str) -> bool:
-        base_lang = lang_code.split("-")[0].lower()
-        if base_lang not in XTTS_SUPPORTED_LANGUAGES:
-            return False
-        if not (self._model_dir / "model.pth").exists() or not (self._model_dir / "config.json").exists():
-            return False
-        try:
-            import TTS  # noqa: F401
-            return True
-        except ImportError:
-            return False
+    # Default voice: charvi (female). Can be "satvik" (male).
+    DEFAULT_VOICE = "charvi"
+
+    def __init__(self, models_dir: Path) -> None:
+        self._model_dir = Path(models_dir) / "mithi-v1-flash"
+        self.patch_model_dir(self._model_dir)
+
+    @staticmethod
+    def get_optimal_threads() -> int:
+        """Return optimal PyTorch CPU thread count.
+        On hybrid P-core/E-core CPUs (e.g. Intel 12th-14th Gen) and high-core CPUs,
+        oversubscribing threads across E-cores causes OpenMP barrier latency.
+        The empirical sweet spot for PyTorch audio/transformer CPU inference is 4 to 6 threads."""
+        count = os.cpu_count() or 4
+        if count >= 8:
+            return 6
+        return max(1, min(count, 4))
 
     def _ensure_loaded(self):
+        """Load and cache Mithi model in memory for ultra-fast in-process inference (~0.6s per sentence)."""
         with self._lock:
             d_str = str(self._model_dir)
-            if self._model is not None and self._loaded_dir == d_str:
-                return self._model
+            if MithiProvider._model is not None and MithiProvider._loaded_dir == d_str:
+                return MithiProvider._model
 
-            from TTS.tts.configs.xtts_config import XttsConfig
-            from TTS.tts.models.xtts import Xtts
+            import sys
+            import torch
 
-            cfg = XttsConfig()
-            cfg.load_json(str(self._model_dir / "config.json"))
-            model = Xtts.init_from_config(cfg)
-            model.load_checkpoint(cfg, checkpoint_dir=d_str, eval=True)
-            try:
-                import torch
-                if torch.cuda.is_available():
-                    model.cuda()
-            except Exception:
-                pass
-            XTTSProvider._model = model
-            XTTSProvider._loaded_dir = d_str
+            opt_threads = self.get_optimal_threads()
+            torch.set_num_threads(opt_threads)
+
+            if d_str not in sys.path:
+                sys.path.insert(0, d_str)
+
+            from mithi_tts import Mithi
+            model = Mithi(d_str, device="cpu")
+            MithiProvider._model = model
+            MithiProvider._loaded_dir = d_str
+            logger.info("Mithi v1 Flash loaded in-process with %d CPU threads", opt_threads)
             return model
+
+    @classmethod
+    def patch_model_dir(cls, model_dir: Path) -> None:
+        """Fix upstream G2P result indexing bug in mithi_tts/frontend.py.
+        In misaki<=0.7.4 or any environment where EspeakG2P returns a str,
+        doing _g2p[...](...)[0] took only the first character of each word/phrase,
+        causing all output to become tiny phonetic clicks ('put put')."""
+        frontend_py = Path(model_dir) / "mithi_tts" / "frontend.py"
+        if not frontend_py.exists():
+            return
+        try:
+            content = frontend_py.read_text(encoding="utf-8")
+            buggy_patterns = [
+                'ps = _g2p["hi"](chunk)[0]',
+                'words.append(_g2p["en"](run)[0])',
+                'words.append(_g2p[lang](run)[0])',
+            ]
+            if any(p in content for p in buggy_patterns):
+                logger.info("Patching Mithi frontend.py to fix G2P string indexing bug...")
+                new_content = content
+                if "def _unwrap_g2p_result" not in new_content:
+                    helper = (
+                        "def _unwrap_g2p_result(res):\n"
+                        '    """Safely extract phoneme string from G2P result."""\n'
+                        "    if isinstance(res, (tuple, list)):\n"
+                        "        return res[0]\n"
+                        "    return res\n\n\n"
+                    )
+                    new_content = new_content.replace("def _phonemize_hi(", helper + "def _phonemize_hi(")
+
+                new_content = new_content.replace(
+                    'ps = _g2p["hi"](chunk)[0]',
+                    'ps = _unwrap_g2p_result(_g2p["hi"](chunk))',
+                )
+                new_content = new_content.replace(
+                    'words.append(_g2p["en"](run)[0])',
+                    'words.append(_unwrap_g2p_result(_g2p["en"](run)))',
+                )
+                new_content = new_content.replace(
+                    'words.append(_g2p[lang](run)[0])',
+                    'words.append(_unwrap_g2p_result(_g2p[lang](run)))',
+                )
+                if new_content != content:
+                    frontend_py.write_text(new_content, encoding="utf-8")
+                    logger.info("Successfully patched Mithi frontend.py")
+        except Exception as exc:
+            logger.warning("Could not auto-patch Mithi frontend.py: %s", exc)
+
+    def is_available(self, lang_code: str) -> bool:
+        """Return True if Mithi supports this language, model is downloaded, and torch is installed."""
+        base_lang = lang_code.split("-")[0].lower()
+        if base_lang not in self.SUPPORTED_LANGUAGES:
+            return False
+        return self._model_downloaded() and self._torch_available()
+
+    def unavailable_reason(self, lang_code: str) -> str:
+        """Return a human-readable explanation of why Mithi is unavailable, or '' if available."""
+        base_lang = lang_code.split("-")[0].lower()
+        if base_lang not in self.SUPPORTED_LANGUAGES:
+            return (
+                f"Language '{lang_code}' is not supported by Mithi v1 Flash.\n"
+                f"Supported: {', '.join(sorted(self.SUPPORTED_LANGUAGES))}"
+            )
+        if not self._model_downloaded():
+            return "Mithi v1 Flash model not downloaded. Download from Tools → Model Manager."
+        if not self._torch_available():
+            return (
+                "PyTorch is not installed. Install it with:\n"
+                "  .venv/bin/pip install torch --index-url https://download.pytorch.org/whl/cpu"
+            )
+        return ""
+
+    def _model_downloaded(self) -> bool:
+        """Check that inference.py and mithi_tts package are present."""
+        downloaded = (
+            (self._model_dir / "inference.py").exists()
+            and (self._model_dir / "mithi_tts" / "__init__.py").exists()
+        )
+        if downloaded:
+            self.patch_model_dir(self._model_dir)
+        return downloaded
+
+    @staticmethod
+    def _torch_available() -> bool:
+        """Return True if torch is importable in the current venv."""
+        try:
+            import importlib.util
+            return importlib.util.find_spec("torch") is not None
+        except Exception:
+            return False
 
     def synthesize(
         self,
         text: str,
         lang_code: str,
-        speaker_wav: str,
+        voice: str,
         out_path: Path,
     ) -> float:
+        """Synthesize `text` to `out_path` (MP3). Uses in-process cached model (~0.6s) with subprocess fallback."""
         cleaned = normalize_tts_text(text)
         if not cleaned:
             raise ValueError("Empty text after normalization")
         ffmpeg = find_ffmpeg()
         if not ffmpeg:
-            raise RuntimeError("ffmpeg required to encode XTTS output")
+            raise RuntimeError("ffmpeg required to encode Mithi output")
 
         base_lang = lang_code.split("-")[0].lower()
-        if base_lang == "zh":
-            base_lang = "zh-cn"
+        if base_lang not in self.SUPPORTED_LANGUAGES:
+            raise OfflineTTSUnavailableError(
+                f"Mithi v1 Flash does not support language '{lang_code}'."
+            )
 
-        model = self._ensure_loaded()
+        inference_py = self._model_dir / "inference.py"
+        if not inference_py.exists():
+            raise OfflineTTSUnavailableError(
+                "Mithi v1 Flash not downloaded. Download from Tools → Model Manager."
+            )
+        if not self._torch_available():
+            raise OfflineTTSUnavailableError(
+                "PyTorch not installed. Run:\n"
+                "  .venv/bin/pip install torch --index-url https://download.pytorch.org/whl/cpu"
+            )
+
+        mithi_voice = voice if voice in ("satvik", "charvi") else self.DEFAULT_VOICE
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        fd_wav, wav_str = tempfile.mkstemp(prefix="xtts_", suffix=".wav")
+        tmp_mp3 = out_path.with_suffix(".mp3.part")
+
+        # 1. Fast in-process synthesis using cached model (avoids ~2.3s startup/model load overhead)
+        try:
+            model = self._ensure_loaded()
+            with self._lock:
+                audio = model.synthesize(cleaned, lang=base_lang, voice=mithi_voice)
+
+            # Direct stream into ffmpeg pipe (eliminates disk WAV I/O)
+            proc = subprocess.Popen(
+                [
+                    ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+                    "-f", "f32le", "-ar", "24000", "-ac", "1", "-i", "pipe:0",
+                    "-f", "mp3", "-b:a", "64k", "-y", str(tmp_mp3),
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            _, err = proc.communicate(input=audio.astype("float32").tobytes())
+            if proc.returncode != 0:
+                raise RuntimeError(f"ffmpeg encoding failed: {err.decode('utf-8', 'replace')}")
+
+            dur = measure_mp3_duration(tmp_mp3)
+            if dur <= 0.0:
+                raise RuntimeError("Mithi generated invalid MP3")
+            if dur <= 0.25 and len(cleaned.strip()) > 1:
+                raise OfflineTTSUnavailableError(
+                    f"Mithi generated suspiciously short audio ({dur:.2f}s) for '{cleaned[:30]}'"
+                )
+            tmp_mp3.replace(out_path)
+            return dur
+        except OfflineTTSUnavailableError:
+            raise
+        except Exception as in_proc_exc:
+            logger.warning("In-process Mithi synthesis failed (%s); falling back to subprocess.", in_proc_exc)
+
+        # 2. Subprocess fallback
         import os
+        import sys
+
+        fd_wav, wav_str = tempfile.mkstemp(prefix="mithi_", suffix=".wav")
         os.close(fd_wav)
         wav_path = Path(wav_str)
-        tmp_mp3 = out_path.with_suffix(".mp3.part")
+
+        # Build a clean subprocess environment: venv python only, no Anaconda/Conda leakage
+        venv_dir = Path(sys.executable).parent.parent  # .venv/
+        clean_env = {
+            k: v for k, v in os.environ.items()
+            if k not in {
+                "CONDA_PREFIX", "CONDA_DEFAULT_ENV", "CONDA_EXE", "CONDA_PYTHON_EXE",
+                "CONDA_SHLVL", "_CONDA_SET_MAMBA_ROOT_PREFIX", "MAMBA_ROOT_PREFIX",
+                "PYTHONPATH", "PYTHONHOME",  # will set our own below
+            }
+        }
+        clean_env["PYTHONPATH"] = ""
+        clean_env["VIRTUAL_ENV"] = str(venv_dir)
+        path_parts = os.environ.get("PATH", "").split(os.pathsep)
+        clean_parts = [str(venv_dir / "bin")] + [
+            p for p in path_parts
+            if "anaconda" not in p.lower() and "conda" not in p.lower()
+            and "miniforge" not in p.lower() and "mambaforge" not in p.lower()
+        ]
+        clean_env["PATH"] = os.pathsep.join(dict.fromkeys(clean_parts))  # deduplicate
 
         try:
             with self._lock:
-                if speaker_wav and Path(speaker_wav).exists():
-                    gpt_cond, spk_emb = model.get_conditioning_latents(audio_path=[speaker_wav])
-                else:
-                    # Use built-in default speaker from speakers_xtts.pth if available
-                    speakers_file = self._model_dir / "speakers_xtts.pth"
-                    if speakers_file.exists() and hasattr(model, "speaker_manager") and model.speaker_manager:
-                        first_spk = next(iter(model.speaker_manager.speakers.values()))
-                        gpt_cond = first_spk["gpt_cond_latent"]
-                        spk_emb = first_spk["speaker_embedding"]
-                    else:
-                        raise RuntimeError("XTTS-v2 requires a speaker reference WAV in Settings -> Voice")
-
-                out = model.inference(cleaned, base_lang, gpt_cond, spk_emb)
-                import soundfile as sf
-                sf.write(str(wav_path), out["wav"], 24000)
+                result = subprocess.run(
+                    [
+                        sys.executable,
+                        str(inference_py),
+                        "--lang", base_lang,
+                        "--voice", mithi_voice,
+                        "--text", cleaned,
+                        "--out", str(wav_path),
+                        "--device", "cpu",
+                        "--threads", str(self.get_optimal_threads()),
+                    ],
+                    cwd=str(self._model_dir),
+                    env=clean_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+                if result.returncode != 0:
+                    err = (result.stderr or result.stdout or "").strip()
+                    raise OfflineTTSUnavailableError(
+                        f"Mithi synthesis failed (exit {result.returncode}): {err[:300]}"
+                    )
+                if not wav_path.exists() or wav_path.stat().st_size < 100:
+                    raise OfflineTTSUnavailableError("Mithi produced an empty WAV file.")
 
             subprocess.check_call(
-                [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", str(wav_path), "-b:a", "64k", str(tmp_mp3)],
+                [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+                 "-y", "-i", str(wav_path), "-f", "mp3", "-b:a", "64k", str(tmp_mp3)],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
             dur = measure_mp3_duration(tmp_mp3)
             if dur <= 0.0:
-                raise RuntimeError("XTTS generated invalid MP3")
+                raise RuntimeError("Mithi generated invalid MP3")
+            if dur <= 0.25 and len(cleaned.strip()) > 1:
+                raise OfflineTTSUnavailableError(
+                    f"Mithi generated suspiciously short audio ({dur:.2f}s) for '{cleaned[:30]}'"
+                )
             tmp_mp3.replace(out_path)
             return dur
         finally:
             wav_path.unlink(missing_ok=True)
             tmp_mp3.unlink(missing_ok=True)
 
+    def download(self, models_dir: Path | None = None) -> None:
+        """Download/update Mithi v1 Flash model from HuggingFace Hub."""
+        from huggingface_hub import snapshot_download
+        target = models_dir or self._model_dir
+        target.mkdir(parents=True, exist_ok=True)
+        logger.info("Mithi v1 Flash: downloading from Oomni/mithi-v1-flash → %s", target)
+        snapshot_download(
+            repo_id="Oomni/mithi-v1-flash",
+            local_dir=str(target),
+            ignore_patterns=["*.md", "*.txt", ".gitattributes"],
+        )
+        self.patch_model_dir(target)
+        logger.info("Mithi v1 Flash: download complete.")
+
 
 class AutoTTSProvider:
-    """Uses native offline XTTS-v2 when installed & supported, falling back to Edge TTS."""
+    """Uses offline Mithi v1 Flash when available & language supported, falling back to Edge TTS."""
 
     def __init__(self, edge: EdgeTTSProvider, models_dir: Path) -> None:
         self.edge = edge
-        self.xtts = XTTSProvider(models_dir)
+        self.mithi = MithiProvider(models_dir)
+        self.last_engine_used: str = "edge"  # "mithi" or "edge"
+        self._notified_offline_missing: bool = False  # notify once when offline TTS not ready
 
     def synthesize_cached(
         self,
@@ -319,26 +525,44 @@ class AutoTTSProvider:
         volume: str,
         engine: str = "auto",
         lang_code: str = "bn",
-        speaker_wav: str = "",
+        mithi_voice: str = "charvi",
     ) -> tuple[Path, float]:
         cleaned = normalize_tts_text(text)
         if not cleaned:
             raise ValueError("Empty text after normalization")
 
-        use_xtts = engine in ("auto", "xtts") and self.xtts.is_available(lang_code)
-        if use_xtts:
-            key = make_tts_key(cleaned, f"xtts:{lang_code}:{speaker_wav}", "+0%", "+0Hz", "+0%")
+        use_mithi = engine in ("auto", "mithi") and self.mithi.is_available(lang_code)
+        if use_mithi:
+            key = make_tts_key(cleaned, f"mithi:{lang_code}:{mithi_voice}", "+0%", "+0Hz", "+0%")
             cached = cache.get_tts_clip(key)
             if cached is not None:
+                self.last_engine_used = "mithi"
                 return cached
             out_path = cache.tts_clip_path(key)
             try:
-                dur = self.xtts.synthesize(cleaned, lang_code, speaker_wav, out_path)
+                dur = self.mithi.synthesize(cleaned, lang_code, mithi_voice, out_path)
                 cache.put_tts_clip(key, out_path, dur)
+                self.last_engine_used = "mithi"
                 return out_path, dur
             except Exception as exc:
-                logger.warning("XTTS-v2 failed (%s); falling back to Edge TTS.", exc)
+                # Raise so pipeline can warn user and fall back to Edge TTS
+                raise OfflineTTSUnavailableError(str(exc)) from exc
+        elif engine == "mithi":
+            # Explicitly chose Mithi but it's not ready
+            reason = self.mithi.unavailable_reason(lang_code)
+            raise OfflineTTSUnavailableError(
+                reason or "Mithi v1 Flash is not available. Download the model from Tools → Model Manager."
+            )
+        elif engine == "auto":
+            # auto mode + Mithi not available: notify user once
+            reason = self.mithi.unavailable_reason(lang_code)
+            if reason and not self._notified_offline_missing:
+                self._notified_offline_missing = True
+                raise OfflineTTSUnavailableError(
+                    f"Mithi v1 Flash unavailable — using Edge TTS instead.\nReason: {reason}"
+                )
 
+        self.last_engine_used = "edge"
         return self.edge.synthesize_cached(cache, cleaned, voice, rate, pitch, volume)
 
 

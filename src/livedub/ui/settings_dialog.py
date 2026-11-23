@@ -306,17 +306,21 @@ class SettingsDialog(QDialog):
         form = QFormLayout(w)
 
         self.cmb_tts_engine = QComboBox()
-        self.cmb_tts_engine.addItem("Auto (XTTS-v2 if installed, else Edge TTS)", "auto")
+        self.cmb_tts_engine.addItem("Auto (Mithi if downloaded, else Edge TTS)", "auto")
         self.cmb_tts_engine.addItem("Edge TTS (Online fallback)", "edge")
-        self.cmb_tts_engine.addItem("XTTS-v2 (Offline, requires coqui-tts)", "xtts")
+        self.cmb_tts_engine.addItem("Mithi v1 Flash (Offline, 11 Indian languages)", "mithi")
 
-        self.ed_xtts_wav = QLineEdit()
-        self.ed_xtts_wav.setPlaceholderText("Optional speaker reference .wav for XTTS-v2 voice cloning")
-        btn_wav = QPushButton("Browse…")
-        btn_wav.clicked.connect(self._browse_xtts_wav)
-        wav_row = QHBoxLayout()
-        wav_row.addWidget(self.ed_xtts_wav, 1)
-        wav_row.addWidget(btn_wav)
+        # Mithi v1 Flash voice selector
+        self.cmb_mithi_voice = QComboBox()
+        self.cmb_mithi_voice.addItem("Charvi (Female)", "charvi")
+        self.cmb_mithi_voice.addItem("Satvik (Male)", "satvik")
+        mithi_note = QLabel(
+            "Mithi v1 Flash supports: Bengali, Hindi, English, Gujarati, Kannada, "
+            "Malayalam, Marathi, Odia, Punjabi, Tamil, Telugu. "
+            "Download model from Tools \u2192 Model Manager."
+        )
+        mithi_note.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        mithi_note.setWordWrap(True)
 
         self.cmb_voice = QComboBox()
         self.chk_all_voices = QCheckBox("Show voices for all languages")
@@ -346,7 +350,7 @@ class SettingsDialog(QDialog):
         vol_row.addWidget(self.sld_tts_vol, 1)
         vol_row.addWidget(self.lbl_tts_vol)
 
-        self.ed_preview = QLineEdit("হ্যালো, এটি লাইভ ডাবিং ভয়েস প্রিভিউ।")
+        self.ed_preview = QLineEdit("হ্যালো, এটি লাইভ ডাবিং ভয়েস প্রিভিউ।")
         self.btn_preview = QPushButton(tr("btn.preview"))
         self.btn_preview.clicked.connect(self._on_preview_voice)
         prev_row = QHBoxLayout()
@@ -354,7 +358,8 @@ class SettingsDialog(QDialog):
         prev_row.addWidget(self.btn_preview)
 
         form.addRow("TTS Engine:", self.cmb_tts_engine)
-        form.addRow("XTTS Speaker WAV:", wav_row)
+        form.addRow("Mithi Voice:", self.cmb_mithi_voice)
+        form.addRow("", mithi_note)
         form.addRow("Edge TTS Voice:", self.cmb_voice)
         form.addRow("", self.chk_all_voices)
         form.addRow("Rate:", rate_row)
@@ -362,7 +367,6 @@ class SettingsDialog(QDialog):
         form.addRow("Voice Volume:", vol_row)
         form.addRow("Preview Text:", prev_row)
         self._wrap_tab(w, "Voice")
-
     # --- 6. Model ---
     def _build_model_tab(self) -> None:
         w = QWidget()
@@ -564,7 +568,7 @@ class SettingsDialog(QDialog):
         self.spn_offset_ms.setValue(c.dub.audio_offset_ms)
 
         self.cmb_tts_engine.setCurrentIndex(max(0, self.cmb_tts_engine.findData(c.tts.engine)))
-        self.ed_xtts_wav.setText(c.tts.xtts_speaker_wav)
+        self.cmb_mithi_voice.setCurrentIndex(max(0, self.cmb_mithi_voice.findData(c.tts.mithi_voice)))
         self.chk_all_voices.setChecked(c.tts.show_all_voices)
         self.sld_rate.setValue(_parse_pct_int(c.tts.rate))
         self.sld_pitch.setValue(_parse_pct_int(c.tts.pitch))
@@ -639,7 +643,7 @@ class SettingsDialog(QDialog):
         c.dub.audio_offset_ms = self.spn_offset_ms.value()
 
         c.tts.engine = self.cmb_tts_engine.currentData() or "auto"
-        c.tts.xtts_speaker_wav = self.ed_xtts_wav.text().strip()
+        c.tts.mithi_voice = self.cmb_mithi_voice.currentData() or "charvi"
         if self.cmb_voice.currentData():
             c.tts.voice = self.cmb_voice.currentData()
             c.tts.voice_by_language[c.dub.target_language] = c.tts.voice
@@ -722,11 +726,6 @@ class SettingsDialog(QDialog):
         if idx >= 0:
             self.cmb_voice.setCurrentIndex(idx)
         self.cmb_voice.blockSignals(False)
-
-    def _browse_xtts_wav(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Select Speaker Reference WAV", "", "Audio (*.wav *.mp3)")
-        if path:
-            self.ed_xtts_wav.setText(path)
 
     def _on_preview_voice(self) -> None:
         text = self.ed_preview.text().strip() or "Hello, this is a voice preview."

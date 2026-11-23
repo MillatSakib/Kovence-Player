@@ -41,7 +41,12 @@ cp pyproject.toml requirements.txt README.md "${BUILD_DIR}/opt/${PKG_NAME}/"
 
 echo "[3/5] Bundling self-contained .venv (all Python packages & libraries)..."
 cp -a .venv "${BUILD_DIR}/opt/${PKG_NAME}/.venv"
-find "${BUILD_DIR}/opt/${PKG_NAME}" -name "__pycache__" -type d -exec rm -rf {} +
+# Remove broken symlinks and dangling .so symlinks that cause dpkg/tar to fail
+find "${BUILD_DIR}/opt/${PKG_NAME}/.venv" -type l ! -e -delete 2>/dev/null || true
+# Remove problematic QML stub dirs that contain broken symlinks inside PySide6
+find "${BUILD_DIR}/opt/${PKG_NAME}/.venv" -path "*/PySide6/Qt/qml*" -name "*.so" ! -e -delete 2>/dev/null || true
+find "${BUILD_DIR}/opt/${PKG_NAME}/.venv" -path "*/PySide6/Qt/qml*" -type d -empty -delete 2>/dev/null || true
+find "${BUILD_DIR}/opt/${PKG_NAME}/" -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
 
 # Rewrite any workspace-specific paths inside .venv to /opt/kovence-player/.venv
 OLD_VENV_PATH="${PWD}/.venv"
@@ -83,11 +88,11 @@ Priority: optional
 Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_KB}
 Maintainer: Kovence <support@kovence.com>
-Depends: python3 (>= 3.10), libmpv2 | libmpv1, libxcb-cursor0, fonts-noto-core
+Depends: python3 (>= 3.10), libmpv2 | libmpv1, ffmpeg, libxcb-cursor0, fonts-noto-core
 Provides: video-player
 Description: Kovence Player - Video Player with Offline Whisper & Live Dubbing
  Self-contained desktop media player powered by libmpv, faster-whisper,
- deep-translator / OpenAI-compatible AI, and Edge TTS / XTTS-v2.
+ deep-translator / OpenAI-compatible AI, and Edge TTS / Mithi v1 Flash.
 EOF
 
 cat > "${BUILD_DIR}/DEBIAN/postinst" <<'EOF'

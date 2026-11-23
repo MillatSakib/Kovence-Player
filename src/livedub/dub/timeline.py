@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from .registry import DubSegmentRegistry
+
 try:
     from PySide6.QtCore import QObject, Signal
 except ImportError:  # Allow pure-Python unit tests (e.g. planner) without PySide6
@@ -65,6 +67,7 @@ class DubTimeline(QObject):
         self._asr_until: float = 0.0
         self._next_id: int = 1
         self._finished: bool = False
+        self.registry = DubSegmentRegistry()
 
     @property
     def ready_until(self) -> float:
@@ -91,9 +94,12 @@ class DubTimeline(QObject):
         self.ready_until_changed.emit(self._ready_until)
 
     def clear_from(self, position: float) -> None:
-        """Discard segments starting at or after `position` (used on re-anchor)."""
+        """Discard unready segments starting at or after `position` (preserves ready clips)."""
         with self._lock:
-            self._segments = [s for s in self._segments if s.src_start < position]
+            self._segments = [
+                s for s in self._segments
+                if s.src_start < position or (s.status == "ready" and s.clip_path is not None)
+            ]
             self._finished = False
             self._recompute_ready_until_locked()
             ru = self._ready_until
@@ -109,6 +115,7 @@ class DubTimeline(QObject):
         with self._lock:
             self._segments.extend(segments)
             self._segments.sort(key=lambda s: s.src_start)
+            self.registry.register_many(segments)
             self._recompute_ready_until_locked()
             ru = self._ready_until
         if segments:
@@ -126,29 +133,53 @@ class DubTimeline(QObject):
 
     def notify_segment_updated(self, seg: DubSegment) -> None:
         with self._lock:
+            self.registry.register(seg)
             self._recompute_ready_until_locked()
             ru = self._ready_until
         self.segments_ready.emit([seg])
         self.ready_until_changed.emit(ru)
 
     def _recompute_ready_until_locked(self) -> None:
-        """Contiguous region from window_start where all segments are ready or failed."""
+        """Contiguous region from window_start where all segments are ready."""
         ru = self._window_start
         all_done = True
         for seg in self._segments:
             if seg.src_end <= self._window_start:
                 continue
-            if seg.status in ("ready", "failed"):
+            if seg.status == "ready":
                 if seg.src_end > ru:
                     ru = seg.src_end
             else:
                 all_done = False
-                # Cannot advance past the first pending/translated segment
-                ru = min(ru, seg.src_start) if ru > seg.src_start else ru
+                # Playback cannot advance past an unready segment's start
+                ru = min(ru, seg.src_start) if ru > self._window_start else seg.src_start
                 break
         if all_done and self._asr_until > ru:
             ru = self._asr_until
         self._ready_until = max(self._window_start, ru)
+
+    def barrier_position(self) -> float:
+        """
+        Hard synchronization boundary. Video playback MUST NOT cross this position.
+        Barrier = min(asr_transcribed_until, first_unready_speech_start).
+        """
+        with self._lock:
+            if self._finished:
+                for seg in self._segments:
+                    if seg.src_end <= self._window_start:
+                        continue
+                    if seg.status != "ready":
+                        return seg.src_start
+                return float("inf")
+
+            barrier = self._asr_until
+            for seg in self._segments:
+                if seg.src_end <= self._window_start:
+                    continue
+                if seg.status != "ready":
+                    barrier = min(barrier, seg.src_start)
+                    break
+            return max(self._window_start, barrier)
 
     def get_all(self) -> list[DubSegment]:
         with self._lock:

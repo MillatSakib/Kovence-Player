@@ -43,6 +43,7 @@ class MpvBackend(QObject):
         self._duration: float = 0.0
         self._time_pos: float = 0.0
         self._paused: bool = True
+        self._eof_reached: bool = False
 
         self._mpv = self._create_mpv()
         self._setup_observers()
@@ -132,6 +133,7 @@ class MpvBackend(QObject):
 
         @self._mpv.property_observer("eof-reached")
         def _on_eof(_name, val):
+            self._eof_reached = bool(val)
             if val:
                 self.eof_reached.emit()
 
@@ -176,6 +178,10 @@ class MpvBackend(QObject):
             return self._paused
 
     @property
+    def is_eof(self) -> bool:
+        return self._eof_reached
+
+    @property
     def speed(self) -> float:
         try:
             return float(self._mpv.speed or 1.0)
@@ -186,6 +192,7 @@ class MpvBackend(QObject):
         self._ensure_alive()
         self._ab_a = None
         self._ab_b = None
+        self._eof_reached = False
         try:
             self._mpv.ab_loop_a = "no"
             self._mpv.ab_loop_b = "no"
@@ -200,6 +207,7 @@ class MpvBackend(QObject):
     def play(self) -> None:
         try:
             self._ensure_alive()
+            self._eof_reached = False
             self._mpv.pause = False
         except Exception as exc:
             logger.debug("play error: %s", exc)
@@ -226,6 +234,7 @@ class MpvBackend(QObject):
             logger.debug("stop error: %s", exc)
 
     def seek(self, position_s: float, relative: bool = False) -> None:
+        self._eof_reached = False
         mode = "relative" if relative else "absolute"
         try:
             self._mpv.seek(float(position_s), reference=mode)

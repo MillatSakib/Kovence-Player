@@ -11,12 +11,16 @@ from pathlib import Path
 import numpy as np
 
 from ..utils.cancel import CancellationToken
+from .stream import StreamManager
 
 logger = logging.getLogger(__name__)
 
 
 def find_ffmpeg() -> str | None:
-    """Locate ffmpeg via imageio-ffmpeg first, then system PATH."""
+    """Locate ffmpeg: system PATH first (most reliable), then imageio-ffmpeg bundle."""
+    sys_ff = shutil.which("ffmpeg")
+    if sys_ff:
+        return sys_ff
     try:
         import imageio_ffmpeg
         exe = imageio_ffmpeg.get_ffmpeg_exe()
@@ -24,14 +28,17 @@ def find_ffmpeg() -> str | None:
             return exe
     except Exception:
         pass
-    return shutil.which("ffmpeg")
+    return None
 
 
 def compute_file_fingerprint(file_path: str) -> str:
     """
     Compute `sha1(size + mtime + first 1 MB + last 1 MB)` for local files,
-    or `sha1(url)` for network streams.
+    or stream id for network streams.
     """
+    if StreamManager.is_stream_url(file_path):
+        return StreamManager.get_stream_id(file_path)
+
     p = Path(file_path)
     if not p.exists() or not p.is_file():
         return hashlib.sha1(file_path.encode("utf-8", errors="ignore")).hexdigest()
@@ -73,6 +80,9 @@ def extract_audio_slice(
     duration_s = max(0.1, float(duration_s))
     track_idx = max(0, int(audio_track_index))
 
+    if StreamManager.is_stream_url(file_path):
+        file_path = StreamManager.resolve_audio_source(file_path)
+
     cmd = [
         ffmpeg,
         "-nostdin",
@@ -80,6 +90,10 @@ def extract_audio_slice(
         "-loglevel", "error",
         "-ss", f"{start_s:.3f}",
         "-t", f"{duration_s:.3f}",
+    ]
+    if file_path.startswith(("http://", "https://")):
+        cmd.extend(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"])
+    cmd.extend([
         "-i", file_path,
         "-map", f"0:a:{track_idx}",
         "-vn",
@@ -87,7 +101,7 @@ def extract_audio_slice(
         "-ar", "16000",
         "-f", "f32le",
         "-",
-    ]
+    ])
 
     creationflags = 0
     if hasattr(subprocess, "CREATE_NO_WINDOW"):

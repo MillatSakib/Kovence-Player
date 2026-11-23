@@ -44,6 +44,7 @@ def test_ai_batch_sends_all_sentences_once_and_parses_json():
         )
         assert mock_post.call_count == 1
         sent_payload = mock_post.call_args.kwargs["json"]
+        assert sent_payload.get("max_tokens") == 4096
         sys_msg = sent_payload["messages"][0]["content"]
         assert "CSE" in sys_msg
         assert "এন্ড টু এন্ড" in sys_msg
@@ -51,6 +52,30 @@ def test_ai_batch_sends_all_sentences_once_and_parses_json():
         assert "{src}" not in sys_msg
         assert "Bengali" in sys_msg
         assert res == ["এটি একটি end to end pipeline.", "এখন আমরা API deploy করবো।"]
+
+
+def test_ai_batch_chunks_large_inputs():
+    prov = AITranslatorProvider(
+        ai_provider="groq",
+        base_url="https://api.groq.com/openai/v1",
+        model="llama-3.3-70b-versatile",
+        api_key="test-key",
+    )
+    # 12 sentences should split into 3 chunks (5, 5, 2)
+    fake_resp = MagicMock()
+    fake_resp.raise_for_status.return_value = None
+    fake_resp.json.side_effect = [
+        {"choices": [{"message": {"content": '{"translations": ["১", "২", "৩", "৪", "৫"]}'}}]},
+        {"choices": [{"message": {"content": '{"translations": ["৬", "৭", "৮", "৯", "১০"]}'}}]},
+        {"choices": [{"message": {"content": '{"translations": ["১১", "১২"]}'}}]},
+    ]
+    with patch.object(prov._session, "post", return_value=fake_resp) as mock_post:
+        inputs = [f"Sentence {i}" for i in range(1, 13)]
+        res = prov.translate(inputs, "en", "bn")
+        assert len(res) == 12
+        assert res[0] == "১"
+        assert res[11] == "১২"
+        assert mock_post.call_count == 3
 
 
 def test_ai_error_falls_back_to_google():

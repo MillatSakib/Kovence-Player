@@ -6,14 +6,16 @@ import base64
 import logging
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, Qt, QTimer
+from PySide6.QtCore import QByteArray, QCoreApplication, QEvent, QObject, Qt, QTimer
 from PySide6.QtGui import QAction, QCloseEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
     QHBoxLayout,
+    QLabel,
     QMainWindow,
     QMenu,
+    QMessageBox,
     QSplitter,
     QStatusBar,
     QVBoxLayout,
@@ -127,6 +129,19 @@ class MainWindow(QMainWindow):
         self.status_bar = QStatusBar(self)
         self.setStatusBar(self.status_bar)
 
+        # Permanent badges: translation provider + TTS engine (right-aligned in status bar)
+        self._translate_badge = QLabel("🌐 Translation: —")
+        self._translate_badge.setStyleSheet(
+            "QLabel { padding: 0 8px; font-size: 11px; color: #aaaaaa; }"
+        )
+        self.status_bar.addPermanentWidget(self._translate_badge)
+
+        self._tts_badge = QLabel("🎙️ TTS: —")
+        self._tts_badge.setStyleSheet(
+            "QLabel { padding: 0 8px; font-size: 11px; color: #aaaaaa; }"
+        )
+        self.status_bar.addPermanentWidget(self._tts_badge)
+
         # Initialize mpv backends
         self.mpv = MpvBackend(
             wid=self.video_widget.get_wid(),
@@ -178,6 +193,9 @@ class MainWindow(QMainWindow):
         self._connect_signals()
         self._bind_shortcuts()
         self._restore_geometry()
+        app_inst = QCoreApplication.instance()
+        if app_inst:
+            app_inst.installEventFilter(self)
 
         # Pre-load Whisper model in background at app start if dubbing is enabled (§6.2.3)
         if self.cfg.dub.enabled and self.model_manager.is_installed(self.cfg.model.id, self.cfg.model.dir):
@@ -365,6 +383,7 @@ class MainWindow(QMainWindow):
         self.sync.toast_requested.connect(lambda key: self.video_widget.show_toast(tr(key)))
         self.sync.buffering_changed.connect(self._on_buffering_changed)
         self.sync.status_message.connect(self.status_bar.showMessage)
+        self.sync.eof_completed.connect(self._on_dub_eof_completed)
 
         self.pipeline.stage_changed.connect(self._on_pipeline_stage)
         self.pipeline.dub_script_saved.connect(
@@ -376,6 +395,9 @@ class MainWindow(QMainWindow):
         self.pipeline.same_language_detected.connect(
             lambda lang: self.video_widget.show_toast(tr("dub.same_language", lang=lang))
         )
+        self.pipeline.tts_engine_changed.connect(self._on_tts_engine_changed)
+        self.pipeline.translation_provider_changed.connect(self._on_translation_provider_changed)
+        self.pipeline.offline_tts_warning.connect(self._on_offline_tts_warning)
         self.timeline.ready_until_changed.connect(self._on_ready_until_changed)
 
     def _bind_shortcuts(self) -> None:
@@ -419,6 +441,7 @@ class MainWindow(QMainWindow):
             "audio_delay_down": lambda: self.adjust_audio_delay(-0.1),
             "audio_delay_up": lambda: self.adjust_audio_delay(0.1),
             "toggle_dub": self.action_toggle_dub,
+            "replay_sentence": self.action_replay_sentence,
             "dub_offset_down": lambda: self.adjust_dub_offset(-100),
             "dub_offset_up": lambda: self.adjust_dub_offset(100),
             "dub_settings": lambda: self.open_settings(tab=2),
@@ -473,6 +496,8 @@ class MainWindow(QMainWindow):
 
         if dub_on:
             self.video_widget.loading_overlay.show_stage("dub.stage.model")
+            self.mpv.set_mute(True)
+            self.mpv.set_volume(0.0)
             self.mpv.load(source, start_paused=True, start_pos=start_pos)
         else:
             self.video_widget.loading_overlay.hide_overlay()
@@ -483,16 +508,26 @@ class MainWindow(QMainWindow):
 
     def _on_file_loaded(self) -> None:
         self._rebuild_track_menus()
+        if self.mpv.media_title:
+            self.setWindowTitle(f"{self.mpv.media_title} — {APP_NAME}")
+
         if not self._dub_starting_for_file:
             return
         self._dub_starting_for_file = False
 
         atracks = self.mpv.get_audio_tracks()
         if not atracks:
+            if "://" in (self._current_source or "") and not getattr(self, "_stream_probe_retried", False):
+                self._stream_probe_retried = True
+                self._dub_starting_for_file = True
+                QTimer.singleShot(400, self._on_file_loaded)
+                return
+            self._stream_probe_retried = False
             self.video_widget.loading_overlay.hide_overlay()
             self.video_widget.show_toast(tr("dub.no_audio_track"))
             self.mpv.play()
             return
+        self._stream_probe_retried = False
 
         dur = self.mpv.duration or self._current_duration
         if dur <= 0:
@@ -602,6 +637,8 @@ class MainWindow(QMainWindow):
 
     def seek_relative(self, delta: float) -> None:
         self.seek_to(self.mpv.time_pos + delta)
+        sign = "+" if delta > 0 else ""
+        self.video_widget.show_osd(f"⏩ {sign}{delta:.0f}s" if delta > 0 else f"⏪ {delta:.0f}s", 800)
 
     def set_volume(self, vol: int) -> None:
         vol = max(0, min(130, int(vol)))
@@ -611,19 +648,52 @@ class MainWindow(QMainWindow):
 
     def adjust_volume(self, delta: int) -> None:
         self.set_volume(self.cfg.player.volume + delta)
-        self.video_widget.show_toast(f"Volume: {self.cfg.player.volume}%", 1200)
+        self.video_widget.show_osd(f"🔊 {self.cfg.player.volume}%", 800)
 
     def action_toggle_mute(self) -> None:
         muted = not self.control_bar._muted
         self.control_bar.set_muted(muted)
         self.sync.set_user_mute(muted)
+        if muted:
+            self.video_widget.show_osd("🔇 Muted", 800)
+        else:
+            self.video_widget.show_osd(f"🔊 {self.cfg.player.volume}%", 800)
 
     def set_playback_speed(self, speed: float) -> None:
         spd = round(max(0.25, min(4.0, speed)), 2)
         self.mpv.set_speed(spd)
         self.control_bar.set_speed(spd)
         self.sync.handle_user_speed_change(spd)
-        self.video_widget.show_toast(f"Speed: {spd:.2g}×", 1200)
+        self.video_widget.show_osd(f"⚡ {spd:.2g}×", 800)
+
+    def action_replay_sentence(self) -> None:
+        pos = self.mpv.time_pos
+        target_pos: float | None = None
+        if self.sync.is_active:
+            if self.sync._active_seg is not None:
+                target_pos = self.sync._active_seg.src_start
+            else:
+                active_seg = self.timeline.get_segment_at(pos)
+                if active_seg is not None:
+                    target_pos = active_seg.src_start
+                else:
+                    span = self.timeline.get_active_speech_span(pos, pad=0.3)
+                    if span is not None:
+                        target_pos = span.src_start
+                    else:
+                        all_segs = self.timeline.get_all()
+                        for s in reversed(all_segs):
+                            if s.src_start <= pos <= s.src_end + 0.5:
+                                target_pos = s.src_start
+                                break
+                            if s.src_end <= pos:
+                                target_pos = s.src_start
+                                break
+        if target_pos is not None:
+            self.seek_to(target_pos)
+        else:
+            self.seek_relative(-5.0)
+        self.video_widget.show_osd("↺ Replay Sentence", 800)
 
     def action_ab_loop(self) -> None:
         self.video_widget.show_toast(self.mpv.cycle_ab_loop(), 2000)
@@ -779,7 +849,10 @@ class MainWindow(QMainWindow):
             self.menuBar().hide()
             self.status_bar.hide()
             self.showFullScreen()
-            self._autohide_timer.start(self.cfg.player.controls_autohide_s * 1000)
+            self.control_bar.show()
+            self.unsetCursor()
+            self.video_widget.unsetCursor()
+            self._autohide_timer.start(int(max(1, getattr(self.cfg.player, "controls_autohide_s", 2)) * 1000))
 
     def _exit_fullscreen(self) -> None:
         if self.isFullScreen():
@@ -788,18 +861,36 @@ class MainWindow(QMainWindow):
             self.menuBar().show()
             self.status_bar.show()
             self.control_bar.show()
+            self.unsetCursor()
             self.video_widget.unsetCursor()
 
     def _hide_controls_in_fullscreen(self) -> None:
         if self.isFullScreen():
             self.control_bar.hide()
+            self.setCursor(Qt.CursorShape.BlankCursor)
             self.video_widget.setCursor(Qt.CursorShape.BlankCursor)
 
-    def _on_video_mouse_move(self) -> None:
+    def _on_fullscreen_user_activity(self) -> None:
         if self.isFullScreen():
-            self.control_bar.show()
+            if not self.control_bar.isVisible():
+                self.control_bar.show()
+            self.unsetCursor()
             self.video_widget.unsetCursor()
-            self._autohide_timer.start(self.cfg.player.controls_autohide_s * 1000)
+            self._autohide_timer.start(int(max(1, getattr(self.cfg.player, "controls_autohide_s", 2)) * 1000))
+
+    def _on_video_mouse_move(self) -> None:
+        self._on_fullscreen_user_activity()
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if self.isFullScreen():
+            if event.type() in (
+                QEvent.Type.MouseMove,
+                QEvent.Type.MouseButtonPress,
+                QEvent.Type.MouseButtonRelease,
+                QEvent.Type.Wheel,
+            ):
+                self._on_fullscreen_user_activity()
+        return super().eventFilter(watched, event)
 
     def action_toggle_playlist(self) -> None:
         vis = not self.playlist_panel.isVisible()
@@ -900,8 +991,9 @@ class MainWindow(QMainWindow):
         self.control_bar.set_duration(dur)
 
     def _on_pause_changed(self, paused: bool) -> None:
-        if paused and self.sync.is_active and self.sync.is_internal_pause():
-            # Video pause was triggered internally by SyncController (startup/hold/buffering);
+        if paused and self.sync.is_active and (self.sync.is_internal_pause() or self.mpv.is_eof):
+            # Video pause was triggered internally by SyncController (startup/hold/buffering)
+            # or at video EOF while dubbed audio is still finishing;
             # never treat it as a user pause (which would pause dub audio and deadlock!).
             return
         self.control_bar.set_paused(paused)
@@ -910,6 +1002,12 @@ class MainWindow(QMainWindow):
     def _on_eof(self) -> None:
         if self.sync.handle_eof():
             return
+        self._finish_eof_actions()
+
+    def _on_dub_eof_completed(self) -> None:
+        self._finish_eof_actions()
+
+    def _finish_eof_actions(self) -> None:
         if self._current_source and self.cfg.player.resume_position:
             self.resume_store.set(self._current_source, 0.0)
         if self.cfg.player.autoplay_next:
@@ -918,13 +1016,10 @@ class MainWindow(QMainWindow):
                 self._load_media(nxt)
 
     def action_toggle_play_pause(self) -> None:
-        if self.sync.is_active and self.sync.is_internal_pause():
-            if self.sync._user_paused:
-                self.sync.handle_user_pause(False)
-                self.control_bar.set_paused(False)
-            else:
-                self.sync.handle_user_pause(True)
-                self.control_bar.set_paused(True)
+        if self.sync.is_active and self.sync.is_waiting_for_chunk():
+            self.video_widget.show_toast(tr("dub.waiting_for_chunk"))
+            return
+        if self.sync.is_active and (self.sync.is_internal_pause() or self.mpv.is_eof):
             return
         self.mpv.toggle_pause()
 
@@ -939,6 +1034,67 @@ class MainWindow(QMainWindow):
             self.setWindowTitle(f"{title_base} [{label}] — {APP_NAME}")
         self.status_bar.showMessage(f"Dubbing: {label}")
 
+    def _on_tts_engine_changed(self, engine: str) -> None:
+        if engine == "mithi":
+            self._tts_badge.setText("🎙️ TTS: Mithi v1 Flash (offline)")
+            self._tts_badge.setStyleSheet(
+                "QLabel { padding: 0 8px; font-size: 11px; color: #4fc3f7; }"
+            )
+        else:
+            self._tts_badge.setText("🎙️ TTS: Edge TTS (online)")
+            self._tts_badge.setStyleSheet(
+                "QLabel { padding: 0 8px; font-size: 11px; color: #aaaaaa; }"
+            )
+
+    def _on_translation_provider_changed(self, provider_id: str) -> None:
+        _DISPLAY = {
+            "google": "Google Translate",
+            "mymemory": "MyMemory",
+            "libretranslate": "LibreTranslate",
+        }
+        if provider_id.startswith("ai:"):
+            # e.g. "ai:openai:gpt-4o-mini" → "AI (gpt-4o-mini)"
+            parts = provider_id.split(":", 2)
+            model = parts[2] if len(parts) > 2 else "AI"
+            label = f"AI ({model})"
+            self._translate_badge.setText(f"🌐 Translation: {label}")
+            self._translate_badge.setStyleSheet(
+                "QLabel { padding: 0 8px; font-size: 11px; color: #81c784; }"
+            )
+        else:
+            label = _DISPLAY.get(provider_id, provider_id)
+            self._translate_badge.setText(f"🌐 Translation: {label}")
+            self._translate_badge.setStyleSheet(
+                "QLabel { padding: 0 8px; font-size: 11px; color: #aaaaaa; }"
+            )
+
+    def _on_offline_tts_warning(self, reason: str) -> None:
+        """Show a one-time warning when Mithi v1 Flash falls back to Edge TTS."""
+        is_strict = self.cfg.tts.engine == "mithi"
+        # Always update status bar
+        self.status_bar.showMessage(f"⚠️ Mithi TTS unavailable — using Edge TTS. {reason[:80]}", 10000)
+        if is_strict:
+            # Strict (mithi) mode: show a dialog so user knows why their choice wasn't honoured
+            dlg = QMessageBox(self)
+            dlg.setWindowTitle("Mithi TTS Unavailable")
+            dlg.setIcon(QMessageBox.Icon.Warning)
+            dlg.setText(
+                "<b>Mithi v1 Flash could not generate audio</b> — automatically switched to Edge TTS for this session."
+            )
+            dlg.setInformativeText(
+                f"<b>Reason:</b> {reason}<br><br>"
+                "To use Mithi v1 Flash:<br>"
+                "• Download the <b>Mithi v1 Flash</b> model from <b>Tools → Model Manager</b><br>"
+                "• Select voice (Charvi/Satvik) in <b>Settings → Voice</b><br>"
+                "• Restart dubbing after downloading"
+            )
+            dlg.setStandardButtons(QMessageBox.StandardButton.Ok)
+            dlg.setModal(False)  # non-blocking — video keeps playing
+            dlg.show()
+        else:
+            # Auto mode: a toast is enough
+            self.video_widget.show_toast("⚠️ Mithi TTS unavailable → Edge TTS", 5000)
+
     def _on_dub_state_changed(self, st: str) -> None:
         self.control_bar.dub_chip.set_state(st)
         if st in ("ready", "off", "degraded", "error", "buffering"):
@@ -946,6 +1102,15 @@ class MainWindow(QMainWindow):
             if st == "off" and self._current_source:
                 title_base = Path(self._current_source).name if "://" not in self._current_source else self._current_source
                 self.setWindowTitle(f"{title_base} — {APP_NAME}")
+            if st == "off":
+                self._tts_badge.setText("🎙️ TTS: —")
+                self._tts_badge.setStyleSheet(
+                    "QLabel { padding: 0 8px; font-size: 11px; color: #aaaaaa; }"
+                )
+                self._translate_badge.setText("🌐 Translation: —")
+                self._translate_badge.setStyleSheet(
+                    "QLabel { padding: 0 8px; font-size: 11px; color: #aaaaaa; }"
+                )
         self._on_ready_until_changed(self.timeline.ready_until)
 
     def _on_buffering_changed(self, buffering: bool) -> None:

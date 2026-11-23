@@ -53,6 +53,7 @@ DEFAULT_SHORTCUTS: dict[str, str] = {
     "audio_delay_down": "Ctrl+Z",
     "audio_delay_up": "Ctrl+X",
     "toggle_dub": "D",
+    "replay_sentence": "R",
     "dub_offset_down": "Ctrl+[",
     "dub_offset_up": "Ctrl+]",
     "dub_settings": "Shift+D",
@@ -128,15 +129,15 @@ class DubConfig:
 
 @dataclass
 class TTSConfig:
-    engine: str = "auto"  # auto (xtts if installed & supported, else edge) | edge | xtts
-    voice: str = "bn-BD-NabanitaNeural"
+    engine: str = "auto"  # auto (mithi if downloaded & supported, else edge) | edge | mithi
+    voice: str = "bn-BD-NabanitaNeural"  # Edge TTS voice
     voice_by_language: dict[str, str] = field(default_factory=dict)
     rate: str = "+0%"
     pitch: str = "+0Hz"
     volume: str = "+0%"
     show_all_voices: bool = False
     concurrency: int = 3
-    xtts_speaker_wav: str = ""
+    mithi_voice: str = "charvi"  # Mithi v1 Flash voice: "charvi" (female) or "satvik" (male)
 
 
 @dataclass
@@ -193,7 +194,7 @@ class PlayerConfig:
     shuffle: bool = False
     seek_short: int = 5
     seek_long: int = 30
-    controls_autohide_s: int = 3
+    controls_autohide_s: int = 2
     screenshot_dir: str = ""
     recent_max: int = 10
     audio_device: str = "auto"
@@ -256,15 +257,15 @@ def validate_and_clamp(cfg: AppConfig) -> AppConfig:
     d.privacy_acknowledged = _as_bool(d.privacy_acknowledged, False)
 
     t = cfg.tts
-    t.engine = _as_choice(t.engine, "auto", ("auto", "edge", "xtts"))
+    t.engine = _as_choice(t.engine, "auto", ("auto", "edge", "mithi"))
     if not isinstance(t.voice, str) or not t.voice.strip():
         t.voice = "bn-BD-NabanitaNeural"
     if not isinstance(t.voice_by_language, dict):
         t.voice_by_language = {}
     t.show_all_voices = _as_bool(t.show_all_voices, False)
     t.concurrency = _as_int(t.concurrency, 3, 1, 8)
-    if not isinstance(t.xtts_speaker_wav, str):
-        t.xtts_speaker_wav = ""
+    if not isinstance(t.mithi_voice, str) or t.mithi_voice not in ("charvi", "satvik"):
+        t.mithi_voice = "charvi"
     for attr, default in (("rate", "+0%"), ("pitch", "+0Hz"), ("volume", "+0%")):
         v = getattr(t, attr)
         if not isinstance(v, str) or not v.strip():

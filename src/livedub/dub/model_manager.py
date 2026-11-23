@@ -271,9 +271,14 @@ class ModelDownloadTask(QObject):
                     device=self.asr_device,
                     compute_type=self.asr_compute,
                 )
-            elif info.get("format") == "xtts":
-                if not (self.target_dir / "model.pth").exists() or not (self.target_dir / "config.json").exists():
-                    raise RuntimeError("XTTS-v2 files incomplete (missing model.pth or config.json)")
+            elif info.get("format") == "mithi":
+                if not (self.target_dir / "inference.py").exists():
+                    raise RuntimeError("Mithi v1 Flash files incomplete (missing inference.py)")
+                try:
+                    from .tts import MithiProvider
+                    MithiProvider.patch_model_dir(self.target_dir)
+                except Exception as p_err:
+                    logger.warning("Could not patch Mithi on install: %s", p_err)
 
             self.finished.emit(self.model_id, True, "Installed")
         except PermissionError as exc:
@@ -323,8 +328,8 @@ class ModelManager(QObject):
             except Exception:
                 return "corrupted"
 
-        if fmt == "xtts":
-            if (mdir / "model.pth").exists() and (mdir / "config.json").exists():
+        if fmt == "mithi":
+            if (mdir / "inference.py").exists():
                 return "installed"
         else:
             model_bin = mdir / "model.bin"

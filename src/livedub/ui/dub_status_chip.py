@@ -47,17 +47,24 @@ class DubStatusChip(QPushButton):
         self._lag_s = lag_s
         if self._state == "ready":
             self.setText(tr("dub.chip.ready", ahead=format_time(ahead_s)))
+            # Green when 10s+ safe ahead; Amber/Yellow when thin buffer
+            bg, fg = ("#15803d", "#f0fdf4") if ahead_s >= 10.0 else ("#b45309", "#fffbeb")
+            self.setStyleSheet(
+                f"QPushButton {{ background-color: {bg}; color: {fg}; border: none; "
+                f"border-radius: 11px; padding: 3px 10px; font-weight: 600; font-size: 12px; }}"
+            )
         self._refresh_tooltip()
 
     def set_state(self, state: str) -> None:
         self._state = state
+        ready_bg, ready_fg = ("#15803d", "#f0fdf4") if self._ahead_s >= 10.0 else ("#b45309", "#fffbeb")
         colors = {
             "off": ("#2b303b", "#b0b7c3"),
-            "loading": ("#2d4a7c", "#ffffff"),
-            "ready": ("#1b5e3c", "#e6fff2"),
-            "buffering": ("#7c5318", "#fff5e0"),
-            "degraded": ("#6b4c1e", "#ffe8c2"),
-            "error": ("#7a2222", "#ffe5e5"),
+            "loading": ("#2563eb", "#ffffff"),
+            "ready": (ready_bg, ready_fg),
+            "buffering": ("#b45309", "#fffbeb"),
+            "degraded": ("#b45309", "#fffbeb"),
+            "error": ("#b91c1c", "#fef2f2"),
         }
         bg, fg = colors.get(state, ("#2b303b", "#ffffff"))
         self.setStyleSheet(

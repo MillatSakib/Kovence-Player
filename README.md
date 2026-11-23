@@ -26,7 +26,7 @@ Kovence Player is a desktop video player that **transcribes**, **translates**, a
 | 🎬 **mpv-based player** | Hardware-accelerated, plays virtually any format |
 | 🎙️ **Offline ASR** | Whisper `small` on CPU — no cloud, no data sent |
 | 🌐 **AI Translation** | OpenAI-compatible API (GPT-4o, Gemini, Claude, local LLMs) with Google Translate & MyMemory fallback |
-| 🗣️ **Live Dubbing** | Edge TTS (online) or **XTTS-v2** (fully offline, 17 languages) |
+| 🗣️ **Live Dubbing** | Edge TTS (online) or **Mithi v1 Flash** (fully offline, 11 Indian languages incl. Bengali) |
 | 💾 **`.dub` Sidecar** | Translated script saved next to the video — survives app restarts |
 | ⚡ **`.dub.opus` Cache** | 32 kbps Opus audio exported after first full watch — instant playback thereafter |
 | 🔡 **CSE Term Transliteration** | Technical terms (API, model, neural network…) kept in English phonetics |
@@ -87,7 +87,7 @@ On first launch, Kovence Player will prompt you to download the **Whisper small*
 | Model | Size | Use |
 |---|---|---|
 | `whisper-small` | ~480 MB | ASR (required for dubbing) |
-| `xtts-v2` | ~1.9 GB | Fully offline TTS (optional) |
+| `mithi-v1-flash` | ~200 MB | Fully offline TTS (Bengali, Hindi, etc.) |
 
 Models are stored in `~/.local/share/Kovence Player/models/`.
 
@@ -108,9 +108,9 @@ Open **Tools → Settings** to configure the player.
 - **API Key** — stored in `~/.config/Kovence Player/config.json` (never committed to git)
 
 ### Voice (TTS)
-- **Engine** — `Auto` (Edge TTS → XTTS-v2 fallback), `Edge TTS` (online), `XTTS-v2` (offline)
+- **Engine** — `Auto` (Edge TTS → Mithi fallback), `Edge TTS` (online), `Mithi v1 Flash` (offline)
 - **Voice** — select from Edge TTS voice list for your target language
-- **XTTS Speaker** — reference `.wav` file for XTTS-v2 voice cloning
+- **Mithi Speaker** — voice profile for offline synthesis
 
 ### Dubbing / Sync
 - **Buffer** — seconds of audio pre-generated ahead (default 90 s)
@@ -141,7 +141,7 @@ Open **Tools → Settings** to configure the player.
 | Path | Contents |
 |---|---|
 | `~/.config/Kovence Player/config.json` | ⚠️ Settings **+ API key** |
-| `~/.local/share/Kovence Player/models/` | Downloaded Whisper / XTTS models |
+| `~/.local/share/Kovence Player/models/` | Downloaded Whisper / Mithi models |
 | `~/.cache/Kovence Player/livedub_cache.db` | Translation + TTS segment cache |
 | `~/.cache/Kovence Player/tts_clips/` | Cached TTS audio clips |
 | `~/.local/state/Kovence Player/log/` | Application logs |
@@ -155,12 +155,11 @@ Open **Tools → Settings** to configure the player.
 ### Edge TTS (default)
 - Requires internet connection
 - Supports 300+ voices across 60+ languages including Bangla (`bn-BD-NabanitaNeural`)
-- Fallback for languages not supported by XTTS-v2
+- Fallback for languages not supported offline
 
-### XTTS-v2 (fully offline)
-- Supported languages: `en, es, fr, de, it, pt, pl, tr, ru, nl, cs, ar, zh, hu, ko, ja, hi`
-- Bangla (`bn`) automatically falls back to Edge TTS
-- Requires downloading the XTTS-v2 model (~1.9 GB) from Model Manager
+### Mithi v1 Flash (fully offline)
+- Supported languages: 11 Indian languages including Bengali (`bn`), Hindi (`hi`), Marathi (`mr`), Tamil (`ta`), Telugu (`te`), etc.
+- Requires downloading the Mithi v1 Flash model (~200 MB) from Model Manager
 
 ---
 
@@ -198,7 +197,7 @@ player/
 │       ├── pipeline.py      # Main dubbing pipeline + .dub sidecar
 │       ├── asr.py           # Whisper ASR worker
 │       ├── translate.py     # Translation providers + AI prompt
-│       ├── tts.py           # Edge TTS + XTTS-v2 providers
+│       ├── tts.py           # Edge TTS + Mithi v1 Flash providers
 │       ├── controller.py    # SyncController (video ↔ dub audio sync)
 │       ├── audio_export.py  # .dub.opus export via ffmpeg
 │       ├── cache.py         # SQLite cache (single connection)
@@ -260,8 +259,7 @@ Compatible AI endpoints: OpenAI, Gemini (via proxy), Anthropic (via proxy), Groq
 ## 📋 Known Limitations
 
 - Whisper `small` accuracy drops for heavy-accented or low-quality audio
-- Edge TTS and AI translation require internet (ASR + XTTS-v2 are fully offline)
-- XTTS-v2 does not support Bangla — Edge TTS is used automatically as fallback
+- Edge TTS and AI translation require internet (ASR + Mithi v1 Flash can run fully offline)
 - First playback has a startup latency of 5–15 s on CPU while Whisper loads
 
 ---
@@ -273,5 +271,5 @@ MIT © 2024 Kovence Player Contributors
 ---
 
 <div align="center">
-Developed by <a href="https://kovence.com">Kovence</a> · Built with ❤️ using <a href="https://mpv.io/">mpv</a>, <a href="https://github.com/SYSTRAN/faster-whisper">faster-whisper</a>, <a href="https://github.com/rany2/edge-tts">edge-tts</a>, and <a href="https://coqui.ai/">XTTS-v2</a>
+Developed by <a href="https://kovence.com">Kovence</a> · Built with ❤️ using <a href="https://mpv.io/">mpv</a>, <a href="https://github.com/SYSTRAN/faster-whisper">faster-whisper</a>, <a href="https://github.com/rany2/edge-tts">edge-tts</a>, and <a href="https://huggingface.co/mithi-ai/mithi-v1-flash">Mithi v1 Flash</a>
 </div>

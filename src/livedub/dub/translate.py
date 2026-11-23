@@ -53,17 +53,24 @@ class GoogleTranslatorProvider(Translator):
             _GOOGLE_LAST_REQ_T = time.monotonic()
 
     def _gtx_translate_one(self, text: str, s_code: str, d_code: str) -> str:
-        self._rate_limit()
-        resp = self._session.get(
-            "https://translate.googleapis.com/translate_a/single",
-            params={"client": "gtx", "sl": s_code, "tl": d_code, "dt": "t", "q": text},
-            timeout=self._timeout_s,
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        if isinstance(data, list) and data and isinstance(data[0], list):
-            return "".join(str(part[0]) for part in data[0] if part and part[0] is not None).strip()
-        raise RuntimeError("Unexpected response from Google gtx endpoint")
+        for attempt in range(3):
+            self._rate_limit()
+            resp = self._session.get(
+                "https://translate.googleapis.com/translate_a/single",
+                params={"client": "gtx", "sl": s_code, "tl": d_code, "dt": "t", "q": text},
+                timeout=self._timeout_s,
+            )
+            if resp.status_code == 429:
+                wait_s = 2.5 * (attempt + 1)
+                logger.warning("Google Translate 429 Too Many Requests; backing off for %.1fs...", wait_s)
+                time.sleep(wait_s)
+                continue
+            resp.raise_for_status()
+            data = resp.json()
+            if isinstance(data, list) and data and isinstance(data[0], list):
+                return "".join(str(part[0]) for part in data[0] if part and part[0] is not None).strip()
+            raise RuntimeError("Unexpected response from Google gtx endpoint")
+        raise RuntimeError("Google gtx failed after retries (rate-limited)")
 
     def translate(self, texts: list[str], src: str, dst: str) -> list[str]:
         s_code = "auto" if (not src or src == "auto") else _normalize_lang_for_google(src)
@@ -188,20 +195,42 @@ class AITranslatorProvider(Translator):
             txt = re.sub(r"^```(?:json)?\s*", "", txt)
             txt = re.sub(r"\s*```$", "", txt)
 
+        items: list[str] | None = None
+
         # Extract JSON object or array
         obj_match = re.search(r"\{.*\}", txt, re.DOTALL)
         if obj_match:
-            data = json.loads(obj_match.group(0))
-            if isinstance(data, dict) and isinstance(data.get("translations"), list):
-                items = [str(x).strip() for x in data["translations"]]
-                if len(items) == expected_count:
-                    return items
+            try:
+                data = json.loads(obj_match.group(0))
+                if isinstance(data, dict) and isinstance(data.get("translations"), list):
+                    candidate = [str(x).strip() for x in data["translations"]]
+                    if len(candidate) == expected_count:
+                        return candidate
+                    if 0 < len(candidate) < expected_count:
+                        items = candidate  # partial — save and try to fill below
+            except Exception:
+                pass
 
         arr_match = re.search(r"\[.*\]", txt, re.DOTALL)
-        if arr_match:
-            data = json.loads(arr_match.group(0))
-            if isinstance(data, list) and len(data) == expected_count:
-                return [str(x).strip() for x in data]
+        if arr_match and items is None:
+            try:
+                data = json.loads(arr_match.group(0))
+                if isinstance(data, list):
+                    candidate = [str(x).strip() for x in data]
+                    if len(candidate) == expected_count:
+                        return candidate
+                    if 0 < len(candidate) < expected_count:
+                        items = candidate
+            except Exception:
+                pass
+
+        if items is not None:
+            # Partial response: use what we got, leave the rest empty (caller will fallback per-item)
+            logger.warning(
+                "AI returned %d/%d translations — using partial result.", len(items), expected_count
+            )
+            # Pad with empty strings so caller can detect missing entries
+            return items + [""] * (expected_count - len(items))
 
         raise ValueError(f"AI response did not contain {expected_count} translations: {txt[:200]}")
 
@@ -235,19 +264,27 @@ class AITranslatorProvider(Translator):
 
         payload: dict = {
             "model": self._model,
+            "max_tokens": 4096,
             "messages": [
                 {"role": "system", "content": sys_prompt},
                 {"role": "user", "content": user_prompt},
             ],
             "temperature": 0.3,
         }
-        resp = self._session.post(url, headers=headers, json=payload, timeout=self._timeout_s)
-        resp.raise_for_status()
-        data = resp.json()
-        choices = data.get("choices") or []
-        if not choices:
-            raise RuntimeError(f"Empty choices in AI response: {data}")
-        return str(choices[0]["message"]["content"])
+        for attempt in range(3):
+            resp = self._session.post(url, headers=headers, json=payload, timeout=self._timeout_s)
+            if resp.status_code == 429:
+                wait_s = 2.0 * (attempt + 1)
+                logger.warning("AI API 429 Too Many Requests; backing off for %.1fs...", wait_s)
+                time.sleep(wait_s)
+                continue
+            resp.raise_for_status()
+            data = resp.json()
+            choices = data.get("choices") or []
+            if not choices:
+                raise RuntimeError(f"Empty choices in AI response: {data}")
+            return str(choices[0]["message"]["content"])
+        raise RuntimeError("AI completions failed after retries (429 Too Many Requests)")
 
     def translate(self, texts: list[str], src: str, dst: str) -> list[str]:
         if not texts:
@@ -256,6 +293,15 @@ class AITranslatorProvider(Translator):
         if not self._api_key and "localhost" not in self._base_url and "127.0.0.1" not in self._base_url:
             logger.info("AI API key is empty; falling back to Google Translate.")
             return self._fallback.translate(texts, src, dst)
+
+        # Batch in chunks of 5 full sentences to avoid LLM token limits & rate-limiting
+        CHUNK_SIZE = 5
+        if len(texts) > CHUNK_SIZE:
+            all_results: list[str] = []
+            for i in range(0, len(texts), CHUNK_SIZE):
+                chunk = texts[i : i + CHUNK_SIZE]
+                all_results.extend(self.translate(chunk, src, dst))
+            return all_results
 
         sys_prompt, src_name, dst_name = self._format_system_prompt(src, dst)
         numbered = "\n".join(f"{i + 1}. {t}" for i, t in enumerate(texts))
@@ -269,7 +315,14 @@ class AITranslatorProvider(Translator):
                 raw = self._call_anthropic(sys_prompt, user_prompt)
             else:
                 raw = self._call_openai_compat(sys_prompt, user_prompt)
-            return self._parse_json_translations(raw, len(texts))
+            results = self._parse_json_translations(raw, len(texts))
+            # Fill any empty slots (partial AI response) with Google Translate
+            missing = [i for i, r in enumerate(results) if not r]
+            if missing:
+                fb = self._fallback.translate([texts[i] for i in missing], src, dst)
+                for idx, tr in zip(missing, fb):
+                    results[idx] = tr
+            return results
         except Exception as exc:
             logger.warning("AI translation failed (%s); falling back to Google Translate.", exc)
             return self._fallback.translate(texts, src, dst)
@@ -360,7 +413,10 @@ class CachedTranslator:
             except Exception as exc:
                 last_exc = exc
                 if attempt < self._retries:
-                    delay = 0.5 * (2 ** attempt)
+                    if "429" in str(exc) or (hasattr(exc, "response") and getattr(exc.response, "status_code", None) == 429):
+                        delay = max(2.5, 2.0 * (attempt + 1))
+                    else:
+                        delay = 0.5 * (2 ** attempt)
                     logger.warning(
                         "Translation attempt %d/%d failed (%s); retrying in %.1fs",
                         attempt + 1, self._retries + 1, exc, delay,

@@ -61,6 +61,20 @@ class VideoWidget(QWidget):
         self._toast_timer.setSingleShot(True)
         self._toast_timer.timeout.connect(self.toast_label.hide)
 
+        # Minimal center OSD badge (for fullscreen volume / seek / speed / replay)
+        self.osd_label = QLabel(self)
+        self.osd_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.osd_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.osd_label.setStyleSheet(
+            "background-color: rgba(15, 23, 42, 0.85); color: #ffffff; "
+            "padding: 10px 24px; border-radius: 12px; font-size: 20px; font-weight: 700; "
+            "border: 1px solid rgba(255, 255, 255, 0.18);"
+        )
+        self.osd_label.hide()
+        self._osd_timer = QTimer(self)
+        self._osd_timer.setSingleShot(True)
+        self._osd_timer.timeout.connect(self.osd_label.hide)
+
         # Loading overlay bar (over bottom/control edge, not full-screen)
         self.loading_overlay = LoadingOverlay(self)
 
@@ -114,6 +128,16 @@ class VideoWidget(QWidget):
         self.toast_label.raise_()
         self._toast_timer.start(duration_ms)
 
+    def show_osd(self, text: str, duration_ms: int = 800) -> None:
+        if not text:
+            return
+        self.osd_label.setText(text)
+        self.osd_label.adjustSize()
+        self._position_overlays()
+        self.osd_label.show()
+        self.osd_label.raise_()
+        self._osd_timer.start(duration_ms)
+
     def set_caption(self, dst_text: str, src_text: str = "") -> None:
         parts = [p for p in (dst_text.strip(), src_text.strip()) if p]
         if not parts:
@@ -158,6 +182,13 @@ class VideoWidget(QWidget):
             self.toast_label.adjustSize()
             tw = self.toast_label.width()
             self.toast_label.move((w - tw) // 2, 16)
+
+        # Center minimal OSD badge
+        if self.osd_label.text():
+            self.osd_label.adjustSize()
+            ow = self.osd_label.width()
+            oh = self.osd_label.height()
+            self.osd_label.move((w - ow) // 2, (h - oh) // 2)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.RightButton:

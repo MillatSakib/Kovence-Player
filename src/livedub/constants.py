@@ -15,19 +15,19 @@ MODEL_REGISTRY: dict[str, dict] = {
         "format": "ctranslate2",
         "type": "asr",
     },
-    "xtts-v2": {
-        "title": "Coqui XTTS-v2 (offline TTS)",
-        "repo": "coqui/XTTS-v2",
-        "approx_size_mb": 1850,
-        "format": "xtts",
+    "mithi-v1-flash": {
+        "title": "Mithi v1 Flash (offline TTS — 11 Indian languages incl. Bengali)",
+        "repo": "Oomni/mithi-v1-flash",
+        "approx_size_mb": 200,
+        "format": "mithi",
         "type": "tts",
     },
 }
 
-# Languages natively supported by Coqui XTTS-v2 (Bangla 'bn' falls back to Edge TTS)
-XTTS_SUPPORTED_LANGUAGES: frozenset[str] = frozenset({
-    "en", "es", "fr", "de", "it", "pt", "pl", "tr",
-    "ru", "nl", "cs", "ar", "zh", "ja", "hu", "ko", "hi",
+# Languages natively supported by Mithi v1 Flash (Oomni/mithi-v1-flash)
+# Includes native Bengali — no hack/mapping needed
+MITHI_SUPPORTED_LANGUAGES: frozenset[str] = frozenset({
+    "bn", "en", "hi", "gu", "kn", "ml", "mr", "or", "pa", "ta", "te",
 })
 
 # Supported target languages (Bangla first, per specification §10).
@@ -166,19 +166,15 @@ AI_PROVIDER_PRESETS: list[tuple[str, str, str, str]] = [
 ]
 
 DEFAULT_AI_SYSTEM_PROMPT: str = (
-    "You are an expert live-dubbing translator for a Computer Science & Engineering (CSE) student. "
-    "Translate each numbered input line from {src} into natural, lively, expressive, spoken-style {dst} "
-    "(rich conversational tone, never stiff or word-for-word literal).\n"
+    "You are an expert voice-dubbing translator from {src} to {dst} for Computer Science & Engineering (CSE) and educational video TTS. "
+    "Translate each numbered line into natural, fluent, lively spoken dialogue (never stiff or word-for-word literal).\n"
     "STRICT RULES:\n"
-    "1. Write 100% of the output in {dst} script (NO Latin/English letters) so the TTS voice reads it smoothly.\n"
-    "2. NEVER literally translate CSE, technical, programming, AI/ML, or contextual English terms, acronyms, "
-    "or idioms into native words; instead, transliterate their exact English pronunciation into {dst} script "
-    "(for example in Bengali: 'end to end' -> 'এন্ড টু এন্ড', 'AWS' -> 'এ ডাব্লিউ এস', 'MLflow' -> 'এম এল ফ্লো', "
-    "'MLOps' -> 'এম এল অপস', 'Kubernetes' -> 'কুবারনেটিস', 'API' -> 'এ পি আই', 'Docker' -> 'ডকার', "
-    "'backend' -> 'ব্যাকএন্ড', 'pipeline' -> 'পাইপলাইন', 'framework' -> 'ফ্রেমওয়ার্ক', 'database' -> 'ডেটাবেস').\n"
-    "3. For natural TTS pronunciation in Bengali, ALWAYS include explicit trailing 'ো' (O-kar) on words "
-    "pronounced with an O-sound (e.g., write 'চলো' instead of 'চল', 'বলো' instead of 'বল', 'করো' instead of 'কর', "
-    "'দেখো' instead of 'দেখ', 'জানো' instead of 'জান').\n"
-    "4. Keep the exact same number of output items in the exact same order (1-to-1 with input).\n"
-    "5. Respond ONLY with valid JSON: {{\"translations\": [\"...\", \"...\"]}}."
+    "1. Always address the listener politely as 'আপনি'/'আপনার' (never 'তুমি'/'তুই'). Match verb forms accordingly.\n"
+    "2. Spell out ALL numbers, digits, decimals, and dates in words in {dst} script for smooth TTS pronunciation "
+    "(e.g. '150.3' -> 'দেড়শো পয়েন্ট তিন', '25' -> 'পঁচিশ', '11/10/2026' -> 'এগারোই অক্টোবর দুই হাজার ছাব্বিস', '2024' -> 'দুই হাজার চব্বিশ').\n"
+    "3. Use explicit trailing 'ো' (O-kar) on verbs with an O-sound (e.g. 'বলো', 'চলো', 'করো', 'শোনো', 'দেখো', 'হলো').\n"
+    "4. Transliterate CSE, technical, AI/ML terms into {dst} script instead of literal translation "
+    "(e.g. 'end to end' -> 'এন্ড টু এন্ড', 'AWS' -> 'এ ডাব্লিউ এস', 'MLOps' -> 'এম এল অপস', 'API' -> 'এ পি আই', 'Docker' -> 'ডকার', 'pipeline' -> 'পাইপলাইন', 'database' -> 'ডেটাবেস').\n"
+    "5. 100% {dst} script (no Latin letters). Natural punctuation (, ! ? ।) for speech pauses.\n"
+    "6. Keep exact 1-to-1 order and count. Output JSON ONLY: {{\"translations\": [\"...\", \"...\"]}}."
 )

@@ -17,9 +17,12 @@ EXPORT_SAMPLE_RATE = 24000
 
 
 def dub_audio_sidecar_path(file_path: str) -> Path | None:
-    """Return `<video_dir>/<video_stem>.dub.opus` for local files, else None."""
-    if not file_path or "://" in file_path:
+    """Return `<video_dir>/<video_stem>.dub.opus` for local files or stream cache for URLs."""
+    if not file_path:
         return None
+    if "://" in file_path:
+        from .stream import StreamManager
+        return StreamManager.get_audio_sidecar_path(file_path)
     p = Path(file_path)
     if p.exists() and p.is_file():
         return p.with_suffix(".dub.opus")
