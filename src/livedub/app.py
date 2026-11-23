@@ -15,7 +15,7 @@ from .constants import APP_ID, APP_NAME
 from .logging_setup import setup_logging
 from .paths import AppPaths, get_resources_dir, migrate_legacy_appdata
 from .ui.dialogs import show_missing_libmpv_dialog
-from .ui.theme import apply_theme
+from .ui.theme import PreventInputScrollFilter, apply_theme
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +47,9 @@ def run_app(
         pass
 
     apply_theme(app, cfg.ui.theme, cfg.ui.language)
+    wheel_filter = PreventInputScrollFilter(app)
+    app.installEventFilter(wheel_filter)
+    app._input_scroll_filter_installed = True
 
     # Verify libmpv is loadable before constructing MainWindow
     try:

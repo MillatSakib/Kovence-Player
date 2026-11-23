@@ -25,6 +25,9 @@ def test_exact_spec_defaults():
     assert cfg.dub.sync_tolerance_seconds == 2.0
     assert cfg.dub.min_video_speed == 0.70
     assert cfg.tts.voice == "bn-BD-NabanitaNeural"
+    assert cfg.tts.engine == "edge"
+    assert cfg.translate.provider == "google"
+    assert cfg.ui.theme == "system"
     assert cfg.model.id == "whisper-small"
     assert cfg.shortcuts.get("replay_sentence") == "R"
 

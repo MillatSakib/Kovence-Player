@@ -42,6 +42,7 @@ class ControlBar(QWidget):
     subtitles_clicked = Signal()
     fullscreen_clicked = Signal()
     playlist_clicked = Signal()
+    dub_toggle_clicked = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -105,6 +106,10 @@ class ControlBar(QWidget):
         self.btn_speed.clicked.connect(self._show_speed_menu)
 
         self.dub_chip = DubStatusChip(self)
+        self.btn_dub_toggle = QPushButton("Enable Dubbing")
+        self.btn_dub_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_dub_toggle.clicked.connect(self.dub_toggle_clicked.emit)
+        self.set_dub_enabled(False)
 
         self.btn_subs = QToolButton()
         self.btn_subs.setText("CC")
@@ -129,7 +134,7 @@ class ControlBar(QWidget):
 
         row.addStretch(1)
         for w in (
-            self.dub_chip, self.btn_speed, self.btn_mute, self.vol_slider,
+            self.dub_chip, self.btn_dub_toggle, self.btn_speed, self.btn_mute, self.vol_slider,
             self.btn_subs, self.btn_playlist, self.btn_fullscreen,
         ):
             row.addWidget(w)
@@ -138,6 +143,24 @@ class ControlBar(QWidget):
 
     def set_paused(self, paused: bool) -> None:
         self.btn_play.setText("▶" if paused else "⏸")
+
+    def set_dub_enabled(self, enabled: bool) -> None:
+        if enabled:
+            self.btn_dub_toggle.setText("Disable Dubbing")
+            self.btn_dub_toggle.setToolTip("Disable dubbing to listen to original audio (D)")
+            self.btn_dub_toggle.setStyleSheet(
+                "QPushButton { background-color: #374151; color: #f87171; border: 1px solid #ef4444; "
+                "border-radius: 6px; padding: 3px 9px; font-weight: 600; font-size: 11px; }"
+                "QPushButton:hover { background-color: #4b5563; color: #fca5a5; }"
+            )
+        else:
+            self.btn_dub_toggle.setText("Enable Dubbing")
+            self.btn_dub_toggle.setToolTip("Enable dubbing (D)")
+            self.btn_dub_toggle.setStyleSheet(
+                "QPushButton { background-color: #1e3a8a; color: #93c5fd; border: 1px solid #3b82f6; "
+                "border-radius: 6px; padding: 3px 9px; font-weight: 600; font-size: 11px; }"
+                "QPushButton:hover { background-color: #1d4ed8; color: #ffffff; }"
+            )
 
     def set_duration(self, dur: float) -> None:
         self._duration = max(0.0, dur)

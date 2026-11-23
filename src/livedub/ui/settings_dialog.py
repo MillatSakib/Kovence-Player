@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QGroupBox,
     QHBoxLayout,
     QKeySequenceEdit,
     QLabel,
@@ -54,6 +55,17 @@ from .shortcuts import SHORTCUT_LABELS, find_shortcut_conflicts
 def _parse_pct_int(s: str) -> int:
     m = re.search(r"-?\d+", s or "0")
     return int(m.group(0)) if m else 0
+
+
+def _set_combo_item_enabled(combo: QComboBox, index: int, enabled: bool) -> None:
+    model = combo.model()
+    if hasattr(model, "item"):
+        item = model.item(index)
+        if item is not None:
+            if enabled:
+                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+            else:
+                item.setFlags((item.flags() & ~Qt.ItemFlag.ItemIsEnabled) & ~Qt.ItemFlag.ItemIsSelectable)
 
 
 class SettingsDialog(QDialog):
@@ -134,7 +146,7 @@ class SettingsDialog(QDialog):
         self.cmb_ui_lang.addItem("English", "en")
         self.cmb_ui_lang.addItem("বাংলা (Bangla)", "bn")
         self.cmb_theme = QComboBox()
-        for t in ("dark", "light", "system"):
+        for t in ("system", "dark", "light"):
             self.cmb_theme.addItem(t.capitalize(), t)
         self.chk_resume = QCheckBox("Remember last playback position per file")
         self.chk_autoplay = QCheckBox("Autoplay next item in playlist")
@@ -303,24 +315,39 @@ class SettingsDialog(QDialog):
     # --- 5. Voice ---
     def _build_voice_tab(self) -> None:
         w = QWidget()
-        form = QFormLayout(w)
+        vbox = QVBoxLayout(w)
 
-        self.cmb_tts_engine = QComboBox()
-        self.cmb_tts_engine.addItem("Auto (Mithi if downloaded, else Edge TTS)", "auto")
-        self.cmb_tts_engine.addItem("Edge TTS (Online fallback)", "edge")
-        self.cmb_tts_engine.addItem("Mithi v1 Flash (Offline, 11 Indian languages)", "mithi")
+        lbl_sec_title = QLabel("TTS Engine")
+        lbl_sec_title.setStyleSheet("font-size: 15px; font-weight: bold; margin-bottom: 2px;")
+        vbox.addWidget(lbl_sec_title)
 
-        # Mithi v1 Flash voice selector
+        # 1. Local TTS (Mithi v1 Flash)
+        self.grp_mithi = QGroupBox("Mithi v1 Flash (Local TTS)")
+        mithi_form = QFormLayout(self.grp_mithi)
+
+        self.lbl_mithi_status = QLabel("")
+        self.lbl_mithi_status.setWordWrap(True)
+
         self.cmb_mithi_voice = QComboBox()
         self.cmb_mithi_voice.addItem("Charvi (Female)", "charvi")
         self.cmb_mithi_voice.addItem("Satvik (Male)", "satvik")
-        mithi_note = QLabel(
+
+        self.lbl_mithi_note = QLabel(
             "Mithi v1 Flash supports: Bengali, Hindi, English, Gujarati, Kannada, "
             "Malayalam, Marathi, Odia, Punjabi, Tamil, Telugu. "
             "Download model from Tools \u2192 Model Manager."
         )
-        mithi_note.setStyleSheet("color: #94a3b8; font-size: 11px;")
-        mithi_note.setWordWrap(True)
+        self.lbl_mithi_note.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        self.lbl_mithi_note.setWordWrap(True)
+
+        mithi_form.addRow("Status:", self.lbl_mithi_status)
+        mithi_form.addRow("Voice:", self.cmb_mithi_voice)
+        mithi_form.addRow("", self.lbl_mithi_note)
+        vbox.addWidget(self.grp_mithi)
+
+        # 2. Edge TTS (Online)
+        self.grp_edge = QGroupBox("Edge TTS (Online)")
+        edge_form = QFormLayout(self.grp_edge)
 
         self.cmb_voice = QComboBox()
         self.chk_all_voices = QCheckBox("Show voices for all languages")
@@ -357,16 +384,57 @@ class SettingsDialog(QDialog):
         prev_row.addWidget(self.ed_preview, 1)
         prev_row.addWidget(self.btn_preview)
 
-        form.addRow("TTS Engine:", self.cmb_tts_engine)
-        form.addRow("Mithi Voice:", self.cmb_mithi_voice)
-        form.addRow("", mithi_note)
-        form.addRow("Edge TTS Voice:", self.cmb_voice)
-        form.addRow("", self.chk_all_voices)
-        form.addRow("Rate:", rate_row)
-        form.addRow("Pitch:", pitch_row)
-        form.addRow("Voice Volume:", vol_row)
-        form.addRow("Preview Text:", prev_row)
+        edge_form.addRow("Voice:", self.cmb_voice)
+        edge_form.addRow("", self.chk_all_voices)
+        edge_form.addRow("Rate:", rate_row)
+        edge_form.addRow("Pitch:", pitch_row)
+        edge_form.addRow("Voice Volume:", vol_row)
+        edge_form.addRow("Preview Text:", prev_row)
+        vbox.addWidget(self.grp_edge)
+
+        # 3. Default TTS Engine
+        default_tts_layout = QFormLayout()
+        self.cmb_default_tts = QComboBox()
+        self.lbl_default_tts_hint = QLabel("")
+        self.lbl_default_tts_hint.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        self.lbl_default_tts_hint.setWordWrap(True)
+        default_tts_layout.addRow("Default TTS Engine:", self.cmb_default_tts)
+        default_tts_layout.addRow("", self.lbl_default_tts_hint)
+        vbox.addLayout(default_tts_layout)
+
+        vbox.addStretch(1)
         self._wrap_tab(w, "Voice")
+
+    def _update_tts_ui_state(self) -> None:
+        mithi_installed = self._model_manager.is_installed("mithi-v1-flash")
+
+        if mithi_installed:
+            self.lbl_mithi_status.setText("Installed (Ready to use)")
+            self.lbl_mithi_status.setStyleSheet("color: #4ade80; font-weight: bold;")
+            self.cmb_mithi_voice.setEnabled(True)
+        else:
+            self.lbl_mithi_status.setText("Not downloaded (Download from Tools \u2192 Model Manager to enable)")
+            self.lbl_mithi_status.setStyleSheet("color: #f87171;")
+            self.cmb_mithi_voice.setEnabled(False)
+
+        cur_sel = self.cmb_default_tts.currentData() or self._cfg.tts.engine
+        self.cmb_default_tts.blockSignals(True)
+        self.cmb_default_tts.clear()
+        self.cmb_default_tts.addItem("Edge TTS (Online)", "edge")
+
+        if mithi_installed:
+            self.cmb_default_tts.addItem("Mithi v1 Flash (Local TTS)", "mithi")
+            self.cmb_default_tts.addItem("Auto (Mithi if supported, else Edge TTS)", "auto")
+            self.cmb_default_tts.setEnabled(True)
+            self.lbl_default_tts_hint.setText("Local TTS is downloaded. You can select either Edge TTS or Mithi v1 Flash as default.")
+            idx = self.cmb_default_tts.findData(cur_sel)
+            self.cmb_default_tts.setCurrentIndex(max(0, idx))
+        else:
+            self.cmb_default_tts.setEnabled(False)
+            self.cmb_default_tts.setCurrentIndex(0)
+            self.lbl_default_tts_hint.setText("Local TTS is not downloaded. Only Edge TTS can be used as default TTS.")
+
+        self.cmb_default_tts.blockSignals(False)
     # --- 6. Model ---
     def _build_model_tab(self) -> None:
         w = QWidget()
@@ -406,7 +474,6 @@ class SettingsDialog(QDialog):
         self.cmb_tr_provider.addItem("AI / OpenAI-Compatible (CSE Natural Dubbing)", "ai")
         self.cmb_tr_provider.addItem("MyMemory", "mymemory")
         self.cmb_tr_provider.addItem("LibreTranslate", "libretranslate")
-        self.cmb_tr_provider.currentIndexChanged.connect(self._update_translate_fields_visibility)
 
         self.cmb_ai_preset = QComboBox()
         for pid, pname, _url, _model in AI_PROVIDER_PRESETS:
@@ -419,7 +486,8 @@ class SettingsDialog(QDialog):
         self.ed_ai_model.setPlaceholderText("e.g. gemma4:31b-cloud, gpt-4o-mini")
         self.ed_ai_key = QLineEdit()
         self.ed_ai_key.setEchoMode(QLineEdit.EchoMode.Password)
-        self.ed_ai_key.setPlaceholderText("Leave blank to fallback to Google Translate")
+        self.ed_ai_key.setPlaceholderText("Enter API key to enable AI translation")
+        self.ed_ai_key.textChanged.connect(lambda _: self._update_translation_options_state())
 
         self.ed_ai_prompt = QPlainTextEdit()
         self.ed_ai_prompt.setMinimumHeight(110)
@@ -436,13 +504,16 @@ class SettingsDialog(QDialog):
         self.ed_lt_url.setPlaceholderText("https://libretranslate.com")
         self.ed_lt_key = QLineEdit()
         self.ed_lt_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ed_lt_key.setPlaceholderText("Enter API key to enable LibreTranslate")
+        self.ed_lt_key.textChanged.connect(lambda _: self._update_translation_options_state())
+
         self.spn_tr_timeout = QSpinBox()
         self.spn_tr_timeout.setRange(2, 120)
         self.spn_tr_timeout.setSuffix(" s")
         self.spn_tr_retries = QSpinBox()
         self.spn_tr_retries.setRange(0, 10)
 
-        form.addRow("Translation Mode:", self.cmb_tr_provider)
+        form.addRow("Default Translation Mechanism:", self.cmb_tr_provider)
         form.addRow("AI Provider:", self.cmb_ai_preset)
         form.addRow("Base URL:", self.ed_ai_base_url)
         form.addRow("Model Name:", self.ed_ai_model)
@@ -463,14 +534,32 @@ class SettingsDialog(QDialog):
                 self.ed_ai_model.setText(model)
                 break
 
-    def _update_translate_fields_visibility(self) -> None:
-        prov = self.cmb_tr_provider.currentData()
-        is_ai = prov == "ai"
-        is_lt = prov == "libretranslate"
-        for w in (self.cmb_ai_preset, self.ed_ai_base_url, self.ed_ai_model, self.ed_ai_key, self.ed_ai_prompt, self.lbl_ai_note):
-            w.setEnabled(is_ai)
-        self.ed_lt_url.setEnabled(is_lt)
-        self.ed_lt_key.setEnabled(is_lt)
+    def _update_translation_options_state(self) -> None:
+        has_ai_key = bool(self.ed_ai_key.text().strip())
+        has_lt_key = bool(self.ed_lt_key.text().strip())
+
+        ai_idx = self.cmb_tr_provider.findData("ai")
+        lt_idx = self.cmb_tr_provider.findData("libretranslate")
+
+        if ai_idx >= 0:
+            _set_combo_item_enabled(self.cmb_tr_provider, ai_idx, has_ai_key)
+            if has_ai_key:
+                self.cmb_tr_provider.setItemText(ai_idx, "AI / OpenAI-Compatible (CSE Natural Dubbing)")
+            else:
+                self.cmb_tr_provider.setItemText(ai_idx, "AI / OpenAI-Compatible (API Key Required)")
+
+        if lt_idx >= 0:
+            _set_combo_item_enabled(self.cmb_tr_provider, lt_idx, has_lt_key)
+            if has_lt_key:
+                self.cmb_tr_provider.setItemText(lt_idx, "LibreTranslate")
+            else:
+                self.cmb_tr_provider.setItemText(lt_idx, "LibreTranslate (API Key Required)")
+
+        cur = self.cmb_tr_provider.currentData()
+        if (cur == "ai" and not has_ai_key) or (cur == "libretranslate" and not has_lt_key):
+            g_idx = self.cmb_tr_provider.findData("google")
+            if g_idx >= 0:
+                self.cmb_tr_provider.setCurrentIndex(g_idx)
 
     # --- 8. Cache & Logs ---
     def _build_cache_tab(self) -> None:
@@ -567,8 +656,12 @@ class SettingsDialog(QDialog):
         self.spn_min_vid_speed.setValue(c.dub.min_video_speed)
         self.spn_offset_ms.setValue(c.dub.audio_offset_ms)
 
-        self.cmb_tts_engine.setCurrentIndex(max(0, self.cmb_tts_engine.findData(c.tts.engine)))
         self.cmb_mithi_voice.setCurrentIndex(max(0, self.cmb_mithi_voice.findData(c.tts.mithi_voice)))
+        self._update_tts_ui_state()
+        if self.cmb_default_tts.isEnabled():
+            idx_tts = self.cmb_default_tts.findData(c.tts.engine)
+            if idx_tts >= 0:
+                self.cmb_default_tts.setCurrentIndex(idx_tts)
         self.chk_all_voices.setChecked(c.tts.show_all_voices)
         self.sld_rate.setValue(_parse_pct_int(c.tts.rate))
         self.sld_pitch.setValue(_parse_pct_int(c.tts.pitch))
@@ -581,7 +674,6 @@ class SettingsDialog(QDialog):
         self.chk_vad.setChecked(c.asr.vad_filter)
         self.ed_hf_endpoint.setText(c.model.hf_endpoint)
 
-        self.cmb_tr_provider.setCurrentIndex(max(0, self.cmb_tr_provider.findData(c.translate.provider)))
         self.cmb_ai_preset.blockSignals(True)
         self.cmb_ai_preset.setCurrentIndex(max(0, self.cmb_ai_preset.findData(c.translate.ai_provider)))
         self.cmb_ai_preset.blockSignals(False)
@@ -593,7 +685,15 @@ class SettingsDialog(QDialog):
         self.ed_lt_key.setText(c.translate.libretranslate_key)
         self.spn_tr_timeout.setValue(c.translate.timeout_s)
         self.spn_tr_retries.setValue(c.translate.retries)
-        self._update_translate_fields_visibility()
+
+        self._update_translation_options_state()
+        target_prov = c.translate.provider
+        if target_prov == "ai" and not c.translate.ai_api_key.strip():
+            target_prov = "google"
+        elif target_prov == "libretranslate" and not c.translate.libretranslate_key.strip():
+            target_prov = "google"
+        idx_prov = self.cmb_tr_provider.findData(target_prov)
+        self.cmb_tr_provider.setCurrentIndex(max(0, idx_prov))
 
         self.spn_cache_max_gb.setValue(c.cache.max_gb)
         self.cmb_log_level.setCurrentIndex(max(0, self.cmb_log_level.findData(c.ui.log_level)))
@@ -642,7 +742,7 @@ class SettingsDialog(QDialog):
         c.dub.min_video_speed = self.spn_min_vid_speed.value()
         c.dub.audio_offset_ms = self.spn_offset_ms.value()
 
-        c.tts.engine = self.cmb_tts_engine.currentData() or "auto"
+        c.tts.engine = self.cmb_default_tts.currentData() or "edge"
         c.tts.mithi_voice = self.cmb_mithi_voice.currentData() or "charvi"
         if self.cmb_voice.currentData():
             c.tts.voice = self.cmb_voice.currentData()
@@ -659,7 +759,12 @@ class SettingsDialog(QDialog):
         c.asr.vad_filter = self.chk_vad.isChecked()
         c.model.hf_endpoint = self.ed_hf_endpoint.text().strip()
 
-        c.translate.provider = self.cmb_tr_provider.currentData()
+        tr_prov = self.cmb_tr_provider.currentData() or "google"
+        if tr_prov == "ai" and not self.ed_ai_key.text().strip():
+            tr_prov = "google"
+        if tr_prov == "libretranslate" and not self.ed_lt_key.text().strip():
+            tr_prov = "google"
+        c.translate.provider = tr_prov
         c.translate.ai_provider = self.cmb_ai_preset.currentData() or "ollama_cloud"
         c.translate.ai_base_url = self.ed_ai_base_url.text().strip()
         c.translate.ai_model = self.ed_ai_model.text().strip()

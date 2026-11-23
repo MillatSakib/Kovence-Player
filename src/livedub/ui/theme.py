@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import sys
+from PySide6.QtCore import QEvent, QObject
 from PySide6.QtGui import QFont
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QAbstractSpinBox, QApplication, QComboBox, QSlider, QWidget
 
 DARK_QSS = """
 QMainWindow, QDialog {
@@ -188,3 +189,26 @@ def apply_theme(app: QApplication, theme: str, ui_lang: str) -> None:
         app.setFont(QFont(family, 10))
     else:
         app.setFont(QFont())
+
+
+class PreventInputScrollFilter(QObject):
+    """Event filter preventing unintended value changes when scrolling over input widgets.
+
+    Ignores mouse wheel events on QComboBox (when closed), QAbstractSpinBox,
+    and QSlider widgets (and their child components).
+    """
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if event.type() == QEvent.Type.Wheel:
+            if isinstance(watched, QComboBox):
+                if watched.view() and watched.view().isVisible():
+                    return False
+                event.ignore()
+                return True
+            if isinstance(watched, (QAbstractSpinBox, QSlider)):
+                event.ignore()
+                return True
+            if isinstance(watched, QWidget) and isinstance(watched.parent(), (QAbstractSpinBox, QComboBox)):
+                event.ignore()
+                return True
+        return super().eventFilter(watched, event)

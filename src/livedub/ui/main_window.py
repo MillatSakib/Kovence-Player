@@ -62,7 +62,7 @@ from .dialogs import (
 from .model_manager_dialog import ModelManagerDialog, _open_folder_in_os
 from .playlist_panel import PlaylistPanel
 from .settings_dialog import SettingsDialog
-from .theme import apply_theme
+from .theme import PreventInputScrollFilter, apply_theme
 from .video_widget import VideoWidget
 
 logger = logging.getLogger(__name__)
@@ -119,6 +119,7 @@ class MainWindow(QMainWindow):
 
         self.control_bar = ControlBar(central)
         self.control_bar.set_volume(cfg.player.volume)
+        self.control_bar.set_dub_enabled(cfg.dub.enabled)
         self.control_bar.dub_chip.configure_meta(
             cfg.dub.target_language, cfg.tts.voice, cfg.dub.buffer_seconds, cfg.dub.overflow_strategy
         )
@@ -196,6 +197,10 @@ class MainWindow(QMainWindow):
         app_inst = QCoreApplication.instance()
         if app_inst:
             app_inst.installEventFilter(self)
+            if not getattr(app_inst, "_input_scroll_filter_installed", False):
+                self._wheel_filter = PreventInputScrollFilter(self)
+                app_inst.installEventFilter(self._wheel_filter)
+                app_inst._input_scroll_filter_installed = True
 
         # Pre-load Whisper model in background at app start if dubbing is enabled (§6.2.3)
         if self.cfg.dub.enabled and self.model_manager.is_installed(self.cfg.model.id, self.cfg.model.dir):
@@ -362,7 +367,8 @@ class MainWindow(QMainWindow):
         self.control_bar.playlist_clicked.connect(self.action_toggle_playlist)
         self.control_bar.fullscreen_clicked.connect(self.action_toggle_fullscreen)
 
-        # Dub chip
+        # Dub chip and toggle button
+        self.control_bar.dub_toggle_clicked.connect(self.action_toggle_dub)
         chip = self.control_bar.dub_chip
         chip.toggle_requested.connect(self.action_toggle_dub)
         chip.quick_target_lang_changed.connect(self.set_dub_target_language)
@@ -555,12 +561,18 @@ class MainWindow(QMainWindow):
         )
         if opus_path is not None and opus_path.exists() and opus_path.stat().st_size > 0 and sidecar_valid:
             self._using_pregenerated_opus = True
-            self.mpv.add_external_audio(str(opus_path))
+            atracks = self.mpv.get_audio_tracks()
+            ext_track = next((t for t in atracks if t.get("external")), None)
+            if ext_track is not None:
+                self.mpv.set_audio_track(ext_track["id"])
+            else:
+                self.mpv.add_external_audio(str(opus_path))
             self.mpv.set_mute(self.control_bar._muted)
             self.mpv.set_volume(self.cfg.player.volume)
             self._load_pregenerated_captions(self._current_source)
             self.video_widget.loading_overlay.hide_overlay()
             self.control_bar.dub_chip.set_state("ready")
+            self.control_bar.set_dub_enabled(True)
             self.status_bar.showMessage(f"Playing saved dub audio: {opus_path.name}")
             self.mpv.play()
             return
@@ -763,20 +775,41 @@ class MainWindow(QMainWindow):
             if not self.model_manager.is_installed(self.cfg.model.id, self.cfg.model.dir):
                 self.open_model_manager(banner_msg=tr("dub.need_model"))
                 self.act_dub_toggle.setChecked(False)
+                self.control_bar.set_dub_enabled(False)
                 return
             if not show_privacy_note_if_needed(self.cfg, self):
                 self.act_dub_toggle.setChecked(False)
+                self.control_bar.set_dub_enabled(False)
                 return
             self.cfg.dub.enabled = True
             self.act_dub_toggle.setChecked(True)
+            self.control_bar.set_dub_enabled(True)
             if self._current_source:
                 atracks = self.mpv.get_audio_tracks()
                 if not atracks:
                     self.video_widget.show_toast(tr("dub.no_audio_track"))
                 else:
                     opus_path = dub_audio_sidecar_path(self._current_source)
-                    if opus_path is not None and opus_path.exists() and opus_path.stat().st_size > 0:
-                        self._start_dub_after_duration()
+                    sidecar_path = DubPipeline._dub_sidecar_path(self._current_source)
+                    sidecar_valid = (
+                        sidecar_path is None
+                        or not sidecar_path.exists()
+                        or DubPipeline._load_dub_sidecar(sidecar_path, self.cfg.dub.target_language) is not None
+                    )
+                    if opus_path is not None and opus_path.exists() and opus_path.stat().st_size > 0 and sidecar_valid:
+                        self._using_pregenerated_opus = True
+                        ext_track = next((t for t in atracks if t.get("external")), None)
+                        if ext_track is not None:
+                            self.mpv.set_audio_track(ext_track["id"])
+                        else:
+                            self.mpv.add_external_audio(str(opus_path))
+                        self.mpv.set_mute(self.control_bar._muted)
+                        self.mpv.set_volume(self.cfg.player.volume)
+                        self._load_pregenerated_captions(self._current_source)
+                        self.video_widget.loading_overlay.hide_overlay()
+                        self.control_bar.dub_chip.set_state("ready")
+                        self.status_bar.showMessage(f"Playing saved dub audio: {opus_path.name}")
+                        self.video_widget.show_toast("Dubbing enabled", 1500)
                     else:
                         self.video_widget.loading_overlay.show_stage("dub.stage.model")
                         self.mpv.pause()
@@ -786,20 +819,44 @@ class MainWindow(QMainWindow):
                             self.mpv.time_pos,
                             self.mpv.get_current_audio_track_index(),
                         )
+                        self.video_widget.show_toast("Dubbing enabled", 1500)
         else:
             self.cfg.dub.enabled = False
             self.act_dub_toggle.setChecked(False)
+            self.control_bar.set_dub_enabled(False)
+            self.control_bar.dub_chip.set_state("off")
             self._using_pregenerated_opus = False
             self._pregenerated_captions.clear()
             self.video_widget.set_caption("", "")
             self.sync.stop()
             self.video_widget.loading_overlay.hide_overlay()
+            # Restore original internal audio track in mpv so user can hear the original main stream audio
+            atracks = self.mpv.get_audio_tracks()
+            orig_track = next((t for t in atracks if not t.get("external")), None)
+            if orig_track is not None:
+                self.mpv.set_audio_track(orig_track["id"])
+            elif atracks:
+                self.mpv.set_audio_track(atracks[0]["id"])
+            self.mpv.set_mute(self.control_bar._muted)
+            self.mpv.set_volume(self.cfg.player.volume)
+            self.video_widget.show_toast("Dubbing disabled — playing original audio", 1500)
+            self.status_bar.showMessage("Dubbing disabled — playing original audio", 3000)
 
     def _play_without_dub(self) -> None:
         self.cfg.dub.enabled = False
         self.act_dub_toggle.setChecked(False)
+        self.control_bar.set_dub_enabled(False)
+        self.control_bar.dub_chip.set_state("off")
         self.sync.stop()
         self.video_widget.loading_overlay.hide_overlay()
+        atracks = self.mpv.get_audio_tracks()
+        orig_track = next((t for t in atracks if not t.get("external")), None)
+        if orig_track is not None:
+            self.mpv.set_audio_track(orig_track["id"])
+        elif atracks:
+            self.mpv.set_audio_track(atracks[0]["id"])
+        self.mpv.set_mute(self.control_bar._muted)
+        self.mpv.set_volume(self.cfg.player.volume)
         self.mpv.play()
 
     def set_dub_target_language(self, code: str) -> None:
@@ -846,6 +903,19 @@ class MainWindow(QMainWindow):
         if self.isFullScreen():
             self._exit_fullscreen()
         else:
+            self._pre_fullscreen_geom = self.geometry()
+            # Identify the screen where this window is currently located
+            center = self.geometry().center()
+            target_screen = QApplication.screenAt(center) or self.screen() or QApplication.primaryScreen()
+
+            if self.windowHandle() is None:
+                self.createWinId()
+            if self.windowHandle() and target_screen:
+                self.windowHandle().setScreen(target_screen)
+
+            if target_screen:
+                self.setGeometry(target_screen.geometry())
+
             self.menuBar().hide()
             self.status_bar.hide()
             self.showFullScreen()
@@ -858,6 +928,8 @@ class MainWindow(QMainWindow):
         if self.isFullScreen():
             self._autohide_timer.stop()
             self.showNormal()
+            if hasattr(self, "_pre_fullscreen_geom") and self._pre_fullscreen_geom:
+                self.setGeometry(self._pre_fullscreen_geom)
             self.menuBar().show()
             self.status_bar.show()
             self.control_bar.show()
@@ -1097,6 +1169,7 @@ class MainWindow(QMainWindow):
 
     def _on_dub_state_changed(self, st: str) -> None:
         self.control_bar.dub_chip.set_state(st)
+        self.control_bar.set_dub_enabled(st != "off" and self.cfg.dub.enabled)
         if st in ("ready", "off", "degraded", "error", "buffering"):
             self.video_widget.loading_overlay.hide_overlay()
             if st == "off" and self._current_source:

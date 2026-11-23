@@ -129,7 +129,7 @@ class DubConfig:
 
 @dataclass
 class TTSConfig:
-    engine: str = "auto"  # auto (mithi if downloaded & supported, else edge) | edge | mithi
+    engine: str = "edge"  # edge | mithi | auto (default is edge, mithi selectable if downloaded)
     voice: str = "bn-BD-NabanitaNeural"  # Edge TTS voice
     voice_by_language: dict[str, str] = field(default_factory=dict)
     rate: str = "+0%"
@@ -179,7 +179,7 @@ class CacheConfig:
 @dataclass
 class UIConfig:
     language: str = "en"
-    theme: str = "dark"
+    theme: str = "system"
     log_level: str = "INFO"
 
 
@@ -257,7 +257,7 @@ def validate_and_clamp(cfg: AppConfig) -> AppConfig:
     d.privacy_acknowledged = _as_bool(d.privacy_acknowledged, False)
 
     t = cfg.tts
-    t.engine = _as_choice(t.engine, "auto", ("auto", "edge", "mithi"))
+    t.engine = _as_choice(t.engine, "edge", ("edge", "mithi", "auto"))
     if not isinstance(t.voice, str) or not t.voice.strip():
         t.voice = "bn-BD-NabanitaNeural"
     if not isinstance(t.voice_by_language, dict):
@@ -289,6 +289,10 @@ def validate_and_clamp(cfg: AppConfig) -> AppConfig:
 
     tr_c = cfg.translate
     tr_c.provider = _as_choice(tr_c.provider, "google", ("google", "ai", "mymemory", "libretranslate"))
+    if tr_c.provider == "ai" and not tr_c.ai_api_key.strip():
+        tr_c.provider = "google"
+    if tr_c.provider == "libretranslate" and not tr_c.libretranslate_key.strip():
+        tr_c.provider = "google"
     tr_c.timeout_s = _as_int(tr_c.timeout_s, 20, 2, 120)
     tr_c.retries = _as_int(tr_c.retries, 3, 0, 10)
     if not isinstance(tr_c.libretranslate_url, str):
@@ -313,7 +317,7 @@ def validate_and_clamp(cfg: AppConfig) -> AppConfig:
 
     u = cfg.ui
     u.language = _as_choice(u.language, "en", ("en", "bn"))
-    u.theme = _as_choice(u.theme, "dark", ("dark", "light", "system"))
+    u.theme = _as_choice(u.theme, "system", ("dark", "light", "system"))
     u.log_level = _as_choice(u.log_level, "INFO", ("DEBUG", "INFO", "WARNING", "ERROR"))
 
     p = cfg.player
