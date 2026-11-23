@@ -1,0 +1,1026 @@
+"""Main application window tying together mpv, live dubbing, playlist, menus, and shortcuts."""
+
+from __future__ import annotations
+
+import base64
+import logging
+from pathlib import Path
+
+from PySide6.QtCore import QByteArray, Qt, QTimer
+from PySide6.QtGui import QAction, QCloseEvent, QKeySequence, QShortcut
+from PySide6.QtWidgets import (
+    QApplication,
+    QFileDialog,
+    QHBoxLayout,
+    QMainWindow,
+    QMenu,
+    QSplitter,
+    QStatusBar,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..config import (
+    AppConfig,
+    RecentFilesStore,
+    ResumeStore,
+    save_config,
+)
+from ..constants import (
+    APP_NAME,
+    ASPECT_RATIOS,
+    MEDIA_EXTENSIONS,
+    SPEED_PRESETS,
+    SUBTITLE_EXTENSIONS,
+    SUPPORTED_LANGUAGES,
+)
+from ..dub.asr import ASREngine
+from ..dub.audio_export import dub_audio_sidecar_path
+from ..dub.cache import CacheManager
+from ..dub.controller import SyncController
+from ..dub.model_manager import ModelManager
+from ..dub.pipeline import DubPipeline
+from ..dub.timeline import DubTimeline
+from ..dub.tts import EdgeTTSProvider, list_voices_cached, pick_default_voice
+from ..i18n import set_language, tr
+from ..logging_setup import set_log_level
+from ..paths import AppPaths
+from ..player.dub_audio_player import DubAudioPlayer
+from ..player.ducking import DuckController
+from ..player.mpv_backend import MpvBackend
+from ..utils.threads import run_in_thread
+from .control_bar import ControlBar
+from .dialogs import (
+    DiagnosticsDialog,
+    MediaInfoDialog,
+    OpenUrlDialog,
+    show_about_dialog,
+    show_privacy_note_if_needed,
+)
+from .model_manager_dialog import ModelManagerDialog, _open_folder_in_os
+from .playlist_panel import PlaylistPanel
+from .settings_dialog import SettingsDialog
+from .theme import apply_theme
+from .video_widget import VideoWidget
+
+logger = logging.getLogger(__name__)
+
+
+class MainWindow(QMainWindow):
+    """Primary desktop window for LiveDub Player."""
+
+    def __init__(
+        self,
+        cfg: AppConfig,
+        paths: AppPaths,
+        no_dub_cli: bool = False,
+        initial_files: list[str] | None = None,
+    ) -> None:
+        super().__init__()
+        self.cfg = cfg
+        self.paths = paths
+        if no_dub_cli:
+            self.cfg.dub.enabled = False
+
+        set_language(self.cfg.ui.language)
+        self.setWindowTitle(APP_NAME)
+        self.setMinimumSize(720, 480)
+        self.resize(1120, 680)
+
+        self.resume_store = ResumeStore(paths.resume_file)
+        self.recent_store = RecentFilesStore(paths.recent_file, max_items=cfg.player.recent_max)
+
+        cache_dir = Path(cfg.cache.dir) if cfg.cache.dir else paths.cache_dir
+        self.cache = CacheManager(cache_dir, max_gb=cfg.cache.max_gb)
+        self.model_manager = ModelManager(paths.models_dir)
+        self.tts = EdgeTTSProvider(concurrency=cfg.tts.concurrency)
+        self.timeline = DubTimeline(self)
+
+        # Central UI layout
+        central = QWidget(self)
+        self.setCentralWidget(central)
+        main_v = QVBoxLayout(central)
+        main_v.setContentsMargins(0, 0, 0, 0)
+        main_v.setSpacing(0)
+
+        self.splitter = QSplitter(Qt.Orientation.Horizontal, central)
+        self.video_widget = VideoWidget(self.splitter)
+        self.playlist_panel = PlaylistPanel(self.splitter)
+        self.playlist_panel.set_repeat_mode(cfg.player.repeat)
+        self.playlist_panel.set_shuffle_mode(cfg.player.shuffle)
+        self.playlist_panel.setVisible(cfg.window.playlist_visible)
+
+        self.splitter.addWidget(self.video_widget)
+        self.splitter.addWidget(self.playlist_panel)
+        self.splitter.setStretchFactor(0, 1)
+        self.splitter.setStretchFactor(1, 0)
+
+        self.control_bar = ControlBar(central)
+        self.control_bar.set_volume(cfg.player.volume)
+        self.control_bar.dub_chip.configure_meta(
+            cfg.dub.target_language, cfg.tts.voice, cfg.dub.buffer_seconds, cfg.dub.overflow_strategy
+        )
+
+        main_v.addWidget(self.splitter, 1)
+        main_v.addWidget(self.control_bar)
+
+        self.status_bar = QStatusBar(self)
+        self.setStatusBar(self.status_bar)
+
+        # Initialize mpv backends
+        self.mpv = MpvBackend(
+            wid=self.video_widget.get_wid(),
+            hwdec=cfg.player.hwdec,
+            vo=cfg.player.vo,
+            volume=cfg.player.volume,
+            parent=self,
+        )
+        self.dub_player = DubAudioPlayer(self)
+        self.mpv.set_audio_device(cfg.player.audio_device)
+        self.dub_player.set_device(cfg.player.audio_device)
+        self.mpv.set_subtitle_visibility(cfg.player.subtitle_visible)
+        self.mpv.set_subtitle_scale(cfg.player.subtitle_size)
+
+        self.duck = DuckController(self.mpv, self)
+        self.pipeline = DubPipeline(
+            cfg=self.cfg,
+            cache=self.cache,
+            tts=self.tts,
+            timeline=self.timeline,
+            models_dir=self.paths.models_dir,
+            parent=self,
+        )
+        self.sync = SyncController(
+            cfg=self.cfg,
+            mpv=self.mpv,
+            dub_player=self.dub_player,
+            duck=self.duck,
+            timeline=self.timeline,
+            pipeline=self.pipeline,
+            parent=self,
+        )
+
+        self._current_source: str = ""
+        self._current_duration: float = 0.0
+        self._rotation_deg: int = 0
+        self._zoom_fill: bool = False
+        self._dub_starting_for_file: bool = False
+        self._pregenerated_captions: list[tuple[float, float, str, str]] = []
+        self._using_pregenerated_opus: bool = False
+        self._shortcuts_list: list[QShortcut] = []
+
+        # Fullscreen auto-hide timer
+        self._autohide_timer = QTimer(self)
+        self._autohide_timer.setSingleShot(True)
+        self._autohide_timer.timeout.connect(self._hide_controls_in_fullscreen)
+
+        self._build_menus()
+        self._connect_signals()
+        self._bind_shortcuts()
+        self._restore_geometry()
+
+        # Pre-load Whisper model in background at app start if dubbing is enabled (§6.2.3)
+        if self.cfg.dub.enabled and self.model_manager.is_installed(self.cfg.model.id, self.cfg.model.dir):
+            mdir = self.model_manager.get_model_dir(self.cfg.model.id, self.cfg.model.dir)
+            run_in_thread(
+                ASREngine.instance().ensure_loaded,
+                mdir,
+                self.cfg.asr.device,
+                self.cfg.asr.compute_type,
+                self.cfg.asr.cpu_threads,
+            )
+
+        if initial_files:
+            self.open_sources(initial_files)
+
+    # ------------------------------------------------------------------ Menus
+    def _build_menus(self) -> None:
+        mb = self.menuBar()
+        mb.clear()
+
+        # File
+        m_file = mb.addMenu(tr("menu.file"))
+        m_file.addAction(tr("menu.open_file"), self.action_open_files)
+        m_file.addAction(tr("menu.open_folder"), self.action_open_folder)
+        m_file.addAction(tr("menu.open_url"), self.action_open_url)
+        self.m_recent = m_file.addMenu(tr("menu.recent_files"))
+        self._rebuild_recent_menu()
+        m_file.addSeparator()
+        m_file.addAction(tr("menu.quit"), self.close)
+
+        # Playback
+        m_play = mb.addMenu(tr("menu.playback"))
+        m_play.addAction(tr("menu.play_pause"), self.mpv.toggle_pause)
+        m_play.addAction(tr("menu.stop"), self.action_stop)
+        m_play.addAction(tr("menu.prev"), self.action_prev)
+        m_play.addAction(tr("menu.next"), self.action_next)
+        m_play.addSeparator()
+        m_spd = m_play.addMenu(tr("menu.speed"))
+        for spd in SPEED_PRESETS:
+            m_spd.addAction(f"{spd:.2g}×", lambda _=False, s=spd: self.set_playback_speed(s))
+        m_spd.addAction(tr("menu.speed_reset"), lambda: self.set_playback_speed(1.0))
+        m_play.addAction(tr("menu.frame_fwd"), lambda: self.mpv.frame_step(True))
+        m_play.addAction(tr("menu.frame_back"), lambda: self.mpv.frame_step(False))
+        m_play.addAction(tr("menu.chapter_prev"), lambda: self.mpv.chapter_step(-1))
+        m_play.addAction(tr("menu.chapter_next"), lambda: self.mpv.chapter_step(1))
+        m_play.addAction(tr("menu.ab_loop"), self.action_ab_loop)
+
+        # Audio
+        m_audio = mb.addMenu(tr("menu.audio"))
+        self.m_audio_tracks = m_audio.addMenu(tr("menu.audio_track"))
+        m_audio.addAction(tr("menu.audio_delay_up"), lambda: self.adjust_audio_delay(0.1))
+        m_audio.addAction(tr("menu.audio_delay_down"), lambda: self.adjust_audio_delay(-0.1))
+        m_audio.addAction(tr("menu.mute"), self.action_toggle_mute)
+
+        # Video
+        m_vid = mb.addMenu(tr("menu.video"))
+        m_ar = m_vid.addMenu(tr("menu.aspect_ratio"))
+        for label, val in ASPECT_RATIOS:
+            m_ar.addAction(label, lambda _=False, v=val: self.mpv.set_aspect_ratio(v))
+        m_vid.addAction(tr("menu.rotate"), self.action_rotate_video)
+        m_vid.addAction(tr("menu.zoom_fit"), lambda: self.mpv.set_zoom_fill(False))
+        m_vid.addAction(tr("menu.zoom_fill"), lambda: self.mpv.set_zoom_fill(True))
+        m_vid.addSeparator()
+        m_vid.addAction(tr("menu.fullscreen"), self.action_toggle_fullscreen)
+        self.act_ontop = m_vid.addAction(tr("menu.always_on_top"), self.action_toggle_ontop)
+        self.act_ontop.setCheckable(True)
+        self.act_ontop.setChecked(self.cfg.window.always_on_top)
+        m_vid.addAction(tr("menu.screenshot"), self.action_screenshot)
+
+        # Subtitles
+        m_sub = mb.addMenu(tr("menu.subtitles"))
+        self.m_sub_tracks = m_sub.addMenu(tr("menu.sub_track"))
+        m_sub.addAction(tr("menu.sub_load"), self.action_load_subtitle)
+        self.act_sub_vis = m_sub.addAction(tr("menu.sub_visible"), self.action_toggle_sub_visible)
+        self.act_sub_vis.setCheckable(True)
+        self.act_sub_vis.setChecked(self.cfg.player.subtitle_visible)
+        m_sub.addAction(tr("menu.sub_delay_up"), lambda: self.adjust_sub_delay(0.1))
+        m_sub.addAction(tr("menu.sub_delay_down"), lambda: self.adjust_sub_delay(-0.1))
+
+        # Dubbing
+        m_dub = mb.addMenu(tr("menu.dubbing"))
+        self.act_dub_toggle = m_dub.addAction(tr("menu.dub_toggle"), self.action_toggle_dub)
+        self.act_dub_toggle.setCheckable(True)
+        self.act_dub_toggle.setChecked(self.cfg.dub.enabled)
+        self.m_dub_target = m_dub.addMenu(tr("menu.dub_target_lang"))
+        for code, name, _ in SUPPORTED_LANGUAGES:
+            a = self.m_dub_target.addAction(name, lambda _=False, c=code: self.set_dub_target_language(c))
+            a.setCheckable(True)
+            a.setChecked(code == self.cfg.dub.target_language)
+        self.m_dub_src = m_dub.addMenu(tr("menu.dub_source_lang"))
+        a_auto = self.m_dub_src.addAction("Auto-detect", lambda: self.set_dub_source_language("auto"))
+        a_auto.setCheckable(True)
+        a_auto.setChecked(self.cfg.dub.source_language == "auto")
+        for code, name, _ in SUPPORTED_LANGUAGES[:15]:
+            a = self.m_dub_src.addAction(name, lambda _=False, c=code: self.set_dub_source_language(c))
+            a.setCheckable(True)
+            a.setChecked(code == self.cfg.dub.source_language)
+        m_dub.addSeparator()
+        m_dub.addAction(tr("menu.dub_offset_up"), lambda: self.adjust_dub_offset(100))
+        m_dub.addAction(tr("menu.dub_offset_down"), lambda: self.adjust_dub_offset(-100))
+        m_dub.addAction(tr("menu.dub_settings"), lambda: self.open_settings(tab=2))
+
+        # View
+        m_view = mb.addMenu(tr("menu.view"))
+        m_view.addAction(tr("menu.playlist"), self.action_toggle_playlist)
+
+        # Tools
+        m_tools = mb.addMenu(tr("menu.tools"))
+        m_tools.addAction(tr("menu.model_manager"), lambda: self.open_model_manager())
+        m_tools.addAction(tr("menu.settings"), lambda: self.open_settings(tab=0))
+        m_tools.addAction(tr("menu.media_info"), self.action_media_info)
+        m_tools.addAction(tr("menu.diagnostics"), self.action_diagnostics)
+
+        # Help
+        m_help = mb.addMenu(tr("menu.help"))
+        m_help.addAction(tr("menu.open_logs"), lambda: _open_folder_in_os(self.paths.logs_dir))
+        m_help.addAction(tr("menu.about"), lambda: show_about_dialog(self))
+
+    def _rebuild_recent_menu(self) -> None:
+        self.m_recent.clear()
+        items = self.recent_store.items()
+        if not items:
+            a = self.m_recent.addAction("(Empty)")
+            a.setEnabled(False)
+        else:
+            for item in items:
+                label = Path(item).name if "://" not in item else item
+                self.m_recent.addAction(label, lambda _=False, p=item: self.open_sources([p]))
+            self.m_recent.addSeparator()
+            self.m_recent.addAction(tr("menu.clear_recent"), self._clear_recent)
+
+    def _clear_recent(self) -> None:
+        self.recent_store.clear()
+        self._rebuild_recent_menu()
+
+    # ------------------------------------------------------------------ Signals
+    def _connect_signals(self) -> None:
+        # mpv -> UI & sync
+        self.mpv.time_pos_changed.connect(self._on_time_pos)
+        self.mpv.duration_changed.connect(self._on_duration)
+        self.mpv.pause_changed.connect(self._on_pause_changed)
+        self.mpv.eof_reached.connect(self._on_eof)
+        self.mpv.file_loaded.connect(self._on_file_loaded)
+        self.mpv.tracks_changed.connect(self._rebuild_track_menus)
+
+        # Video widget
+        self.video_widget.double_clicked.connect(self.action_toggle_fullscreen)
+        self.video_widget.wheel_delta.connect(lambda d: self.adjust_volume(d * 5))
+        self.video_widget.files_dropped.connect(self.open_sources)
+        self.video_widget.context_menu_requested.connect(self._show_video_context_menu)
+        self.video_widget.mouse_moved.connect(self._on_video_mouse_move)
+        self.video_widget.loading_overlay.play_without_dub_clicked.connect(self._play_without_dub)
+
+        # Control bar
+        self.control_bar.play_pause_clicked.connect(self.action_toggle_play_pause)
+        self.control_bar.stop_clicked.connect(self.action_stop)
+        self.control_bar.prev_clicked.connect(self.action_prev)
+        self.control_bar.next_clicked.connect(self.action_next)
+        self.control_bar.seek_requested.connect(self.seek_to)
+        self.control_bar.volume_changed.connect(self.set_volume)
+        self.control_bar.mute_toggled.connect(self.action_toggle_mute)
+        self.control_bar.speed_selected.connect(self.set_playback_speed)
+        self.control_bar.subtitles_clicked.connect(self.action_toggle_sub_visible)
+        self.control_bar.playlist_clicked.connect(self.action_toggle_playlist)
+        self.control_bar.fullscreen_clicked.connect(self.action_toggle_fullscreen)
+
+        # Dub chip
+        chip = self.control_bar.dub_chip
+        chip.toggle_requested.connect(self.action_toggle_dub)
+        chip.quick_target_lang_changed.connect(self.set_dub_target_language)
+        chip.quick_buffer_changed.connect(self.set_dub_buffer)
+        chip.quick_strategy_changed.connect(self.set_dub_strategy)
+        chip.open_dub_settings_requested.connect(lambda: self.open_settings(tab=2))
+        chip.open_diagnostics_requested.connect(self.action_diagnostics)
+
+        # Playlist
+        self.playlist_panel.item_activated.connect(self._load_media)
+        self.playlist_panel.repeat_changed.connect(self._on_repeat_changed)
+        self.playlist_panel.shuffle_changed.connect(self._on_shuffle_changed)
+
+        # Sync & pipeline
+        self.sync.state_changed.connect(self._on_dub_state_changed)
+        self.sync.caption_changed.connect(self.video_widget.set_caption)
+        self.sync.status_detail.connect(self.control_bar.dub_chip.update_detail)
+        self.sync.toast_requested.connect(lambda key: self.video_widget.show_toast(tr(key)))
+        self.sync.buffering_changed.connect(self._on_buffering_changed)
+        self.sync.status_message.connect(self.status_bar.showMessage)
+
+        self.pipeline.stage_changed.connect(self._on_pipeline_stage)
+        self.pipeline.dub_script_saved.connect(
+            lambda p: self.status_bar.showMessage(f"Full dub script saved: {Path(p).name}", 6000)
+        )
+        self.pipeline.dub_audio_saved.connect(
+            lambda p: self.status_bar.showMessage(f"Compressed dub audio saved: {Path(p).name}", 8000)
+        )
+        self.pipeline.same_language_detected.connect(
+            lambda lang: self.video_widget.show_toast(tr("dub.same_language", lang=lang))
+        )
+        self.timeline.ready_until_changed.connect(self._on_ready_until_changed)
+
+    def _bind_shortcuts(self) -> None:
+        for sc in self._shortcuts_list:
+            sc.setParent(None)
+            sc.deleteLater()
+        self._shortcuts_list.clear()
+
+        actions_map = {
+            "play_pause": self.action_toggle_play_pause,
+            "play_pause_alt": self.action_toggle_play_pause,
+            "open_file": self.action_open_files,
+            "open_url": self.action_open_url,
+            "seek_back_short": lambda: self.seek_relative(-self.cfg.player.seek_short),
+            "seek_fwd_short": lambda: self.seek_relative(self.cfg.player.seek_short),
+            "seek_back_tiny": lambda: self.seek_relative(-1),
+            "seek_fwd_tiny": lambda: self.seek_relative(1),
+            "seek_back_long": lambda: self.seek_relative(-self.cfg.player.seek_long),
+            "seek_fwd_long": lambda: self.seek_relative(self.cfg.player.seek_long),
+            "volume_up": lambda: self.adjust_volume(5),
+            "volume_down": lambda: self.adjust_volume(-5),
+            "mute": self.action_toggle_mute,
+            "fullscreen": self.action_toggle_fullscreen,
+            "toggle_playlist": self.action_toggle_playlist,
+            "always_on_top": self.action_toggle_ontop,
+            "next_track": self.action_next,
+            "prev_track": self.action_prev,
+            "speed_down": lambda: self.set_playback_speed(self.mpv.speed - 0.25),
+            "speed_up": lambda: self.set_playback_speed(self.mpv.speed + 0.25),
+            "speed_reset": lambda: self.set_playback_speed(1.0),
+            "frame_back": lambda: self.mpv.frame_step(False),
+            "frame_fwd": lambda: self.mpv.frame_step(True),
+            "screenshot": self.action_screenshot,
+            "ab_loop": self.action_ab_loop,
+            "media_info": self.action_media_info,
+            "sub_track": self.action_cycle_sub_track,
+            "sub_visible": self.action_toggle_sub_visible,
+            "audio_track": self.action_cycle_audio_track,
+            "sub_delay_down": lambda: self.adjust_sub_delay(-0.1),
+            "sub_delay_up": lambda: self.adjust_sub_delay(0.1),
+            "audio_delay_down": lambda: self.adjust_audio_delay(-0.1),
+            "audio_delay_up": lambda: self.adjust_audio_delay(0.1),
+            "toggle_dub": self.action_toggle_dub,
+            "dub_offset_down": lambda: self.adjust_dub_offset(-100),
+            "dub_offset_up": lambda: self.adjust_dub_offset(100),
+            "dub_settings": lambda: self.open_settings(tab=2),
+            "settings": lambda: self.open_settings(tab=0),
+            "quit": self.close,
+        }
+        for key, fn in actions_map.items():
+            seq = self.cfg.shortcuts.get(key, "")
+            if seq:
+                sc = QShortcut(QKeySequence(seq), self)
+                sc.activated.connect(fn)
+                self._shortcuts_list.append(sc)
+
+        # Esc always exits fullscreen
+        esc = QShortcut(QKeySequence("Escape"), self)
+        esc.activated.connect(self._exit_fullscreen)
+        self._shortcuts_list.append(esc)
+
+    # ------------------------------------------------------------------ Media loading
+    def open_sources(self, sources: list[str]) -> None:
+        expanded: list[str] = []
+        for src in sources:
+            p = Path(src)
+            if p.is_dir():
+                for child in sorted(p.rglob("*")):
+                    if child.is_file() and child.suffix.lower() in MEDIA_EXTENSIONS:
+                        expanded.append(str(child))
+            else:
+                expanded.append(src)
+        if not expanded:
+            return
+        self.playlist_panel.add_items(expanded, play_first=True)
+
+    def _load_media(self, source: str) -> None:
+        if self._current_source and self.cfg.player.resume_position:
+            self.resume_store.set(self._current_source, self.mpv.time_pos)
+
+        self.sync.stop()
+        self._current_source = source
+        self._current_duration = 0.0
+        self._pregenerated_captions.clear()
+        self._using_pregenerated_opus = False
+        self.video_widget.set_caption("", "")
+        self.video_widget.set_idle(False)
+        self.playlist_panel.set_current_source(source)
+        self.recent_store.add(source)
+        self._rebuild_recent_menu()
+
+        start_pos = self.resume_store.get(source) if self.cfg.player.resume_position else 0.0
+        dub_on = self.cfg.dub.enabled and self.model_manager.is_installed(self.cfg.model.id, self.cfg.model.dir)
+        self._dub_starting_for_file = dub_on
+
+        if dub_on:
+            self.video_widget.loading_overlay.show_stage("dub.stage.model")
+            self.mpv.load(source, start_paused=True, start_pos=start_pos)
+        else:
+            self.video_widget.loading_overlay.hide_overlay()
+            self.mpv.load(source, start_paused=False, start_pos=start_pos)
+
+        title = Path(source).name if "://" not in source else source
+        self.setWindowTitle(f"{title} — {APP_NAME}")
+
+    def _on_file_loaded(self) -> None:
+        self._rebuild_track_menus()
+        if not self._dub_starting_for_file:
+            return
+        self._dub_starting_for_file = False
+
+        atracks = self.mpv.get_audio_tracks()
+        if not atracks:
+            self.video_widget.loading_overlay.hide_overlay()
+            self.video_widget.show_toast(tr("dub.no_audio_track"))
+            self.mpv.play()
+            return
+
+        dur = self.mpv.duration or self._current_duration
+        if dur <= 0:
+            # Wait briefly for duration property
+            QTimer.singleShot(250, self._start_dub_after_duration)
+            return
+        self._start_dub_after_duration()
+
+    def _start_dub_after_duration(self) -> None:
+        if not self.cfg.dub.enabled or not self._current_source:
+            return
+        dur = self.mpv.duration or 3600.0
+        pos = self.mpv.time_pos
+        if dur > 3.0 and pos >= dur - 2.5:
+            pos = 0.0
+            self.mpv.seek(0.0, relative=False)
+
+        # Fast-path: if compressed .dub.opus exists AND matches an up-to-date .dub script (v3+), play directly
+        opus_path = dub_audio_sidecar_path(self._current_source)
+        sidecar_path = DubPipeline._dub_sidecar_path(self._current_source)
+        sidecar_valid = (
+            sidecar_path is None
+            or not sidecar_path.exists()
+            or DubPipeline._load_dub_sidecar(sidecar_path, self.cfg.dub.target_language) is not None
+        )
+        if opus_path is not None and opus_path.exists() and opus_path.stat().st_size > 0 and sidecar_valid:
+            self._using_pregenerated_opus = True
+            self.mpv.add_external_audio(str(opus_path))
+            self.mpv.set_mute(self.control_bar._muted)
+            self.mpv.set_volume(self.cfg.player.volume)
+            self._load_pregenerated_captions(self._current_source)
+            self.video_widget.loading_overlay.hide_overlay()
+            self.control_bar.dub_chip.set_state("ready")
+            self.status_bar.showMessage(f"Playing saved dub audio: {opus_path.name}")
+            self.mpv.play()
+            return
+
+        track_idx = self.mpv.get_current_audio_track_index()
+        self.sync.start_for_media(self._current_source, dur, pos, track_idx)
+
+    def _load_pregenerated_captions(self, video_path: str) -> None:
+        sidecar = DubPipeline._dub_sidecar_path(video_path)
+        segs = DubPipeline._load_dub_sidecar(sidecar, self.cfg.dub.target_language)
+        if not segs:
+            return
+        self._pregenerated_captions = [
+            (
+                float(s["src_start"]),
+                float(s["src_end"]),
+                str(s.get("dst_text", "")),
+                str(s.get("src_text", "")),
+            )
+            for s in segs
+        ]
+
+    # ------------------------------------------------------------------ Actions
+    def action_open_files(self) -> None:
+        exts = " ".join(f"*{e}" for e in MEDIA_EXTENSIONS)
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "Open Media", "", f"Media Files ({exts});;All Files (*)"
+        )
+        if files:
+            self.open_sources(files)
+
+    def action_open_folder(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "Open Folder")
+        if folder:
+            self.open_sources([folder])
+
+    def action_open_url(self) -> None:
+        dlg = OpenUrlDialog(self)
+        if dlg.exec() and dlg.url():
+            self.open_sources([dlg.url()])
+
+    def action_stop(self) -> None:
+        if self._current_source and self.cfg.player.resume_position:
+            self.resume_store.set(self._current_source, self.mpv.time_pos)
+        self.sync.stop()
+        self.video_widget.loading_overlay.hide_overlay()
+        self.mpv.stop()
+        self._current_source = ""
+        self.video_widget.set_idle(True)
+        self.setWindowTitle(APP_NAME)
+
+    def action_next(self) -> None:
+        nxt = self.playlist_panel.next_source(auto_advance=False)
+        if nxt:
+            self._load_media(nxt)
+
+    def action_prev(self) -> None:
+        prv = self.playlist_panel.prev_source()
+        if prv:
+            self._load_media(prv)
+
+    def seek_to(self, seconds: float) -> None:
+        target = max(0.0, min(self._current_duration or seconds, seconds))
+        self.mpv.seek(target, relative=False)
+        if self.sync.is_active:
+            inside = self.sync.handle_seek(
+                target,
+                self._current_source,
+                self._current_duration or 3600.0,
+                self.mpv.get_current_audio_track_index(),
+            )
+            if not inside:
+                self.video_widget.loading_overlay.show_stage("dub.stage.extract")
+
+    def seek_relative(self, delta: float) -> None:
+        self.seek_to(self.mpv.time_pos + delta)
+
+    def set_volume(self, vol: int) -> None:
+        vol = max(0, min(130, int(vol)))
+        self.cfg.player.volume = vol
+        self.control_bar.set_volume(vol)
+        self.sync.set_user_volume(vol)
+
+    def adjust_volume(self, delta: int) -> None:
+        self.set_volume(self.cfg.player.volume + delta)
+        self.video_widget.show_toast(f"Volume: {self.cfg.player.volume}%", 1200)
+
+    def action_toggle_mute(self) -> None:
+        muted = not self.control_bar._muted
+        self.control_bar.set_muted(muted)
+        self.sync.set_user_mute(muted)
+
+    def set_playback_speed(self, speed: float) -> None:
+        spd = round(max(0.25, min(4.0, speed)), 2)
+        self.mpv.set_speed(spd)
+        self.control_bar.set_speed(spd)
+        self.sync.handle_user_speed_change(spd)
+        self.video_widget.show_toast(f"Speed: {spd:.2g}×", 1200)
+
+    def action_ab_loop(self) -> None:
+        self.video_widget.show_toast(self.mpv.cycle_ab_loop(), 2000)
+
+    def action_rotate_video(self) -> None:
+        self._rotation_deg = (self._rotation_deg + 90) % 360
+        self.mpv.set_rotation(self._rotation_deg)
+
+    def action_screenshot(self) -> None:
+        shot_dir = Path(self.cfg.player.screenshot_dir) if self.cfg.player.screenshot_dir else self.paths.default_screenshot_dir()
+        res = self.mpv.take_screenshot(shot_dir)
+        if res:
+            self.video_widget.show_toast(f"Screenshot saved to {shot_dir}", 2000)
+
+    def action_load_subtitle(self) -> None:
+        exts = " ".join(f"*{e}" for e in SUBTITLE_EXTENSIONS)
+        path, _ = QFileDialog.getOpenFileName(self, "Load Subtitle", "", f"Subtitles ({exts});;All (*)")
+        if path:
+            self.mpv.add_external_subtitle(path)
+
+    def action_toggle_sub_visible(self) -> None:
+        self.cfg.player.subtitle_visible = not self.cfg.player.subtitle_visible
+        self.mpv.set_subtitle_visibility(self.cfg.player.subtitle_visible)
+        self.act_sub_vis.setChecked(self.cfg.player.subtitle_visible)
+
+    def adjust_sub_delay(self, delta_s: float) -> None:
+        new_d = self.mpv.get_subtitle_delay() + delta_s
+        self.mpv.set_subtitle_delay(new_d)
+        self.video_widget.show_toast(f"Subtitle delay: {new_d * 1000:+.0f} ms", 1200)
+
+    def adjust_audio_delay(self, delta_s: float) -> None:
+        new_d = self.mpv.get_audio_delay() + delta_s
+        self.mpv.set_audio_delay(new_d)
+        self.video_widget.show_toast(f"Audio delay: {new_d * 1000:+.0f} ms", 1200)
+
+    def adjust_dub_offset(self, delta_ms: int) -> None:
+        self.cfg.dub.audio_offset_ms = max(-2000, min(2000, self.cfg.dub.audio_offset_ms + delta_ms))
+        self.video_widget.show_toast(f"Dub offset: {self.cfg.dub.audio_offset_ms:+d} ms", 1200)
+
+    def action_cycle_audio_track(self) -> None:
+        tracks = self.mpv.get_audio_tracks()
+        if not tracks:
+            return
+        cur_idx = self.mpv.get_current_audio_track_index()
+        nxt = tracks[(cur_idx + 1) % len(tracks)]
+        self.select_audio_track(nxt["id"])
+
+    def select_audio_track(self, track_id: int) -> None:
+        self.mpv.set_audio_track(track_id)
+        if self.sync.is_active and self._current_source:
+            self.sync.reanchor(
+                self._current_source,
+                self._current_duration or 3600.0,
+                self.mpv.get_current_audio_track_index(),
+            )
+
+    def action_cycle_sub_track(self) -> None:
+        tracks = self.mpv.get_subtitle_tracks()
+        if not tracks:
+            return
+        ids = [t["id"] for t in tracks]
+        self.mpv.set_subtitle_track(ids[0])
+
+    # ------------------------------------------------------------------ Dubbing control
+    def action_toggle_dub(self) -> None:
+        if not self.cfg.dub.enabled:
+            if not self.model_manager.is_installed(self.cfg.model.id, self.cfg.model.dir):
+                self.open_model_manager(banner_msg=tr("dub.need_model"))
+                self.act_dub_toggle.setChecked(False)
+                return
+            if not show_privacy_note_if_needed(self.cfg, self):
+                self.act_dub_toggle.setChecked(False)
+                return
+            self.cfg.dub.enabled = True
+            self.act_dub_toggle.setChecked(True)
+            if self._current_source:
+                atracks = self.mpv.get_audio_tracks()
+                if not atracks:
+                    self.video_widget.show_toast(tr("dub.no_audio_track"))
+                else:
+                    opus_path = dub_audio_sidecar_path(self._current_source)
+                    if opus_path is not None and opus_path.exists() and opus_path.stat().st_size > 0:
+                        self._start_dub_after_duration()
+                    else:
+                        self.video_widget.loading_overlay.show_stage("dub.stage.model")
+                        self.mpv.pause()
+                        self.sync.start_for_media(
+                            self._current_source,
+                            self._current_duration or 3600.0,
+                            self.mpv.time_pos,
+                            self.mpv.get_current_audio_track_index(),
+                        )
+        else:
+            self.cfg.dub.enabled = False
+            self.act_dub_toggle.setChecked(False)
+            self._using_pregenerated_opus = False
+            self._pregenerated_captions.clear()
+            self.video_widget.set_caption("", "")
+            self.sync.stop()
+            self.video_widget.loading_overlay.hide_overlay()
+
+    def _play_without_dub(self) -> None:
+        self.cfg.dub.enabled = False
+        self.act_dub_toggle.setChecked(False)
+        self.sync.stop()
+        self.video_widget.loading_overlay.hide_overlay()
+        self.mpv.play()
+
+    def set_dub_target_language(self, code: str) -> None:
+        self.cfg.dub.target_language = code
+        voices = list_voices_cached(self.tts, self.cache.cache_dir)
+        self.cfg.tts.voice = pick_default_voice(code, self.cfg.tts.voice_by_language, voices)
+        self.cfg.tts.voice_by_language[code] = self.cfg.tts.voice
+        self._sync_dub_meta()
+        if self.sync.is_active and self._current_source:
+            self.sync.reanchor(
+                self._current_source,
+                self._current_duration or 3600.0,
+                self.mpv.get_current_audio_track_index(),
+            )
+
+    def set_dub_source_language(self, code: str) -> None:
+        self.cfg.dub.source_language = code
+        if self.sync.is_active and self._current_source:
+            self.sync.reanchor(
+                self._current_source,
+                self._current_duration or 3600.0,
+                self.mpv.get_current_audio_track_index(),
+            )
+
+    def set_dub_buffer(self, sec: int) -> None:
+        self.cfg.dub.buffer_seconds = sec
+        self._sync_dub_meta()
+
+    def set_dub_strategy(self, strat: str) -> None:
+        self.cfg.dub.overflow_strategy = strat
+        self._sync_dub_meta()
+        self.sync.update_config(self.cfg)
+
+    def _sync_dub_meta(self) -> None:
+        self.control_bar.dub_chip.configure_meta(
+            self.cfg.dub.target_language,
+            self.cfg.tts.voice,
+            self.cfg.dub.buffer_seconds,
+            self.cfg.dub.overflow_strategy,
+        )
+
+    # ------------------------------------------------------------------ Fullscreen / UI helpers
+    def action_toggle_fullscreen(self) -> None:
+        if self.isFullScreen():
+            self._exit_fullscreen()
+        else:
+            self.menuBar().hide()
+            self.status_bar.hide()
+            self.showFullScreen()
+            self._autohide_timer.start(self.cfg.player.controls_autohide_s * 1000)
+
+    def _exit_fullscreen(self) -> None:
+        if self.isFullScreen():
+            self._autohide_timer.stop()
+            self.showNormal()
+            self.menuBar().show()
+            self.status_bar.show()
+            self.control_bar.show()
+            self.video_widget.unsetCursor()
+
+    def _hide_controls_in_fullscreen(self) -> None:
+        if self.isFullScreen():
+            self.control_bar.hide()
+            self.video_widget.setCursor(Qt.CursorShape.BlankCursor)
+
+    def _on_video_mouse_move(self) -> None:
+        if self.isFullScreen():
+            self.control_bar.show()
+            self.video_widget.unsetCursor()
+            self._autohide_timer.start(self.cfg.player.controls_autohide_s * 1000)
+
+    def action_toggle_playlist(self) -> None:
+        vis = not self.playlist_panel.isVisible()
+        self.playlist_panel.setVisible(vis)
+        self.cfg.window.playlist_visible = vis
+
+    def action_toggle_ontop(self) -> None:
+        ontop = not self.cfg.window.always_on_top
+        self.cfg.window.always_on_top = ontop
+        self.act_ontop.setChecked(ontop)
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, ontop)
+        self.show()
+
+    def open_model_manager(self, banner_msg: str = "") -> None:
+        dlg = ModelManagerDialog(self.model_manager, self.cfg, banner_msg=banner_msg, parent=self)
+        dlg.enable_dub_requested.connect(self.action_toggle_dub)
+        dlg.exec()
+
+    def open_settings(self, tab: int = 0) -> None:
+        dlg = SettingsDialog(
+            cfg=self.cfg,
+            paths=self.paths,
+            cache=self.cache,
+            model_manager=self.model_manager,
+            tts=self.tts,
+            dub_player=self.dub_player,
+            audio_devices=self.mpv.get_audio_devices(),
+            initial_tab=tab,
+            parent=self,
+        )
+        dlg.settings_applied.connect(self._apply_new_config)
+        dlg.exec()
+
+    def _apply_new_config(self, new_cfg: AppConfig) -> None:
+        old_lang = self.cfg.ui.language
+        old_theme = self.cfg.ui.theme
+        reanchor_needed = (
+            new_cfg.dub.target_language != self.cfg.dub.target_language
+            or new_cfg.dub.source_language != self.cfg.dub.source_language
+            or new_cfg.tts.voice != self.cfg.tts.voice
+            or new_cfg.tts.rate != self.cfg.tts.rate
+        )
+        was_dub_enabled = self.cfg.dub.enabled
+        self.cfg = new_cfg
+        save_config(self.cfg, self.paths.config_file)
+
+        self.cache.set_max_gb(self.cfg.cache.max_gb)
+        set_log_level(self.cfg.ui.log_level)
+        self.recent_store.set_max(self.cfg.player.recent_max)
+        self.mpv.set_audio_device(self.cfg.player.audio_device)
+        self.dub_player.set_device(self.cfg.player.audio_device)
+        self.mpv.set_subtitle_scale(self.cfg.player.subtitle_size)
+        self.pipeline.update_config(self.cfg)
+        self.sync.update_config(self.cfg)
+        self._sync_dub_meta()
+        self._bind_shortcuts()
+
+        if self.cfg.ui.theme != old_theme or self.cfg.ui.language != old_lang:
+            set_language(self.cfg.ui.language)
+            app = QApplication.instance()
+            if isinstance(app, QApplication):
+                apply_theme(app, self.cfg.ui.theme, self.cfg.ui.language)
+            self._build_menus()
+
+        if self.cfg.dub.enabled and not was_dub_enabled:
+            self.cfg.dub.enabled = False
+            self.action_toggle_dub()
+        elif not self.cfg.dub.enabled and was_dub_enabled:
+            self.sync.stop()
+            self.video_widget.loading_overlay.hide_overlay()
+        elif reanchor_needed and self.sync.is_active and self._current_source:
+            self.sync.reanchor(
+                self._current_source,
+                self._current_duration or 3600.0,
+                self.mpv.get_current_audio_track_index(),
+            )
+
+    def action_media_info(self) -> None:
+        MediaInfoDialog(self.mpv.get_media_info(), self).exec()
+
+    def action_diagnostics(self) -> None:
+        DiagnosticsDialog(self.mpv.mpv_version, self.cfg, self.model_manager, self.tts, self).exec()
+
+    # ------------------------------------------------------------------ Event handlers
+    def _on_time_pos(self, pos: float) -> None:
+        self.control_bar.set_position(pos)
+        if self._using_pregenerated_opus and self._pregenerated_captions:
+            dst, src = "", ""
+            for s_t, e_t, d_txt, s_txt in self._pregenerated_captions:
+                if s_t <= pos <= e_t + 0.3:
+                    dst = d_txt if self.cfg.dub.show_dub_captions else ""
+                    src = s_txt if self.cfg.dub.show_source_captions else ""
+                    break
+            self.video_widget.set_caption(dst, src)
+
+    def _on_duration(self, dur: float) -> None:
+        self._current_duration = dur
+        self.control_bar.set_duration(dur)
+
+    def _on_pause_changed(self, paused: bool) -> None:
+        if paused and self.sync.is_active and self.sync.is_internal_pause():
+            # Video pause was triggered internally by SyncController (startup/hold/buffering);
+            # never treat it as a user pause (which would pause dub audio and deadlock!).
+            return
+        self.control_bar.set_paused(paused)
+        self.sync.handle_user_pause(paused)
+
+    def _on_eof(self) -> None:
+        if self.sync.handle_eof():
+            return
+        if self._current_source and self.cfg.player.resume_position:
+            self.resume_store.set(self._current_source, 0.0)
+        if self.cfg.player.autoplay_next:
+            nxt = self.playlist_panel.next_source(auto_advance=True)
+            if nxt:
+                self._load_media(nxt)
+
+    def action_toggle_play_pause(self) -> None:
+        if self.sync.is_active and self.sync.is_internal_pause():
+            if self.sync._user_paused:
+                self.sync.handle_user_pause(False)
+                self.control_bar.set_paused(False)
+            else:
+                self.sync.handle_user_pause(True)
+                self.control_bar.set_paused(True)
+            return
+        self.mpv.toggle_pause()
+
+    def _on_pipeline_stage(self, stage_key: str) -> None:
+        label = tr(stage_key) if stage_key.startswith("dub.") else stage_key
+        title_base = Path(self._current_source).name if self._current_source and "://" not in self._current_source else (self._current_source or APP_NAME)
+        if self.sync.state == "loading":
+            self.video_widget.loading_overlay.show_stage(stage_key)
+        else:
+            self.video_widget.loading_overlay.hide_overlay()
+        if self._current_source:
+            self.setWindowTitle(f"{title_base} [{label}] — {APP_NAME}")
+        self.status_bar.showMessage(f"Dubbing: {label}")
+
+    def _on_dub_state_changed(self, st: str) -> None:
+        self.control_bar.dub_chip.set_state(st)
+        if st in ("ready", "off", "degraded", "error", "buffering"):
+            self.video_widget.loading_overlay.hide_overlay()
+            if st == "off" and self._current_source:
+                title_base = Path(self._current_source).name if "://" not in self._current_source else self._current_source
+                self.setWindowTitle(f"{title_base} — {APP_NAME}")
+        self._on_ready_until_changed(self.timeline.ready_until)
+
+    def _on_buffering_changed(self, buffering: bool) -> None:
+        # Never cover the video with 'Waiting for dubbing...' overlay during playback;
+        # show buffering state in the title bar, status bar, and Dub chip instead.
+        self.video_widget.loading_overlay.hide_overlay()
+        if buffering and self._current_source:
+            title_base = Path(self._current_source).name if "://" not in self._current_source else self._current_source
+            self.setWindowTitle(f"{title_base} [{tr('dub.waiting')}] — {APP_NAME}")
+            self.status_bar.showMessage(tr("dub.waiting"))
+
+    def _on_ready_until_changed(self, ready_until: float) -> None:
+        self.control_bar.seek_bar.set_dub_ready_range(
+            self.sync.is_active, self.timeline.window_start, ready_until
+        )
+
+    def _on_repeat_changed(self, mode: str) -> None:
+        self.cfg.player.repeat = mode
+
+    def _on_shuffle_changed(self, enabled: bool) -> None:
+        self.cfg.player.shuffle = enabled
+
+    def _rebuild_track_menus(self, _tracks=None) -> None:
+        self.m_audio_tracks.clear()
+        for t in self.mpv.get_audio_tracks():
+            tid = t.get("id")
+            label = f"#{tid} {t.get('lang', '')} {t.get('title', '')}".strip()
+            a = self.m_audio_tracks.addAction(label, lambda _=False, i=tid: self.select_audio_track(i))
+            a.setCheckable(True)
+            a.setChecked(bool(t.get("selected")))
+
+        self.m_sub_tracks.clear()
+        for t in self.mpv.get_subtitle_tracks():
+            tid = t.get("id")
+            label = f"#{tid} {t.get('lang', '')} {t.get('title', '')}".strip()
+            a = self.m_sub_tracks.addAction(label, lambda _=False, i=tid: self.mpv.set_subtitle_track(i))
+            a.setCheckable(True)
+            a.setChecked(bool(t.get("selected")))
+
+    def _show_video_context_menu(self, global_pos) -> None:
+        menu = QMenu(self)
+        menu.addAction(tr("menu.play_pause"), self.mpv.toggle_pause)
+        menu.addAction(tr("menu.stop"), self.action_stop)
+        menu.addSeparator()
+        menu.addAction(tr("menu.dub_toggle"), self.action_toggle_dub)
+        menu.addAction(tr("menu.fullscreen"), self.action_toggle_fullscreen)
+        menu.addAction(tr("menu.screenshot"), self.action_screenshot)
+        menu.addSeparator()
+        menu.addAction(tr("menu.settings"), lambda: self.open_settings(tab=0))
+        menu.exec(global_pos)
+
+    def _restore_geometry(self) -> None:
+        if self.cfg.window.remember_geometry and self.cfg.window.geometry:
+            try:
+                self.restoreGeometry(QByteArray.fromBase64(self.cfg.window.geometry.encode("ascii")))
+            except Exception:
+                pass
+        if self.width() < 720 or self.height() < 480:
+            self.resize(1120, 680)
+        if self.cfg.window.always_on_top:
+            self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if self._current_source and self.cfg.player.resume_position:
+            self.resume_store.set(self._current_source, self.mpv.time_pos)
+        self.resume_store.flush()
+        self.recent_store.flush()
+
+        if self.cfg.window.remember_geometry and not self.isFullScreen():
+            self.cfg.window.geometry = bytes(self.saveGeometry().toBase64()).decode("ascii")
+
+        save_config(self.cfg, self.paths.config_file)
+        self.sync.stop()
+        self.tts.shutdown()
+        self.dub_player.shutdown()
+        self.mpv.shutdown()
+        self.cache.close()
+        super().closeEvent(event)

@@ -1,0 +1,787 @@
+"""Full 9-tab Settings dialog (§11) with live preview, conflict detection, and per-tab reset."""
+
+from __future__ import annotations
+
+import copy
+import re
+import tempfile
+from pathlib import Path
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
+    QHBoxLayout,
+    QKeySequenceEdit,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QSlider,
+    QSpinBox,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..config import AppConfig, DEFAULT_SHORTCUTS, reset_section, validate_and_clamp
+from ..constants import AI_PROVIDER_PRESETS, DEFAULT_AI_SYSTEM_PROMPT, SUPPORTED_LANGUAGES
+from ..dub.cache import CacheManager
+from ..dub.model_manager import ModelManager
+from ..dub.tts import (
+    EdgeTTSProvider,
+    VoiceInfo,
+    filter_voices_for_language,
+    list_voices_cached,
+    pick_default_voice,
+)
+from ..i18n import tr
+from ..paths import AppPaths
+from ..player.dub_audio_player import DubAudioPlayer
+from ..utils.threads import run_in_thread
+from .model_manager_dialog import ModelManagerWidget, _open_folder_in_os
+from .shortcuts import SHORTCUT_LABELS, find_shortcut_conflicts
+
+
+def _parse_pct_int(s: str) -> int:
+    m = re.search(r"-?\d+", s or "0")
+    return int(m.group(0)) if m else 0
+
+
+class SettingsDialog(QDialog):
+    """9-tab Settings dialog matching §11."""
+
+    settings_applied = Signal(object)  # AppConfig
+
+    def __init__(
+        self,
+        cfg: AppConfig,
+        paths: AppPaths,
+        cache: CacheManager,
+        model_manager: ModelManager,
+        tts: EdgeTTSProvider,
+        dub_player: DubAudioPlayer,
+        audio_devices: list[dict[str, str]],
+        initial_tab: int = 0,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Settings")
+        self.resize(760, 560)
+
+        self._orig_cfg = cfg
+        self._cfg = copy.deepcopy(cfg)
+        self._paths = paths
+        self._cache = cache
+        self._model_manager = model_manager
+        self._tts = tts
+        self._dub_player = dub_player
+        self._audio_devices = audio_devices
+        self._all_voices: list[VoiceInfo] = []
+
+        root = QVBoxLayout(self)
+        self.tabs = QTabWidget()
+        root.addWidget(self.tabs, 1)
+
+        self._build_general_tab()
+        self._build_playback_tab()
+        self._build_dubbing_tab()
+        self._build_sync_tab()
+        self._build_voice_tab()
+        self._build_model_tab()
+        self._build_translate_tab()
+        self._build_cache_tab()
+        self._build_shortcuts_tab()
+
+        self.tabs.setCurrentIndex(max(0, min(self.tabs.count() - 1, initial_tab)))
+
+        btn_row = QHBoxLayout()
+        self.btn_reset_tab = QPushButton(tr("btn.reset_defaults"))
+        self.btn_reset_tab.clicked.connect(self._reset_current_tab)
+        btn_row.addWidget(self.btn_reset_tab)
+        btn_row.addStretch(1)
+
+        box = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Apply
+            | QDialogButtonBox.StandardButton.Cancel
+        )
+        box.accepted.connect(self._on_ok)
+        box.button(QDialogButtonBox.StandardButton.Apply).clicked.connect(self._on_apply)
+        box.rejected.connect(self.reject)
+        btn_row.addWidget(box)
+        root.addLayout(btn_row)
+
+        self._load_values_to_ui()
+        self._load_voices_async()
+
+    def _wrap_tab(self, inner: QWidget, title: str) -> None:
+        self.tabs.addTab(inner, title)
+
+    # --- 1. General ---
+    def _build_general_tab(self) -> None:
+        w = QWidget()
+        form = QFormLayout(w)
+        self.cmb_ui_lang = QComboBox()
+        self.cmb_ui_lang.addItem("English", "en")
+        self.cmb_ui_lang.addItem("বাংলা (Bangla)", "bn")
+        self.cmb_theme = QComboBox()
+        for t in ("dark", "light", "system"):
+            self.cmb_theme.addItem(t.capitalize(), t)
+        self.chk_resume = QCheckBox("Remember last playback position per file")
+        self.chk_autoplay = QCheckBox("Autoplay next item in playlist")
+        self.cmb_repeat = QComboBox()
+        for r in ("off", "one", "all"):
+            self.cmb_repeat.addItem(r.capitalize(), r)
+        self.cmb_hwdec = QComboBox()
+        for h in ("auto-safe", "auto", "vaapi", "nvdec", "no"):
+            self.cmb_hwdec.addItem(h, h)
+        self.ed_vo = QLineEdit()
+        self.ed_vo.setPlaceholderText("Default (leave blank; try 'x11' or 'gpu' if black video)")
+        self.ed_shot_dir = QLineEdit()
+        self.spn_recent_max = QSpinBox()
+        self.spn_recent_max.setRange(0, 50)
+        self.chk_remember_geom = QCheckBox("Remember window size and position")
+
+        form.addRow("UI Language:", self.cmb_ui_lang)
+        form.addRow("Theme:", self.cmb_theme)
+        form.addRow("Repeat:", self.cmb_repeat)
+        form.addRow("Hardware Decoding:", self.cmb_hwdec)
+        form.addRow("Video Output (Advanced):", self.ed_vo)
+        form.addRow("Screenshot Folder:", self.ed_shot_dir)
+        form.addRow("Max Recent Files:", self.spn_recent_max)
+        form.addRow("", self.chk_resume)
+        form.addRow("", self.chk_autoplay)
+        form.addRow("", self.chk_remember_geom)
+        self._wrap_tab(w, "General")
+
+    # --- 2. Playback / Audio ---
+    def _build_playback_tab(self) -> None:
+        w = QWidget()
+        form = QFormLayout(w)
+        self.spn_player_vol = QSpinBox()
+        self.spn_player_vol.setRange(0, 130)
+        self.spn_player_vol.setSuffix(" %")
+        self.cmb_audio_dev = QComboBox()
+        self.cmb_audio_dev.addItem("Auto (System Default)", "auto")
+        for d in self._audio_devices:
+            if d.get("name") and d["name"] != "auto":
+                self.cmb_audio_dev.addItem(d.get("description") or d["name"], d["name"])
+        self.spn_seek_short = QSpinBox()
+        self.spn_seek_short.setRange(1, 120)
+        self.spn_seek_short.setSuffix(" s")
+        self.spn_seek_long = QSpinBox()
+        self.spn_seek_long.setRange(5, 600)
+        self.spn_seek_long.setSuffix(" s")
+        self.spn_sub_size = QSpinBox()
+        self.spn_sub_size.setRange(15, 120)
+        self.chk_sub_vis = QCheckBox("Show subtitles by default")
+
+        form.addRow("Default Volume:", self.spn_player_vol)
+        form.addRow("Audio Output Device:", self.cmb_audio_dev)
+        form.addRow("Short Seek Step:", self.spn_seek_short)
+        form.addRow("Long Seek Step:", self.spn_seek_long)
+        form.addRow("Subtitle Font Size:", self.spn_sub_size)
+        form.addRow("", self.chk_sub_vis)
+        self._wrap_tab(w, "Playback / Audio")
+
+    # --- 3. Dubbing ---
+    def _build_dubbing_tab(self) -> None:
+        w = QWidget()
+        form = QFormLayout(w)
+        self.chk_dub_enabled = QCheckBox("Enable Live Dubbing")
+        self.cmb_target_lang = QComboBox()
+        for code, name, _ in SUPPORTED_LANGUAGES:
+            self.cmb_target_lang.addItem(name, code)
+        self.cmb_target_lang.currentIndexChanged.connect(self._on_target_lang_changed)
+
+        self.cmb_source_lang = QComboBox()
+        self.cmb_source_lang.addItem("Auto-detect", "auto")
+        for code, name, _ in SUPPORTED_LANGUAGES:
+            self.cmb_source_lang.addItem(name, code)
+
+        self.spn_buffer_s = QSpinBox()
+        self.spn_buffer_s.setRange(20, 300)
+        self.spn_buffer_s.setSuffix(" s")
+        self.spn_startup_s = QSpinBox()
+        self.spn_startup_s.setRange(5, 60)
+        self.spn_startup_s.setSuffix(" s")
+        self.spn_resume_ahead = QSpinBox()
+        self.spn_resume_ahead.setRange(2, 60)
+        self.spn_resume_ahead.setSuffix(" s")
+        self.spn_dub_vol = QSpinBox()
+        self.spn_dub_vol.setRange(0, 150)
+        self.spn_dub_vol.setSuffix(" %")
+        self.spn_orig_speech = QSpinBox()
+        self.spn_orig_speech.setRange(0, 100)
+        self.spn_orig_speech.setSuffix(" %")
+        self.spn_orig_other = QSpinBox()
+        self.spn_orig_other.setRange(0, 100)
+        self.spn_orig_other.setSuffix(" %")
+
+        self.chk_dub_caps = QCheckBox("Show translated dub captions")
+        self.chk_src_caps = QCheckBox("Show original recognised captions")
+        self.chk_skip_same = QCheckBox("Skip dubbing if video speech is already in target language")
+        self.chk_fallback_orig = QCheckBox("Play original audio when a segment fails")
+        self.chk_continuous_proc = QCheckBox("Continuously generate dubbing for full video without pausing")
+
+        form.addRow("", self.chk_dub_enabled)
+        form.addRow("Target Language:", self.cmb_target_lang)
+        form.addRow("Source Language:", self.cmb_source_lang)
+        form.addRow("Audio Buffer Window:", self.spn_buffer_s)
+        form.addRow("Startup Window:", self.spn_startup_s)
+        form.addRow("Resume Lookahead:", self.spn_resume_ahead)
+        form.addRow("Dub Volume:", self.spn_dub_vol)
+        form.addRow("Original Audio (during speech):", self.spn_orig_speech)
+        form.addRow("Original Audio (otherwise):", self.spn_orig_other)
+        form.addRow("", self.chk_dub_caps)
+        form.addRow("", self.chk_src_caps)
+        form.addRow("", self.chk_skip_same)
+        form.addRow("", self.chk_fallback_orig)
+        form.addRow("", self.chk_continuous_proc)
+        self._wrap_tab(w, "Dubbing")
+
+    # --- 4. Sync ---
+    def _build_sync_tab(self) -> None:
+        w = QWidget()
+        form = QFormLayout(w)
+
+        def _hint(txt: str) -> QLabel:
+            lbl = QLabel(txt)
+            lbl.setStyleSheet("color: #94a3b8; font-size: 11px;")
+            lbl.setWordWrap(True)
+            return lbl
+
+        self.spn_max_audio_speed = QDoubleSpinBox()
+        self.spn_max_audio_speed.setRange(1.00, 2.00)
+        self.spn_max_audio_speed.setSingleStep(0.05)
+        self.spn_max_audio_speed.setDecimals(2)
+        self.spn_max_audio_speed.setSuffix("×")
+
+        self.cmb_overflow = QComboBox()
+        self.cmb_overflow.addItem("Pause video", "pause_video")
+        self.cmb_overflow.addItem("Slow video", "slow_video")
+        self.cmb_overflow.addItem("None (allow lag)", "none")
+
+        self.spn_tolerance = QDoubleSpinBox()
+        self.spn_tolerance.setRange(0.5, 10.0)
+        self.spn_tolerance.setSingleStep(0.5)
+        self.spn_tolerance.setDecimals(1)
+        self.spn_tolerance.setSuffix(" s")
+
+        self.spn_min_vid_speed = QDoubleSpinBox()
+        self.spn_min_vid_speed.setRange(0.25, 0.95)
+        self.spn_min_vid_speed.setSingleStep(0.05)
+        self.spn_min_vid_speed.setDecimals(2)
+        self.spn_min_vid_speed.setSuffix("×")
+
+        self.spn_offset_ms = QSpinBox()
+        self.spn_offset_ms.setRange(-2000, 2000)
+        self.spn_offset_ms.setSingleStep(50)
+        self.spn_offset_ms.setSuffix(" ms")
+
+        form.addRow("Max Audio Speed:", self.spn_max_audio_speed)
+        form.addRow("", _hint("Maximum tempo speed-up of a dub clip to fit its time slot."))
+        form.addRow("Overflow Strategy:", self.cmb_overflow)
+        form.addRow("", _hint("Action when dub audio still lags beyond threshold even at max speed."))
+        form.addRow("Mismatch Threshold:", self.spn_tolerance)
+        form.addRow("", _hint("Seconds of audio lag tolerated before applying pause/slow strategy."))
+        form.addRow("Min Video Speed:", self.spn_min_vid_speed)
+        form.addRow("", _hint("Lowest video speed in 'Slow video' mode; remaining lag uses a brief pause."))
+        form.addRow("Dub Audio Offset:", self.spn_offset_ms)
+        form.addRow("", _hint("Manual offset for Bluetooth or hardware audio latency (Ctrl+[ / Ctrl+])."))
+        self._wrap_tab(w, "Sync")
+
+    # --- 5. Voice ---
+    def _build_voice_tab(self) -> None:
+        w = QWidget()
+        form = QFormLayout(w)
+
+        self.cmb_tts_engine = QComboBox()
+        self.cmb_tts_engine.addItem("Auto (XTTS-v2 if installed, else Edge TTS)", "auto")
+        self.cmb_tts_engine.addItem("Edge TTS (Online fallback)", "edge")
+        self.cmb_tts_engine.addItem("XTTS-v2 (Offline, requires coqui-tts)", "xtts")
+
+        self.ed_xtts_wav = QLineEdit()
+        self.ed_xtts_wav.setPlaceholderText("Optional speaker reference .wav for XTTS-v2 voice cloning")
+        btn_wav = QPushButton("Browse…")
+        btn_wav.clicked.connect(self._browse_xtts_wav)
+        wav_row = QHBoxLayout()
+        wav_row.addWidget(self.ed_xtts_wav, 1)
+        wav_row.addWidget(btn_wav)
+
+        self.cmb_voice = QComboBox()
+        self.chk_all_voices = QCheckBox("Show voices for all languages")
+        self.chk_all_voices.toggled.connect(lambda _: self._populate_voice_combo())
+
+        self.sld_rate = QSlider(Qt.Orientation.Horizontal)
+        self.sld_rate.setRange(-50, 100)
+        self.lbl_rate = QLabel("+0%")
+        self.sld_rate.valueChanged.connect(lambda v: self.lbl_rate.setText(f"{v:+d}%"))
+        rate_row = QHBoxLayout()
+        rate_row.addWidget(self.sld_rate, 1)
+        rate_row.addWidget(self.lbl_rate)
+
+        self.sld_pitch = QSlider(Qt.Orientation.Horizontal)
+        self.sld_pitch.setRange(-50, 50)
+        self.lbl_pitch = QLabel("+0Hz")
+        self.sld_pitch.valueChanged.connect(lambda v: self.lbl_pitch.setText(f"{v:+d}Hz"))
+        pitch_row = QHBoxLayout()
+        pitch_row.addWidget(self.sld_pitch, 1)
+        pitch_row.addWidget(self.lbl_pitch)
+
+        self.sld_tts_vol = QSlider(Qt.Orientation.Horizontal)
+        self.sld_tts_vol.setRange(-50, 50)
+        self.lbl_tts_vol = QLabel("+0%")
+        self.sld_tts_vol.valueChanged.connect(lambda v: self.lbl_tts_vol.setText(f"{v:+d}%"))
+        vol_row = QHBoxLayout()
+        vol_row.addWidget(self.sld_tts_vol, 1)
+        vol_row.addWidget(self.lbl_tts_vol)
+
+        self.ed_preview = QLineEdit("হ্যালো, এটি লাইভ ডাবিং ভয়েস প্রিভিউ।")
+        self.btn_preview = QPushButton(tr("btn.preview"))
+        self.btn_preview.clicked.connect(self._on_preview_voice)
+        prev_row = QHBoxLayout()
+        prev_row.addWidget(self.ed_preview, 1)
+        prev_row.addWidget(self.btn_preview)
+
+        form.addRow("TTS Engine:", self.cmb_tts_engine)
+        form.addRow("XTTS Speaker WAV:", wav_row)
+        form.addRow("Edge TTS Voice:", self.cmb_voice)
+        form.addRow("", self.chk_all_voices)
+        form.addRow("Rate:", rate_row)
+        form.addRow("Pitch:", pitch_row)
+        form.addRow("Voice Volume:", vol_row)
+        form.addRow("Preview Text:", prev_row)
+        self._wrap_tab(w, "Voice")
+
+    # --- 6. Model ---
+    def _build_model_tab(self) -> None:
+        w = QWidget()
+        layout = QVBoxLayout(w)
+        self.model_mgr_widget = ModelManagerWidget(self._model_manager, self._cfg, self)
+        layout.addWidget(self.model_mgr_widget)
+
+        form = QFormLayout()
+        self.cmb_asr_dev = QComboBox()
+        for d in ("auto", "cpu", "cuda"):
+            self.cmb_asr_dev.addItem(d, d)
+        self.cmb_asr_compute = QComboBox()
+        for c in ("auto", "int8", "float16", "float32"):
+            self.cmb_asr_compute.addItem(c, c)
+        self.spn_beam = QSpinBox()
+        self.spn_beam.setRange(1, 10)
+        self.spn_threads = QSpinBox()
+        self.spn_threads.setRange(0, 64)
+        self.chk_vad = QCheckBox("Enable Silero VAD filter")
+        self.ed_hf_endpoint = QLineEdit()
+
+        form.addRow("ASR Device:", self.cmb_asr_dev)
+        form.addRow("Compute Type:", self.cmb_asr_compute)
+        form.addRow("Beam Size (1 = fastest):", self.spn_beam)
+        form.addRow("CPU Threads (0 = auto):", self.spn_threads)
+        form.addRow("", self.chk_vad)
+        form.addRow("HuggingFace Endpoint:", self.ed_hf_endpoint)
+        layout.addLayout(form)
+        self._wrap_tab(w, "Model")
+
+    # --- 7. Translation ---
+    def _build_translate_tab(self) -> None:
+        w = QWidget()
+        form = QFormLayout(w)
+        self.cmb_tr_provider = QComboBox()
+        self.cmb_tr_provider.addItem("Google Translate (Free)", "google")
+        self.cmb_tr_provider.addItem("AI / OpenAI-Compatible (CSE Natural Dubbing)", "ai")
+        self.cmb_tr_provider.addItem("MyMemory", "mymemory")
+        self.cmb_tr_provider.addItem("LibreTranslate", "libretranslate")
+        self.cmb_tr_provider.currentIndexChanged.connect(self._update_translate_fields_visibility)
+
+        self.cmb_ai_preset = QComboBox()
+        for pid, pname, _url, _model in AI_PROVIDER_PRESETS:
+            self.cmb_ai_preset.addItem(pname, pid)
+        self.cmb_ai_preset.currentIndexChanged.connect(self._on_ai_preset_changed)
+
+        self.ed_ai_base_url = QLineEdit()
+        self.ed_ai_base_url.setPlaceholderText("https://ollama.com/v1")
+        self.ed_ai_model = QLineEdit()
+        self.ed_ai_model.setPlaceholderText("e.g. gemma4:31b-cloud, gpt-4o-mini")
+        self.ed_ai_key = QLineEdit()
+        self.ed_ai_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ed_ai_key.setPlaceholderText("Leave blank to fallback to Google Translate")
+
+        self.ed_ai_prompt = QPlainTextEdit()
+        self.ed_ai_prompt.setMinimumHeight(110)
+        self.ed_ai_prompt.setPlaceholderText(DEFAULT_AI_SYSTEM_PROMPT)
+
+        self.lbl_ai_note = QLabel(
+            "Note: Full buffer window (up to last full stop) is sent together for rich context. "
+            "If API Key is empty or AI fails, Google Translate is used as fallback."
+        )
+        self.lbl_ai_note.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        self.lbl_ai_note.setWordWrap(True)
+
+        self.ed_lt_url = QLineEdit()
+        self.ed_lt_url.setPlaceholderText("https://libretranslate.com")
+        self.ed_lt_key = QLineEdit()
+        self.ed_lt_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.spn_tr_timeout = QSpinBox()
+        self.spn_tr_timeout.setRange(2, 120)
+        self.spn_tr_timeout.setSuffix(" s")
+        self.spn_tr_retries = QSpinBox()
+        self.spn_tr_retries.setRange(0, 10)
+
+        form.addRow("Translation Mode:", self.cmb_tr_provider)
+        form.addRow("AI Provider:", self.cmb_ai_preset)
+        form.addRow("Base URL:", self.ed_ai_base_url)
+        form.addRow("Model Name:", self.ed_ai_model)
+        form.addRow("API Key:", self.ed_ai_key)
+        form.addRow("System Prompt:", self.ed_ai_prompt)
+        form.addRow("", self.lbl_ai_note)
+        form.addRow("LibreTranslate URL:", self.ed_lt_url)
+        form.addRow("LibreTranslate API Key:", self.ed_lt_key)
+        form.addRow("Timeout:", self.spn_tr_timeout)
+        form.addRow("Retries:", self.spn_tr_retries)
+        self._wrap_tab(w, "Translation")
+
+    def _on_ai_preset_changed(self) -> None:
+        pid = self.cmb_ai_preset.currentData()
+        for p_id, _pname, url, model in AI_PROVIDER_PRESETS:
+            if p_id == pid:
+                self.ed_ai_base_url.setText(url)
+                self.ed_ai_model.setText(model)
+                break
+
+    def _update_translate_fields_visibility(self) -> None:
+        prov = self.cmb_tr_provider.currentData()
+        is_ai = prov == "ai"
+        is_lt = prov == "libretranslate"
+        for w in (self.cmb_ai_preset, self.ed_ai_base_url, self.ed_ai_model, self.ed_ai_key, self.ed_ai_prompt, self.lbl_ai_note):
+            w.setEnabled(is_ai)
+        self.ed_lt_url.setEnabled(is_lt)
+        self.ed_lt_key.setEnabled(is_lt)
+
+    # --- 8. Cache & Logs ---
+    def _build_cache_tab(self) -> None:
+        w = QWidget()
+        form = QFormLayout(w)
+        self.lbl_cache_size = QLabel("Calculating…")
+        self.spn_cache_max_gb = QDoubleSpinBox()
+        self.spn_cache_max_gb.setRange(0.1, 100.0)
+        self.spn_cache_max_gb.setSingleStep(0.5)
+        self.spn_cache_max_gb.setSuffix(" GB")
+        btn_clear = QPushButton(tr("btn.clear_cache"))
+        btn_clear.clicked.connect(self._on_clear_cache)
+        btn_open_cache = QPushButton("Open Cache Folder")
+        btn_open_cache.clicked.connect(lambda: _open_folder_in_os(self._cache.cache_dir))
+        btn_open_logs = QPushButton("Open Log Folder")
+        btn_open_logs.clicked.connect(lambda: _open_folder_in_os(self._paths.logs_dir))
+
+        self.cmb_log_level = QComboBox()
+        for lv in ("INFO", "DEBUG", "WARNING", "ERROR"):
+            self.cmb_log_level.addItem(lv, lv)
+
+        row_btns = QHBoxLayout()
+        row_btns.addWidget(btn_clear)
+        row_btns.addWidget(btn_open_cache)
+        row_btns.addWidget(btn_open_logs)
+
+        form.addRow("Current Cache Size:", self.lbl_cache_size)
+        form.addRow("Max Cache Size:", self.spn_cache_max_gb)
+        form.addRow("Log Level:", self.cmb_log_level)
+        form.addRow("", row_btns)
+        self._wrap_tab(w, "Cache & Logs")
+        self._refresh_cache_size_label()
+
+    # --- 9. Shortcuts ---
+    def _build_shortcuts_tab(self) -> None:
+        w = QWidget()
+        layout = QVBoxLayout(w)
+        self.tbl_shortcuts = QTableWidget(len(DEFAULT_SHORTCUTS), 2)
+        self.tbl_shortcuts.setHorizontalHeaderLabels(["Action", "Shortcut"])
+        self.tbl_shortcuts.horizontalHeader().setStretchLastSection(True)
+        self.tbl_shortcuts.setColumnWidth(0, 260)
+        self._shortcut_edits: dict[str, QKeySequenceEdit] = {}
+
+        for row, (act, _default) in enumerate(DEFAULT_SHORTCUTS.items()):
+            lbl_item = QTableWidgetItem(SHORTCUT_LABELS.get(act, act))
+            lbl_item.setFlags(lbl_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            self.tbl_shortcuts.setItem(row, 0, lbl_item)
+            edit = QKeySequenceEdit()
+            self._shortcut_edits[act] = edit
+            self.tbl_shortcuts.setCellWidget(row, 1, edit)
+
+        layout.addWidget(self.tbl_shortcuts)
+        self._wrap_tab(w, "Shortcuts")
+
+    # --- Data binding ---
+    def _load_values_to_ui(self) -> None:
+        c = self._cfg
+        self.cmb_ui_lang.setCurrentIndex(max(0, self.cmb_ui_lang.findData(c.ui.language)))
+        self.cmb_theme.setCurrentIndex(max(0, self.cmb_theme.findData(c.ui.theme)))
+        self.chk_resume.setChecked(c.player.resume_position)
+        self.chk_autoplay.setChecked(c.player.autoplay_next)
+        self.cmb_repeat.setCurrentIndex(max(0, self.cmb_repeat.findData(c.player.repeat)))
+        self.cmb_hwdec.setCurrentIndex(max(0, self.cmb_hwdec.findData(c.player.hwdec)))
+        self.ed_vo.setText(c.player.vo)
+        self.ed_shot_dir.setText(c.player.screenshot_dir or str(self._paths.default_screenshot_dir()))
+        self.spn_recent_max.setValue(c.player.recent_max)
+        self.chk_remember_geom.setChecked(c.window.remember_geometry)
+
+        self.spn_player_vol.setValue(c.player.volume)
+        self.cmb_audio_dev.setCurrentIndex(max(0, self.cmb_audio_dev.findData(c.player.audio_device)))
+        self.spn_seek_short.setValue(c.player.seek_short)
+        self.spn_seek_long.setValue(c.player.seek_long)
+        self.spn_sub_size.setValue(c.player.subtitle_size)
+        self.chk_sub_vis.setChecked(c.player.subtitle_visible)
+
+        self.chk_dub_enabled.setChecked(c.dub.enabled)
+        self.cmb_target_lang.setCurrentIndex(max(0, self.cmb_target_lang.findData(c.dub.target_language)))
+        self.cmb_source_lang.setCurrentIndex(max(0, self.cmb_source_lang.findData(c.dub.source_language)))
+        self.spn_buffer_s.setValue(c.dub.buffer_seconds)
+        self.spn_startup_s.setValue(c.dub.startup_window_seconds)
+        self.spn_resume_ahead.setValue(c.dub.resume_lookahead_seconds)
+        self.spn_dub_vol.setValue(c.dub.volume)
+        self.spn_orig_speech.setValue(c.dub.original_volume_during_speech)
+        self.spn_orig_other.setValue(c.dub.original_volume_otherwise)
+        self.chk_dub_caps.setChecked(c.dub.show_dub_captions)
+        self.chk_src_caps.setChecked(c.dub.show_source_captions)
+        self.chk_skip_same.setChecked(c.dub.skip_when_same_language)
+        self.chk_fallback_orig.setChecked(c.dub.fallback_to_original_on_failure)
+        self.chk_continuous_proc.setChecked(c.dub.continuous_processing)
+
+        self.spn_max_audio_speed.setValue(c.dub.max_audio_speed)
+        self.cmb_overflow.setCurrentIndex(max(0, self.cmb_overflow.findData(c.dub.overflow_strategy)))
+        self.spn_tolerance.setValue(c.dub.sync_tolerance_seconds)
+        self.spn_min_vid_speed.setValue(c.dub.min_video_speed)
+        self.spn_offset_ms.setValue(c.dub.audio_offset_ms)
+
+        self.cmb_tts_engine.setCurrentIndex(max(0, self.cmb_tts_engine.findData(c.tts.engine)))
+        self.ed_xtts_wav.setText(c.tts.xtts_speaker_wav)
+        self.chk_all_voices.setChecked(c.tts.show_all_voices)
+        self.sld_rate.setValue(_parse_pct_int(c.tts.rate))
+        self.sld_pitch.setValue(_parse_pct_int(c.tts.pitch))
+        self.sld_tts_vol.setValue(_parse_pct_int(c.tts.volume))
+
+        self.cmb_asr_dev.setCurrentIndex(max(0, self.cmb_asr_dev.findData(c.asr.device)))
+        self.cmb_asr_compute.setCurrentIndex(max(0, self.cmb_asr_compute.findData(c.asr.compute_type)))
+        self.spn_beam.setValue(c.asr.beam_size)
+        self.spn_threads.setValue(c.asr.cpu_threads)
+        self.chk_vad.setChecked(c.asr.vad_filter)
+        self.ed_hf_endpoint.setText(c.model.hf_endpoint)
+
+        self.cmb_tr_provider.setCurrentIndex(max(0, self.cmb_tr_provider.findData(c.translate.provider)))
+        self.cmb_ai_preset.blockSignals(True)
+        self.cmb_ai_preset.setCurrentIndex(max(0, self.cmb_ai_preset.findData(c.translate.ai_provider)))
+        self.cmb_ai_preset.blockSignals(False)
+        self.ed_ai_base_url.setText(c.translate.ai_base_url)
+        self.ed_ai_model.setText(c.translate.ai_model)
+        self.ed_ai_key.setText(c.translate.ai_api_key)
+        self.ed_ai_prompt.setPlainText(c.translate.ai_system_prompt)
+        self.ed_lt_url.setText(c.translate.libretranslate_url)
+        self.ed_lt_key.setText(c.translate.libretranslate_key)
+        self.spn_tr_timeout.setValue(c.translate.timeout_s)
+        self.spn_tr_retries.setValue(c.translate.retries)
+        self._update_translate_fields_visibility()
+
+        self.spn_cache_max_gb.setValue(c.cache.max_gb)
+        self.cmb_log_level.setCurrentIndex(max(0, self.cmb_log_level.findData(c.ui.log_level)))
+
+        for act, edit in self._shortcut_edits.items():
+            edit.setKeySequence(c.shortcuts.get(act, DEFAULT_SHORTCUTS[act]))
+
+    def _collect_ui_to_cfg(self) -> bool:
+        c = self._cfg
+        c.ui.language = self.cmb_ui_lang.currentData()
+        c.ui.theme = self.cmb_theme.currentData()
+        c.player.resume_position = self.chk_resume.isChecked()
+        c.player.autoplay_next = self.chk_autoplay.isChecked()
+        c.player.repeat = self.cmb_repeat.currentData()
+        c.player.hwdec = self.cmb_hwdec.currentData()
+        c.player.vo = self.ed_vo.text().strip()
+        c.player.screenshot_dir = self.ed_shot_dir.text().strip()
+        c.player.recent_max = self.spn_recent_max.value()
+        c.window.remember_geometry = self.chk_remember_geom.isChecked()
+
+        c.player.volume = self.spn_player_vol.value()
+        c.player.audio_device = self.cmb_audio_dev.currentData() or "auto"
+        c.player.seek_short = self.spn_seek_short.value()
+        c.player.seek_long = self.spn_seek_long.value()
+        c.player.subtitle_size = self.spn_sub_size.value()
+        c.player.subtitle_visible = self.chk_sub_vis.isChecked()
+
+        c.dub.enabled = self.chk_dub_enabled.isChecked()
+        c.dub.target_language = self.cmb_target_lang.currentData()
+        c.dub.source_language = self.cmb_source_lang.currentData()
+        c.dub.buffer_seconds = self.spn_buffer_s.value()
+        c.dub.startup_window_seconds = self.spn_startup_s.value()
+        c.dub.resume_lookahead_seconds = self.spn_resume_ahead.value()
+        c.dub.volume = self.spn_dub_vol.value()
+        c.dub.original_volume_during_speech = self.spn_orig_speech.value()
+        c.dub.original_volume_otherwise = self.spn_orig_other.value()
+        c.dub.show_dub_captions = self.chk_dub_caps.isChecked()
+        c.dub.show_source_captions = self.chk_src_caps.isChecked()
+        c.dub.skip_when_same_language = self.chk_skip_same.isChecked()
+        c.dub.fallback_to_original_on_failure = self.chk_fallback_orig.isChecked()
+        c.dub.continuous_processing = self.chk_continuous_proc.isChecked()
+
+        c.dub.max_audio_speed = self.spn_max_audio_speed.value()
+        c.dub.overflow_strategy = self.cmb_overflow.currentData()
+        c.dub.sync_tolerance_seconds = self.spn_tolerance.value()
+        c.dub.min_video_speed = self.spn_min_vid_speed.value()
+        c.dub.audio_offset_ms = self.spn_offset_ms.value()
+
+        c.tts.engine = self.cmb_tts_engine.currentData() or "auto"
+        c.tts.xtts_speaker_wav = self.ed_xtts_wav.text().strip()
+        if self.cmb_voice.currentData():
+            c.tts.voice = self.cmb_voice.currentData()
+            c.tts.voice_by_language[c.dub.target_language] = c.tts.voice
+        c.tts.show_all_voices = self.chk_all_voices.isChecked()
+        c.tts.rate = f"{self.sld_rate.value():+d}%"
+        c.tts.pitch = f"{self.sld_pitch.value():+d}Hz"
+        c.tts.volume = f"{self.sld_tts_vol.value():+d}%"
+
+        c.asr.device = self.cmb_asr_dev.currentData()
+        c.asr.compute_type = self.cmb_asr_compute.currentData()
+        c.asr.beam_size = self.spn_beam.value()
+        c.asr.cpu_threads = self.spn_threads.value()
+        c.asr.vad_filter = self.chk_vad.isChecked()
+        c.model.hf_endpoint = self.ed_hf_endpoint.text().strip()
+
+        c.translate.provider = self.cmb_tr_provider.currentData()
+        c.translate.ai_provider = self.cmb_ai_preset.currentData() or "ollama_cloud"
+        c.translate.ai_base_url = self.ed_ai_base_url.text().strip()
+        c.translate.ai_model = self.ed_ai_model.text().strip()
+        c.translate.ai_api_key = self.ed_ai_key.text().strip()
+        c.translate.ai_system_prompt = self.ed_ai_prompt.toPlainText().strip() or DEFAULT_AI_SYSTEM_PROMPT
+        c.translate.libretranslate_url = self.ed_lt_url.text().strip()
+        c.translate.libretranslate_key = self.ed_lt_key.text().strip()
+        c.translate.timeout_s = self.spn_tr_timeout.value()
+        c.translate.retries = self.spn_tr_retries.value()
+
+        c.cache.max_gb = self.spn_cache_max_gb.value()
+        c.ui.log_level = self.cmb_log_level.currentData()
+
+        new_sc = {act: edit.keySequence().toString() for act, edit in self._shortcut_edits.items()}
+        conflicts = find_shortcut_conflicts(new_sc)
+        if conflicts:
+            msg = "\n".join(f"{seq}: {', '.join(acts)}" for seq, acts in conflicts.items())
+            QMessageBox.warning(self, "Shortcut Conflict", f"Duplicate shortcuts found:\n{msg}")
+            return False
+        c.shortcuts = new_sc
+        validate_and_clamp(c)
+        return True
+
+    def _load_voices_async(self) -> None:
+        run_in_thread(
+            list_voices_cached,
+            self._tts,
+            self._cache.cache_dir,
+            on_finished=self._on_voices_loaded,
+        )
+
+    def _on_voices_loaded(self, voices: list[VoiceInfo]) -> None:
+        self._all_voices = voices
+        self._populate_voice_combo()
+
+    def _on_target_lang_changed(self) -> None:
+        lang = self.cmb_target_lang.currentData()
+        if not lang:
+            return
+        self._populate_voice_combo(auto_pick_for_lang=lang)
+
+    def _populate_voice_combo(self, auto_pick_for_lang: str | None = None) -> None:
+        lang = self.cmb_target_lang.currentData() or "bn"
+        voices = (
+            self._all_voices
+            if self.chk_all_voices.isChecked()
+            else filter_voices_for_language(self._all_voices, lang)
+        )
+        if not voices:
+            voices = self._all_voices
+
+        self.cmb_voice.blockSignals(True)
+        self.cmb_voice.clear()
+        for v in sorted(voices, key=lambda x: (x.locale, x.short_name)):
+            label = f"[{v.locale}] {v.short_name} — {v.gender}"
+            self.cmb_voice.addItem(label, v.short_name)
+
+        target_voice = (
+            pick_default_voice(auto_pick_for_lang, self._cfg.tts.voice_by_language, self._all_voices)
+            if auto_pick_for_lang
+            else self._cfg.tts.voice
+        )
+        idx = self.cmb_voice.findData(target_voice)
+        if idx >= 0:
+            self.cmb_voice.setCurrentIndex(idx)
+        self.cmb_voice.blockSignals(False)
+
+    def _browse_xtts_wav(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "Select Speaker Reference WAV", "", "Audio (*.wav *.mp3)")
+        if path:
+            self.ed_xtts_wav.setText(path)
+
+    def _on_preview_voice(self) -> None:
+        text = self.ed_preview.text().strip() or "Hello, this is a voice preview."
+        voice = self.cmb_voice.currentData() or self._cfg.tts.voice
+        rate = f"{self.sld_rate.value():+d}%"
+        pitch = f"{self.sld_pitch.value():+d}Hz"
+        vol = f"{self.sld_tts_vol.value():+d}%"
+        self.btn_preview.setEnabled(False)
+
+        def _work() -> Path:
+            out = Path(tempfile.gettempdir()) / "livedub_preview.mp3"
+            self._tts.synthesize(text, voice, rate, pitch, vol, out)
+            return out
+
+        def _done(path: Path) -> None:
+            self.btn_preview.setEnabled(True)
+            self._dub_player.play(-1, path, tempo=1.0, volume=self.spn_dub_vol.value())
+
+        def _err(msg: str) -> None:
+            self.btn_preview.setEnabled(True)
+            QMessageBox.warning(self, "Voice Preview", f"Preview failed: {msg}")
+
+        run_in_thread(_work, on_finished=_done, on_error=_err)
+
+    def _refresh_cache_size_label(self) -> None:
+        sz = self._cache.get_cache_size_bytes()
+        self.lbl_cache_size.setText(f"{sz / (1024 * 1024):.1f} MB")
+
+    def _on_clear_cache(self) -> None:
+        self._cache.clear_all()
+        self._refresh_cache_size_label()
+
+    def _reset_current_tab(self) -> None:
+        idx = self.tabs.currentIndex()
+        tab_sections = {
+            0: ("ui", "window"),
+            1: ("player",),
+            2: ("dub",),
+            3: ("dub",),
+            4: ("tts",),
+            5: ("model", "asr"),
+            6: ("translate",),
+            7: ("cache",),
+            8: ("shortcuts",),
+        }
+        for sec in tab_sections.get(idx, ()):
+            reset_section(self._cfg, sec)
+        self._load_values_to_ui()
+
+    def _on_apply(self) -> bool:
+        if not self._collect_ui_to_cfg():
+            return False
+        self.settings_applied.emit(copy.deepcopy(self._cfg))
+        return True
+
+    def _on_ok(self) -> None:
+        if self._on_apply():
+            self.accept()

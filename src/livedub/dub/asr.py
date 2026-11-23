@@ -1,0 +1,218 @@
+"""faster-whisper ASR wrapper (singleton model with CUDA -> CPU int8 fallback)."""
+
+from __future__ import annotations
+
+import logging
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+from .sentences import RawSegment, Word, filter_hallucinations
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class ASRResult:
+    words: list[Word]
+    language: str
+    language_probability: float
+    raw_segments: list[RawSegment]
+
+
+class ASREngine:
+    """Thread-safe singleton wrapper around faster_whisper.WhisperModel."""
+
+    _instance: ASREngine | None = None
+    _instance_lock = threading.Lock()
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._model = None
+        self._loaded_dir: str = ""
+        self._active_device: str = "cpu"
+        self._active_compute_type: str = "int8"
+        self._last_error: str = ""
+
+    @classmethod
+    def instance(cls) -> ASREngine:
+        with cls._instance_lock:
+            if cls._instance is None:
+                cls._instance = cls()
+            return cls._instance
+
+    @property
+    def is_loaded(self) -> bool:
+        with self._lock:
+            return self._model is not None
+
+    @property
+    def active_device(self) -> str:
+        return self._active_device
+
+    @property
+    def active_compute_type(self) -> str:
+        return self._active_compute_type
+
+    @property
+    def last_error(self) -> str:
+        return self._last_error
+
+    def unload(self) -> None:
+        with self._lock:
+            self._model = None
+            self._loaded_dir = ""
+
+    def _resolve_device_and_compute(self, device: str, compute_type: str) -> tuple[str, str]:
+        if device == "auto":
+            cuda_ok = False
+            try:
+                import ctranslate2
+                if ctranslate2.get_cuda_device_count() > 0:
+                    cuda_ok = True
+            except Exception:
+                cuda_ok = False
+            resolved_dev = "cuda" if cuda_ok else "cpu"
+        else:
+            resolved_dev = device
+
+        if compute_type == "auto":
+            resolved_ct = "float16" if resolved_dev == "cuda" else "int8"
+        else:
+            resolved_ct = compute_type
+
+        return resolved_dev, resolved_ct
+
+    def ensure_loaded(
+        self,
+        model_dir: Path,
+        device: str = "auto",
+        compute_type: str = "auto",
+        cpu_threads: int = 0,
+    ) -> None:
+        with self._lock:
+            dir_str = str(model_dir)
+            if self._model is not None and self._loaded_dir == dir_str:
+                return
+
+            from faster_whisper import WhisperModel
+
+            dev, ct = self._resolve_device_and_compute(device, compute_type)
+            kwargs: dict = {"device": dev, "compute_type": ct, "local_files_only": True}
+            if cpu_threads > 0:
+                kwargs["cpu_threads"] = cpu_threads
+
+            try:
+                logger.info("Loading WhisperModel from %s (device=%s, compute_type=%s)", dir_str, dev, ct)
+                self._model = WhisperModel(dir_str, **kwargs)
+                self._loaded_dir = dir_str
+                self._active_device = dev
+                self._active_compute_type = ct
+                self._last_error = ""
+            except Exception as exc:
+                if device == "auto" and dev == "cuda":
+                    logger.warning("CUDA load failed (%s); falling back to CPU int8.", exc)
+                    cpu_kwargs = {"device": "cpu", "compute_type": "int8", "local_files_only": True}
+                    if cpu_threads > 0:
+                        cpu_kwargs["cpu_threads"] = cpu_threads
+                    self._model = WhisperModel(dir_str, **cpu_kwargs)
+                    self._loaded_dir = dir_str
+                    self._active_device = "cpu"
+                    self._active_compute_type = "int8"
+                    self._last_error = ""
+                else:
+                    self._last_error = str(exc)
+                    raise
+
+    def test_load(
+        self,
+        model_dir: Path,
+        device: str = "auto",
+        compute_type: str = "auto",
+        cpu_threads: int = 0,
+    ) -> None:
+        """Load the model and run a tiny silent clip to verify integrity."""
+        self.ensure_loaded(model_dir, device=device, compute_type=compute_type, cpu_threads=cpu_threads)
+        silence = np.zeros(8000, dtype=np.float32)  # 0.5 s at 16 kHz
+        with self._lock:
+            assert self._model is not None
+            segs, _ = self._model.transcribe(silence, beam_size=1, vad_filter=False)
+            list(segs)
+
+    def transcribe(
+        self,
+        pcm: np.ndarray,
+        time_offset: float = 0.0,
+        language: str | None = None,
+        beam_size: int = 1,
+        vad_filter: bool = True,
+    ) -> ASRResult:
+        """Transcribe 16 kHz mono float32 PCM and return words shifted by `time_offset`."""
+        with self._lock:
+            if self._model is None:
+                raise RuntimeError("Whisper model is not loaded")
+
+            if pcm.size == 0:
+                return ASRResult(words=[], language=language or "en", language_probability=0.0, raw_segments=[])
+
+            lang_arg = None if (not language or language == "auto") else language
+            segments_iter, info = self._model.transcribe(
+                pcm,
+                language=lang_arg,
+                beam_size=max(1, int(beam_size)),
+                vad_filter=bool(vad_filter),
+                word_timestamps=True,
+                condition_on_previous_text=False,
+            )
+
+            raw_segments: list[RawSegment] = []
+            for seg in segments_iter:
+                seg_words: list[Word] = []
+                if getattr(seg, "words", None):
+                    for w in seg.words:
+                        seg_words.append(
+                            Word(
+                                text=w.word,
+                                start=float(w.start) + time_offset,
+                                end=float(w.end) + time_offset,
+                                probability=float(getattr(w, "probability", 1.0) or 1.0),
+                            )
+                        )
+                else:
+                    # Fallback if word timestamps absent
+                    seg_words.append(
+                        Word(
+                            text=seg.text,
+                            start=float(seg.start) + time_offset,
+                            end=float(seg.end) + time_offset,
+                            probability=1.0,
+                        )
+                    )
+
+                raw_segments.append(
+                    RawSegment(
+                        text=seg.text,
+                        start=float(seg.start) + time_offset,
+                        end=float(seg.end) + time_offset,
+                        words=seg_words,
+                        no_speech_prob=float(getattr(seg, "no_speech_prob", 0.0) or 0.0),
+                        avg_logprob=float(getattr(seg, "avg_logprob", 0.0) or 0.0),
+                        compression_ratio=float(getattr(seg, "compression_ratio", 1.0) or 1.0),
+                    )
+                )
+
+            filtered = filter_hallucinations(raw_segments)
+            all_words: list[Word] = []
+            for rs in filtered:
+                all_words.extend(rs.words)
+
+            det_lang = str(getattr(info, "language", language or "en") or "en")
+            det_prob = float(getattr(info, "language_probability", 0.0) or 0.0)
+            return ASRResult(
+                words=all_words,
+                language=det_lang,
+                language_probability=det_prob,
+                raw_segments=filtered,
+            )

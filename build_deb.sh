@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "$0")"
+
+PKG_NAME="kovence-player"
+VERSION="1.0.0"
+ARCH="amd64"
+BUILD_DIR="dist/deb_build/${PKG_NAME}_${VERSION}_${ARCH}"
+OUT_DEB="dist/${PKG_NAME}_${VERSION}_${ARCH}.deb"
+
+echo "[1/5] Generating PNG icon sizes from resources/icons/kovence-player.svg..."
+mkdir -p resources/icons/png
+QT_QPA_PLATFORM=offscreen .venv/bin/python -c "
+from PySide6.QtGui import QGuiApplication, QIcon
+from PySide6.QtCore import QSize
+import sys
+
+app = QGuiApplication(sys.argv)
+icon = QIcon('resources/icons/kovence-player.svg')
+for sz in (48, 128, 256):
+    pm = icon.pixmap(QSize(sz, sz))
+    pm.save(f'resources/icons/png/kovence-player-{sz}.png', 'PNG')
+print('Generated PNG icons: 48, 128, 256')
+"
+
+echo "[2/5] Staging Debian package directory..."
+rm -rf "${BUILD_DIR}"
+mkdir -p "${BUILD_DIR}/DEBIAN"
+mkdir -p "${BUILD_DIR}/opt/${PKG_NAME}"
+mkdir -p "${BUILD_DIR}/usr/bin"
+mkdir -p "${BUILD_DIR}/usr/share/applications"
+mkdir -p "${BUILD_DIR}/usr/share/icons/hicolor/scalable/apps"
+mkdir -p "${BUILD_DIR}/usr/share/icons/hicolor/48x48/apps"
+mkdir -p "${BUILD_DIR}/usr/share/icons/hicolor/128x128/apps"
+mkdir -p "${BUILD_DIR}/usr/share/icons/hicolor/256x256/apps"
+
+cp -r src "${BUILD_DIR}/opt/${PKG_NAME}/"
+cp -r resources "${BUILD_DIR}/opt/${PKG_NAME}/"
+cp pyproject.toml requirements.txt README.md "${BUILD_DIR}/opt/${PKG_NAME}/"
+
+echo "[3/5] Bundling self-contained .venv (all Python packages & libraries)..."
+cp -a .venv "${BUILD_DIR}/opt/${PKG_NAME}/.venv"
+find "${BUILD_DIR}/opt/${PKG_NAME}" -name "__pycache__" -type d -exec rm -rf {} +
+
+# Rewrite any workspace-specific paths inside .venv to /opt/kovence-player/.venv
+OLD_VENV_PATH="${PWD}/.venv"
+NEW_VENV_PATH="/opt/${PKG_NAME}/.venv"
+for f in "${BUILD_DIR}/opt/${PKG_NAME}/.venv/bin/"* "${BUILD_DIR}/opt/${PKG_NAME}/.venv/pyvenv.cfg"; do
+    if [ -f "$f" ] && [ ! -L "$f" ]; then
+        if grep -q "${OLD_VENV_PATH}" "$f" 2>/dev/null; then
+            sed -i "s|${OLD_VENV_PATH}|${NEW_VENV_PATH}|g" "$f"
+        fi
+    fi
+done
+# Ensure editable .pth points to /opt/kovence-player/src
+find "${BUILD_DIR}/opt/${PKG_NAME}/.venv" -name "*livedub*.pth" -o -name "*kovence*.pth" | while read -r pth; do
+    echo "/opt/${PKG_NAME}/src" > "$pth"
+done
+
+cp kovence-player.desktop "${BUILD_DIR}/usr/share/applications/kovence-player.desktop"
+cp resources/icons/kovence-player.svg "${BUILD_DIR}/usr/share/icons/hicolor/scalable/apps/kovence-player.svg"
+cp resources/icons/png/kovence-player-48.png "${BUILD_DIR}/usr/share/icons/hicolor/48x48/apps/kovence-player.png"
+cp resources/icons/png/kovence-player-128.png "${BUILD_DIR}/usr/share/icons/hicolor/128x128/apps/kovence-player.png"
+cp resources/icons/png/kovence-player-256.png "${BUILD_DIR}/usr/share/icons/hicolor/256x256/apps/kovence-player.png"
+
+cat > "${BUILD_DIR}/usr/bin/kovence-player" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+APP_DIR="/opt/kovence-player"
+export PYTHONPATH="${APP_DIR}/src:${PYTHONPATH:-}"
+exec "${APP_DIR}/.venv/bin/python" -m livedub "$@"
+EOF
+chmod 0755 "${BUILD_DIR}/usr/bin/kovence-player"
+
+INSTALLED_KB=$(du -sk "${BUILD_DIR}/opt" "${BUILD_DIR}/usr" | awk '{sum+=$1} END {print sum}')
+
+cat > "${BUILD_DIR}/DEBIAN/control" <<EOF
+Package: ${PKG_NAME}
+Version: ${VERSION}
+Section: video
+Priority: optional
+Architecture: ${ARCH}
+Installed-Size: ${INSTALLED_KB}
+Maintainer: Kovence <support@kovence.com>
+Depends: python3 (>= 3.10), libmpv2 | libmpv1, libxcb-cursor0, fonts-noto-core
+Provides: video-player
+Description: Kovence Player - Video Player with Offline Whisper & Live Dubbing
+ Self-contained desktop media player powered by libmpv, faster-whisper,
+ deep-translator / OpenAI-compatible AI, and Edge TTS / XTTS-v2.
+EOF
+
+cat > "${BUILD_DIR}/DEBIAN/postinst" <<'EOF'
+#!/usr/bin/env bash
+set -e
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database -q /usr/share/applications || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+fi
+exit 0
+EOF
+chmod 0755 "${BUILD_DIR}/DEBIAN/postinst"
+
+cat > "${BUILD_DIR}/DEBIAN/postrm" <<'EOF'
+#!/usr/bin/env bash
+set -e
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database -q /usr/share/applications || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+fi
+exit 0
+EOF
+chmod 0755 "${BUILD_DIR}/DEBIAN/postrm"
+
+echo "[4/5] Building ${OUT_DEB} (this may take ~30-60s due to bundled libraries)..."
+mkdir -p dist
+dpkg-deb -Zxz --build --root-owner-group "${BUILD_DIR}" "${OUT_DEB}"
+
+echo "[5/5] Done! Package info:"
+dpkg-deb -I "${OUT_DEB}"
+ls -lh "${OUT_DEB}"

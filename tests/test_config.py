@@ -1,0 +1,79 @@
+"""Unit tests for config.py: defaults, clamping, migration, unknown keys, reset."""
+
+import json
+from pathlib import Path
+
+from livedub.config import (
+    AppConfig,
+    config_from_dict,
+    load_config,
+    reset_section,
+    save_config,
+)
+
+
+def test_exact_spec_defaults():
+    cfg = AppConfig()
+    assert cfg.dub.enabled is False
+    assert cfg.dub.target_language == "bn"
+    assert cfg.dub.source_language == "auto"
+    assert cfg.dub.buffer_seconds == 90
+    assert cfg.dub.startup_window_seconds == 20
+    assert cfg.dub.resume_lookahead_seconds == 8
+    assert cfg.dub.max_audio_speed == 1.30
+    assert cfg.dub.overflow_strategy == "pause_video"
+    assert cfg.dub.sync_tolerance_seconds == 2.0
+    assert cfg.dub.min_video_speed == 0.70
+    assert cfg.tts.voice == "bn-BD-NabanitaNeural"
+    assert cfg.model.id == "whisper-small"
+
+
+def test_clamping_and_validation():
+    raw = {
+        "dub": {
+            "buffer_seconds": 9999,
+            "startup_window_seconds": 1,
+            "max_audio_speed": 5.0,
+            "overflow_strategy": "invalid_mode",
+            "sync_tolerance_seconds": -3.0,
+            "min_video_speed": 0.01,
+            "audio_offset_ms": 99999,
+        },
+        "player": {"volume": 500, "repeat": "bogus"},
+    }
+    cfg = config_from_dict(raw)
+    assert cfg.dub.buffer_seconds == 300
+    assert cfg.dub.startup_window_seconds == 5
+    assert cfg.dub.max_audio_speed == 2.0
+    assert cfg.dub.overflow_strategy == "pause_video"
+    assert cfg.dub.sync_tolerance_seconds == 0.5
+    assert cfg.dub.min_video_speed == 0.25
+    assert cfg.dub.audio_offset_ms == 2000
+    assert cfg.player.volume == 130
+    assert cfg.player.repeat == "off"
+
+
+def test_migration_and_unknown_keys_preserved(tmp_path: Path):
+    cfg_path = tmp_path / "config.json"
+    raw = {
+        "schema_version": 0,
+        "custom_root_key": "keep_me",
+        "dub": {"buffer_seconds": 120, "future_dub_flag": 42},
+    }
+    cfg_path.write_text(json.dumps(raw), encoding="utf-8")
+
+    cfg = load_config(cfg_path)
+    assert cfg.schema_version == 1
+    assert cfg.dub.buffer_seconds == 120
+    save_config(cfg, cfg_path)
+
+    saved = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert saved["custom_root_key"] == "keep_me"
+    assert saved["dub"]["future_dub_flag"] == 42
+
+
+def test_reset_section():
+    cfg = AppConfig()
+    cfg.dub.buffer_seconds = 180
+    reset_section(cfg, "dub")
+    assert cfg.dub.buffer_seconds == 90

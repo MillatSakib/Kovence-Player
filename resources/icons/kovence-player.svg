@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="kovenceGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FF8A00"/>
+      <stop offset="55%" stop-color="#FF5E00"/>
+      <stop offset="100%" stop-color="#E04300"/>
+    </linearGradient>
+    <linearGradient id="kShine" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#FFE6D5"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="232" height="232" rx="52" fill="url(#kovenceGrad)"/>
+  <rect x="16" y="16" width="224" height="224" rx="48" fill="none" stroke="#FFB36B" stroke-opacity="0.35" stroke-width="4"/>
+  <!-- Bold stylized K -->
+  <path d="M72 62 H102 V118 L154 62 H190 L132 126 L194 194 H156 L102 134 V194 H72 Z" fill="url(#kShine)"/>
+  <!-- Subtle play accent -->
+  <polygon points="180,108 206,126 180,144" fill="#FFFFFF" fill-opacity="0.9"/>
+</svg>

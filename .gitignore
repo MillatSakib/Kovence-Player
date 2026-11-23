@@ -1,0 +1,156 @@
+# =============================================================
+#  Kovence Player — .gitignore
+#  ⚠️  NEVER commit API keys, config.json, or model weights!
+# =============================================================
+
+# ───────────────────────────────────────────────────────────
+# 🔑 SECRETS & CREDENTIALS — CRITICAL: never commit these
+# ───────────────────────────────────────────────────────────
+config.json
+*config*.json
+*.env
+.env
+.env.*
+env.py
+secrets.py
+secrets.json
+*api_key*
+*apikey*
+*api-key*
+*secret*
+*credential*
+*token*
+*.pem
+*.key
+*.p12
+*.pfx
+
+# ───────────────────────────────────────────────────────────
+# Python
+# ───────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.pyd
+.Python
+.venv/
+venv/
+env/
+ENV/
+*.egg-info/
+*.egg
+.eggs/
+site-packages/
+pip-wheel-metadata/
+.installed.cfg
+MANIFEST
+
+# ───────────────────────────────────────────────────────────
+# Build / Distribution
+# ───────────────────────────────────────────────────────────
+dist/
+build/
+*.deb
+*.rpm
+*.tar.gz
+*.whl
+deb_build/
+*.spec
+
+# ───────────────────────────────────────────────────────────
+# AI Model weights (large binary blobs)
+# ───────────────────────────────────────────────────────────
+models/
+*.bin
+*.pth
+*.pt
+*.ckpt
+*.safetensors
+*.gguf
+*.ggml
+*.tflite
+*.onnx
+
+# ───────────────────────────────────────────────────────────
+# Kovence Player generated / user data files
+# (these live next to video files on user drives)
+# ───────────────────────────────────────────────────────────
+*.dub
+*.dub.opus
+*.dub.opus.tmp
+*.tmp.opus
+*.raw
+livedub_export_*.raw
+livedub_cache.db
+livedub_cache.db-wal
+livedub_cache.db-shm
+tts_clips/
+
+# ───────────────────────────────────────────────────────────
+# Logs & Crash reports
+# ───────────────────────────────────────────────────────────
+*.log
+*.crash
+logs/
+*.stacktrace
+
+# ───────────────────────────────────────────────────────────
+# Pytest & Coverage
+# ───────────────────────────────────────────────────────────
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+nosetests.xml
+test-results/
+junit*.xml
+
+# ───────────────────────────────────────────────────────────
+# Type checking / linting
+# ───────────────────────────────────────────────────────────
+.mypy_cache/
+.dmypy.json
+.ruff_cache/
+.pytype/
+
+# ───────────────────────────────────────────────────────────
+# IDE & Editor
+# ───────────────────────────────────────────────────────────
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.project
+.classpath
+.settings/
+*.sublime-workspace
+*.sublime-project
+
+# ───────────────────────────────────────────────────────────
+# OS artifacts
+# ───────────────────────────────────────────────────────────
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+Thumbs.db
+desktop.ini
+$RECYCLE.BIN/
+
+# ───────────────────────────────────────────────────────────
+# Rasterised icon exports (keep only SVG sources)
+# ───────────────────────────────────────────────────────────
+resources/icons/png/
+
+# ───────────────────────────────────────────────────────────
+# Temporary files
+# ───────────────────────────────────────────────────────────
+/tmp/
+*.tmp
+*.bak
+*.orig
+*.rej

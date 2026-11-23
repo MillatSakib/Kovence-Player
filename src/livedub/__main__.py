@@ -1,0 +1,52 @@
+"""CLI entry point with Wayland XWayland and Windows DLL path fixes before QApplication/mpv."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+
+def _apply_pre_qt_platform_fixes() -> None:
+    # Ubuntu / Wayland: embedding mpv via wid requires X11/XWayland (§13).
+    # Also unset WAYLAND_DISPLAY when using xcb so libmpv embeds into wid instead
+    # of opening a separate Wayland window.
+    if sys.platform.startswith("linux"):
+        if os.environ.get("XDG_SESSION_TYPE") == "wayland" and not os.environ.get("QT_QPA_PLATFORM"):
+            os.environ["QT_QPA_PLATFORM"] = "xcb"
+        if os.environ.get("QT_QPA_PLATFORM") == "xcb":
+            os.environ.pop("WAYLAND_DISPLAY", None)
+
+    # Windows: add <app>/bin to DLL search path and PATH before importing mpv (§2, §13)
+    if sys.platform.startswith("win"):
+        from .paths import get_bin_dir
+        bin_dir: Path = get_bin_dir()
+        if bin_dir.exists():
+            if hasattr(os, "add_dll_directory"):
+                os.add_dll_directory(str(bin_dir))
+            os.environ["PATH"] = str(bin_dir) + os.pathsep + os.environ.get("PATH", "")
+
+
+def main(argv: list[str] | None = None) -> int:
+    _apply_pre_qt_platform_fixes()
+
+    parser = argparse.ArgumentParser(prog="livedub", description="LiveDub Player")
+    parser.add_argument("files", nargs="*", help="Media files or URLs to open")
+    parser.add_argument("--no-dub", action="store_true", help="Start with live dubbing disabled")
+    parser.add_argument("--debug", action="store_true", help="Enable DEBUG logging")
+    parser.add_argument("--config", type=str, default=None, help="Path to custom config.json")
+    args = parser.parse_args(argv)
+
+    from .app import run_app
+
+    return run_app(
+        files=args.files,
+        no_dub=args.no_dub,
+        debug=args.debug,
+        config_path=args.config,
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

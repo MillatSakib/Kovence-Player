@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Kovence Player
+GenericName=Media Player
+Comment=Cross-platform video player with offline Whisper speech recognition and live dubbing
+Exec=kovence-player %U
+Icon=kovence-player
+Terminal=false
+Categories=AudioVideo;Video;Player;Audio;
+MimeType=video/mp4;video/x-matroska;video/webm;video/x-msvideo;video/quicktime;video/mpeg;video/x-flv;video/3gpp;video/ogg;video/mp2t;audio/mpeg;audio/flac;audio/ogg;audio/mp4;audio/wav;audio/x-wav;application/x-mpegURL;x-scheme-handler/rtsp;
+StartupNotify=true
+StartupWMClass=kovence-player
