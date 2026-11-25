@@ -7,7 +7,7 @@ import logging
 from pathlib import Path
 
 from PySide6.QtCore import QByteArray, QCoreApplication, QEvent, QObject, Qt, QTimer
-from PySide6.QtGui import QAction, QCloseEvent, QKeySequence, QShortcut
+from PySide6.QtGui import QAction, QCloseEvent, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QSplitter,
     QStatusBar,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -106,7 +107,8 @@ class MainWindow(QMainWindow):
         main_v.setSpacing(0)
 
         self.splitter = QSplitter(Qt.Orientation.Horizontal, central)
-        self.video_widget = VideoWidget(self.splitter)
+        wants_render_ctx = (cfg.player.vo or "").strip() in ("", "libmpv")
+        self.video_widget = VideoWidget(self.splitter, prefer_render_context=wants_render_ctx)
         self.playlist_panel = PlaylistPanel(self.splitter)
         self.playlist_panel.set_repeat_mode(cfg.player.repeat)
         self.playlist_panel.set_shuffle_mode(cfg.player.shuffle)
@@ -149,8 +151,10 @@ class MainWindow(QMainWindow):
             hwdec=cfg.player.hwdec,
             vo=cfg.player.vo,
             volume=cfg.player.volume,
+            use_render_context=self.video_widget.uses_render_context,
             parent=self,
         )
+        self.video_widget.bind_mpv(self.mpv)
         self.dub_player = DubAudioPlayer(self)
         self.mpv.set_audio_device(cfg.player.audio_device)
         self.dub_player.set_device(cfg.player.audio_device)
@@ -903,22 +907,30 @@ class MainWindow(QMainWindow):
         if self.isFullScreen():
             self._exit_fullscreen()
         else:
-            self._pre_fullscreen_geom = self.geometry()
-            # Identify the screen where this window is currently located
-            center = self.geometry().center()
-            target_screen = QApplication.screenAt(center) or self.screen() or QApplication.primaryScreen()
+            self._pre_fullscreen_was_maximized = self.isMaximized()
+            self._pre_fullscreen_geom = self.normalGeometry() if self.isMaximized() else self.geometry()
 
-            if self.windowHandle() is None:
-                self.createWinId()
-            if self.windowHandle() and target_screen:
-                self.windowHandle().setScreen(target_screen)
+            is_wayland = QGuiApplication.platformName().startswith("wayland")
+            if is_wayland:
+                # On Wayland, top-level geometry() is origin-relative; rely on the compositor-assigned screen.
+                win_handle = self.windowHandle()
+                target_screen = (
+                    self.screen()
+                    or (win_handle.screen() if win_handle is not None else None)
+                    or QApplication.primaryScreen()
+                )
+            else:
+                center = self.frameGeometry().center()
+                target_screen = QApplication.screenAt(center) or self.screen() or QApplication.primaryScreen()
 
-            if target_screen:
-                self.setGeometry(target_screen.geometry())
+            win_handle = self.windowHandle()
+            if win_handle is not None and target_screen is not None and win_handle.screen() != target_screen:
+                win_handle.setScreen(target_screen)
 
             self.menuBar().hide()
             self.status_bar.hide()
             self.showFullScreen()
+            self.activateWindow()
             self.control_bar.show()
             self.unsetCursor()
             self.video_widget.unsetCursor()
@@ -927,9 +939,20 @@ class MainWindow(QMainWindow):
     def _exit_fullscreen(self) -> None:
         if self.isFullScreen():
             self._autohide_timer.stop()
-            self.showNormal()
-            if hasattr(self, "_pre_fullscreen_geom") and self._pre_fullscreen_geom:
-                self.setGeometry(self._pre_fullscreen_geom)
+            QToolTip.hideText()
+            if getattr(self, "_pre_fullscreen_was_maximized", False):
+                self.setWindowState(
+                    (self.windowState() & ~Qt.WindowState.WindowFullScreen)
+                    | Qt.WindowState.WindowMaximized
+                )
+            else:
+                self.showNormal()
+                pre_geom = getattr(self, "_pre_fullscreen_geom", None)
+                if pre_geom is not None and pre_geom.isValid():
+                    if QGuiApplication.platformName().startswith("wayland"):
+                        self.resize(pre_geom.size())
+                    else:
+                        self.setGeometry(pre_geom)
             self.menuBar().show()
             self.status_bar.show()
             self.control_bar.show()
@@ -937,10 +960,15 @@ class MainWindow(QMainWindow):
             self.video_widget.unsetCursor()
 
     def _hide_controls_in_fullscreen(self) -> None:
-        if self.isFullScreen():
-            self.control_bar.hide()
-            self.setCursor(Qt.CursorShape.BlankCursor)
-            self.video_widget.setCursor(Qt.CursorShape.BlankCursor)
+        if not self.isFullScreen():
+            return
+        if QApplication.activePopupWidget() is not None or QApplication.activeModalWidget() is not None:
+            self._autohide_timer.start(int(max(1, getattr(self.cfg.player, "controls_autohide_s", 2)) * 1000))
+            return
+        QToolTip.hideText()
+        self.control_bar.hide()
+        self.setCursor(Qt.CursorShape.BlankCursor)
+        self.video_widget.setCursor(Qt.CursorShape.BlankCursor)
 
     def _on_fullscreen_user_activity(self) -> None:
         if self.isFullScreen():
@@ -961,7 +989,13 @@ class MainWindow(QMainWindow):
                 QEvent.Type.MouseButtonRelease,
                 QEvent.Type.Wheel,
             ):
-                self._on_fullscreen_user_activity()
+                belongs_to_self = (
+                    watched is self
+                    or watched is self.windowHandle()
+                    or (isinstance(watched, QWidget) and watched.window() is self)
+                )
+                if belongs_to_self:
+                    self._on_fullscreen_user_activity()
         return super().eventFilter(watched, event)
 
     def action_toggle_playlist(self) -> None:
@@ -973,8 +1007,12 @@ class MainWindow(QMainWindow):
         ontop = not self.cfg.window.always_on_top
         self.cfg.window.always_on_top = ontop
         self.act_ontop.setChecked(ontop)
+        was_fullscreen = self.isFullScreen()
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, ontop)
-        self.show()
+        if was_fullscreen:
+            self.showFullScreen()
+        else:
+            self.show()
 
     def open_model_manager(self, banner_msg: str = "") -> None:
         dlg = ModelManagerDialog(self.model_manager, self.cfg, banner_msg=banner_msg, parent=self)
@@ -1259,6 +1297,7 @@ class MainWindow(QMainWindow):
         self.sync.stop()
         self.tts.shutdown()
         self.dub_player.shutdown()
+        self.video_widget.shutdown()
         self.mpv.shutdown()
         self.cache.close()
         super().closeEvent(event)

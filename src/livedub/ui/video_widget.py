@@ -1,18 +1,175 @@
-"""Video display surface hosting mpv wid, mouse/wheel/drop interactions, captions, toast, and loading overlay."""
+"""Video display surface hosting libmpv OpenGL render context (or WID fallback), overlays, and input."""
 
 from __future__ import annotations
 
-from PySide6.QtCore import QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QDragEnterEvent, QDropEvent, QIcon, QMouseEvent, QResizeEvent, QWheelEvent
-from PySide6.QtWidgets import QLabel, QMenu, QVBoxLayout, QWidget
+import logging
+import os
+from typing import TYPE_CHECKING
+
+from PySide6.QtCore import QMetaObject, QSize, Qt, QTimer, Signal, Slot
+from PySide6.QtGui import (
+    QDragEnterEvent,
+    QDropEvent,
+    QGuiApplication,
+    QIcon,
+    QMouseEvent,
+    QOpenGLContext,
+    QResizeEvent,
+    QWheelEvent,
+)
+from PySide6.QtOpenGLWidgets import QOpenGLWidget
+from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
 from ..constants import APP_NAME
 from ..paths import get_resources_dir
 from .loading_overlay import LoadingOverlay
 
+if TYPE_CHECKING:
+    from ..player.mpv_backend import MpvBackend
+
+logger = logging.getLogger(__name__)
+
+
+def _should_use_render_context(prefer_render_context: bool) -> bool:
+    if not prefer_render_context:
+        return False
+    app = QGuiApplication.instance()
+    platform = app.platformName() if app is not None else ""
+    if platform in ("offscreen", "minimal"):
+        return False
+    if platform == "xcb" and os.environ.get("QT_XCB_GL_INTEGRATION") == "none":
+        return False
+    return True
+
+
+class GLVideoSurface(QOpenGLWidget):
+    """OpenGL surface rendering libmpv frames via MpvRenderContext inside Qt's widget tree."""
+
+    render_context_failed = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setMouseTracking(True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._backend: MpvBackend | None = None
+        self._bound_context: QOpenGLContext | None = None
+        self.frameSwapped.connect(self._on_frame_swapped)
+
+    def bind_mpv(self, backend: MpvBackend) -> None:
+        self._backend = backend
+        if self.isValid():
+            self.makeCurrent()
+            try:
+                self._attach_backend_ctx()
+            finally:
+                self.doneCurrent()
+            self.update()
+
+    def _attach_backend_ctx(self) -> None:
+        if self._backend is None:
+            return
+        gl_ctx = QOpenGLContext.currentContext()
+        if gl_ctx is None or not gl_ctx.isValid():
+            logger.warning("OpenGL context unavailable; falling back to native WID.")
+            self.render_context_failed.emit()
+            return
+
+        if self._bound_context is not gl_ctx:
+            self._bound_context = gl_ctx
+            gl_ctx.aboutToBeDestroyed.connect(
+                self._on_gl_context_destroyed, Qt.ConnectionType.DirectConnection
+            )
+
+        wl_display = None
+        app = QGuiApplication.instance()
+        if app is not None and app.platformName().startswith("wayland"):
+            ni = app.nativeInterface()
+            if ni is not None and hasattr(ni, "display"):
+                try:
+                    wl_display = int(ni.display())
+                except Exception:
+                    wl_display = None
+
+        def _get_proc(_ctx, name: bytes) -> int:
+            addr = gl_ctx.getProcAddress(name)
+            return int(addr) if addr else 0
+
+        def _on_mpv_update() -> None:
+            try:
+                QMetaObject.invokeMethod(
+                    self, "_schedule_redraw", Qt.ConnectionType.QueuedConnection
+                )
+            except RuntimeError:
+                pass
+
+        ok = self._backend.attach_render_context(
+            get_proc_address=_get_proc,
+            update_cb=_on_mpv_update,
+            wl_display=wl_display,
+        )
+        if not ok:
+            self.render_context_failed.emit()
+
+    @Slot()
+    def _schedule_redraw(self) -> None:
+        self.update()
+
+    @Slot()
+    def _on_frame_swapped(self) -> None:
+        if self._backend is not None:
+            self._backend.report_swap()
+
+    def _on_gl_context_destroyed(self) -> None:
+        if self._backend is not None:
+            try:
+                self.makeCurrent()
+                self._backend.detach_render_context()
+            except Exception:
+                self._backend.detach_render_context()
+            finally:
+                try:
+                    self.doneCurrent()
+                except Exception:
+                    pass
+        self._bound_context = None
+
+    def initializeGL(self) -> None:
+        self._attach_backend_ctx()
+
+    def paintGL(self) -> None:
+        gl_ctx = QOpenGLContext.currentContext()
+        if gl_ctx is not None:
+            funcs = gl_ctx.functions()
+            funcs.glClearColor(0.0, 0.0, 0.0, 1.0)
+            funcs.glClear(0x00004000)  # GL_COLOR_BUFFER_BIT
+        if self._backend is not None:
+            dpr = self.devicePixelRatio()
+            self._backend.render_frame(
+                width=int(round(self.width() * dpr)),
+                height=int(round(self.height() * dpr)),
+                fbo=self.defaultFramebufferObject(),
+            )
+
+    def shutdown(self) -> None:
+        backend = self._backend
+        self._backend = None
+        if backend is not None and self.isValid():
+            try:
+                self.makeCurrent()
+                backend.detach_render_context()
+            except Exception:
+                backend.detach_render_context()
+            finally:
+                try:
+                    self.doneCurrent()
+                except Exception:
+                    pass
+        elif backend is not None:
+            backend.detach_render_context()
+
 
 class VideoWidget(QWidget):
-    """Embeds libmpv via native window ID and provides overlays + mouse/drop handling."""
+    """Hosts video output surface (QOpenGLWidget + MpvRenderContext, or WID fallback) + overlays."""
 
     clicked = Signal()
     double_clicked = Signal()
@@ -21,22 +178,31 @@ class VideoWidget(QWidget):
     context_menu_requested = Signal(object)  # QPoint global
     mouse_moved = Signal()
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, prefer_render_context: bool = True) -> None:
         super().__init__(parent)
-        self.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
-        self.setAttribute(Qt.WidgetAttribute.WA_DontCreateNativeAncestors, True)
+        self._use_render_context = _should_use_render_context(prefer_render_context)
+        self._backend: MpvBackend | None = None
+
+        if not self._use_render_context:
+            app = QGuiApplication.instance()
+            platform = app.platformName() if app is not None else ""
+            if platform not in ("offscreen", "minimal"):
+                self.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
+                self.setAttribute(Qt.WidgetAttribute.WA_DontCreateNativeAncestors, True)
+
         self.setStyleSheet("background-color: #000000;")
         self.setAcceptDrops(True)
         self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setCursor(Qt.CursorShape.ArrowCursor)
         self.setMinimumSize(480, 270)
 
-        # Native surface child for mpv so Qt overlays can float cleanly above it
-        self.video_surface = QWidget(self)
-        self.video_surface.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
-        self.video_surface.setStyleSheet("background-color: #000000;")
-        self.video_surface.setMouseTracking(True)
-        self.video_surface.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        if self._use_render_context:
+            gl_surf = GLVideoSurface(self)
+            gl_surf.render_context_failed.connect(self._fallback_to_native_surface)
+            self.video_surface: QWidget = gl_surf
+        else:
+            self.video_surface = self._create_native_surface()
 
         # Dub caption label (85% wide dynamic cinema subtitle, 70% transparent background, minimal padding)
         self.caption_label = QLabel(self)
@@ -49,9 +215,10 @@ class VideoWidget(QWidget):
         )
         self.caption_label.hide()
 
-        # Toast notification
+        # Toast notification (mouse-transparent so clicking video is never blocked)
         self.toast_label = QLabel(self)
         self.toast_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.toast_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.toast_label.setStyleSheet(
             "background-color: rgba(24, 28, 38, 225); color: #f8fafc; "
             "border: 1px solid #475569; padding: 6px 14px; border-radius: 6px; font-size: 13px;"
@@ -107,6 +274,54 @@ class VideoWidget(QWidget):
         self.idle_widget.show()
         self.idle_widget.raise_()
 
+    def _create_native_surface(self) -> QWidget:
+        surf = QWidget(self)
+        app = QGuiApplication.instance()
+        platform = app.platformName() if app is not None else ""
+        if platform not in ("offscreen", "minimal"):
+            surf.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
+        surf.setStyleSheet("background-color: #000000;")
+        surf.setMouseTracking(True)
+        surf.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        return surf
+
+    @property
+    def uses_render_context(self) -> bool:
+        return self._use_render_context
+
+    def bind_mpv(self, backend: MpvBackend) -> None:
+        self._backend = backend
+        if isinstance(self.video_surface, GLVideoSurface):
+            self.video_surface.bind_mpv(backend)
+
+    def _fallback_to_native_surface(self) -> None:
+        app = QGuiApplication.instance()
+        platform = app.platformName() if app is not None else ""
+        if platform.startswith("wayland"):
+            # Native Wayland has no cross-process WID; keep GL surface.
+            return
+        if not self._use_render_context:
+            return
+        self._use_render_context = False
+        old_surface = self.video_surface
+        if isinstance(old_surface, GLVideoSurface):
+            old_surface.shutdown()
+        self.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_DontCreateNativeAncestors, True)
+        new_surface = self._create_native_surface()
+        new_surface.setGeometry(self.rect())
+        new_surface.show()
+        new_surface.lower()
+        self.video_surface = new_surface
+        old_surface.hide()
+        old_surface.deleteLater()
+        if self._backend is not None:
+            self._backend.fallback_to_wid(int(new_surface.winId()))
+
+    def shutdown(self) -> None:
+        if isinstance(self.video_surface, GLVideoSurface):
+            self.video_surface.shutdown()
+
     def set_idle(self, idle: bool) -> None:
         self.idle_widget.setVisible(idle)
         if idle:
@@ -116,6 +331,8 @@ class VideoWidget(QWidget):
         return QSize(960, 540)
 
     def get_wid(self) -> int:
+        if self._use_render_context:
+            return 0
         return int(self.video_surface.winId())
 
     def show_toast(self, text: str, duration_ms: int = 3000) -> None:
@@ -191,13 +408,27 @@ class VideoWidget(QWidget):
             self.osd_label.move((w - ow) // 2, (h - oh) // 2)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
+        self.setFocus()
         if event.button() == Qt.MouseButton.RightButton:
             self.context_menu_requested.emit(event.globalPosition().toPoint())
+            event.accept()
+            return
+        if event.button() == Qt.MouseButton.LeftButton:
+            event.accept()
+            return
         super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
             self.double_clicked.emit()
+            event.accept()
+            return
         super().mouseDoubleClickEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:

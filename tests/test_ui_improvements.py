@@ -255,3 +255,163 @@ def test_mainwindow_dub_toggle_restores_audio_track(qapp, tmp_path: Path):
     win.mpv.set_volume.assert_called_with(win.cfg.player.volume)
 
     win.close()
+
+
+def test_pre_qt_platform_fixes_prefers_wayland(monkeypatch):
+    from livedub import __main__ as entry
+
+    monkeypatch.setattr("sys.platform", "linux")
+    monkeypatch.setenv("XDG_SESSION_TYPE", "wayland")
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+    monkeypatch.delenv("QT_QPA_PLATFORM", raising=False)
+
+    entry._apply_pre_qt_platform_fixes()
+    assert os.environ.get("QT_QPA_PLATFORM") == "wayland;xcb"
+    assert os.environ.get("WAYLAND_DISPLAY") == "wayland-0"
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "xcb")
+    entry._apply_pre_qt_platform_fixes()
+    assert "WAYLAND_DISPLAY" not in os.environ
+
+
+def test_mainwindow_maximized_fullscreen_roundtrip(qapp, tmp_path: Path):
+    from livedub.ui.main_window import MainWindow
+
+    paths = AppPaths(config_override=tmp_path / "config.json")
+    win = MainWindow(cfg=AppConfig(), paths=paths, no_dub_cli=True)
+    win.showMaximized()
+    assert win.isMaximized() is True
+
+    win.action_toggle_fullscreen()
+    assert win.isFullScreen() is True
+    assert win.menuBar().isHidden() is True
+    assert win.status_bar.isHidden() is True
+
+    win.action_toggle_fullscreen()
+    assert win.isFullScreen() is False
+    assert win.isMaximized() is True
+    assert win.menuBar().isVisible() is True
+    assert win.status_bar.isVisible() is True
+
+    win.close()
+
+
+def test_mainwindow_fullscreen_autohide_respects_active_popup(qapp, tmp_path: Path, monkeypatch):
+    from PySide6.QtWidgets import QMenu
+    from livedub.ui.main_window import MainWindow
+
+    paths = AppPaths(config_override=tmp_path / "config.json")
+    win = MainWindow(cfg=AppConfig(), paths=paths, no_dub_cli=True)
+    win.show()
+    win.action_toggle_fullscreen()
+    assert win.control_bar.isVisible() is True
+
+    dummy_popup = QMenu(win)
+    monkeypatch.setattr(QApplication, "activePopupWidget", staticmethod(lambda: dummy_popup))
+    win._hide_controls_in_fullscreen()
+    assert win.control_bar.isVisible() is True
+    assert win.cursor().shape() != Qt.CursorShape.BlankCursor
+
+    monkeypatch.setattr(QApplication, "activePopupWidget", staticmethod(lambda: None))
+    win._hide_controls_in_fullscreen()
+    assert win.control_bar.isVisible() is False
+    assert win.cursor().shape() == Qt.CursorShape.BlankCursor
+
+    win.action_toggle_fullscreen()
+    win.close()
+
+
+def test_mainwindow_always_on_top_preserves_fullscreen(qapp, tmp_path: Path):
+    from livedub.ui.main_window import MainWindow
+
+    paths = AppPaths(config_override=tmp_path / "config.json")
+    win = MainWindow(cfg=AppConfig(), paths=paths, no_dub_cli=True)
+    win.show()
+    win.action_toggle_fullscreen()
+    assert win.isFullScreen() is True
+
+    win.action_toggle_ontop()
+    assert win.cfg.window.always_on_top is True
+    assert win.isFullScreen() is True
+
+    win.action_toggle_fullscreen()
+    win.close()
+
+
+def test_videowidget_overlays_mouse_transparent_and_events(qapp):
+    from PySide6.QtCore import QPointF
+    from PySide6.QtGui import QMouseEvent
+    from livedub.ui.video_widget import VideoWidget
+
+    vw = VideoWidget()
+    vw.resize(800, 450)
+    vw.show()
+
+    for overlay in (vw.video_surface, vw.caption_label, vw.toast_label, vw.osd_label, vw.idle_widget):
+        assert overlay.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents) is True
+
+    dbl_hits = []
+    ctx_hits = []
+    vw.double_clicked.connect(lambda: dbl_hits.append(True))
+    vw.context_menu_requested.connect(lambda pt: ctx_hits.append(pt))
+
+    pos = QPointF(400, 225)
+    gpos = QPointF(vw.mapToGlobal(pos.toPoint()))
+    ev_press = QMouseEvent(
+        QMouseEvent.Type.MouseButtonPress,
+        pos,
+        gpos,
+        Qt.MouseButton.LeftButton,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    qapp.sendEvent(vw, ev_press)
+    assert ev_press.isAccepted() is True
+
+    ev_dbl = QMouseEvent(
+        QMouseEvent.Type.MouseButtonDblClick,
+        pos,
+        gpos,
+        Qt.MouseButton.LeftButton,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    qapp.sendEvent(vw, ev_dbl)
+    assert len(dbl_hits) == 1
+
+    ev_r = QMouseEvent(
+        QMouseEvent.Type.MouseButtonPress,
+        pos,
+        gpos,
+        Qt.MouseButton.RightButton,
+        Qt.MouseButton.RightButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    qapp.sendEvent(vw, ev_r)
+    assert len(ctx_hits) == 1
+
+    vw.shutdown()
+    vw.close()
+
+
+def test_mpv_backend_render_mode_defers_load_until_context():
+    from livedub.player.mpv_backend import MpvBackend
+
+    backend = MpvBackend(wid=0, use_render_context=True)
+    assert backend.uses_render_context is True
+    backend._mpv.loadfile = MagicMock()
+
+    backend.load("/tmp/sample.mp4", start_paused=True, start_pos=12.5)
+    backend._mpv.loadfile.assert_not_called()
+    assert backend._pending_load == ("/tmp/sample.mp4", True, 12.5)
+
+    backend.play()
+    assert backend._pending_load == ("/tmp/sample.mp4", False, 12.5)
+    assert backend.is_paused is False
+
+    backend.pause()
+    assert backend._pending_load == ("/tmp/sample.mp4", True, 12.5)
+
+    backend.stop()
+    assert backend._pending_load is None
+    backend.shutdown()

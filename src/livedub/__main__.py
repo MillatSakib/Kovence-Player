@@ -9,12 +9,18 @@ from pathlib import Path
 
 
 def _apply_pre_qt_platform_fixes() -> None:
-    # Ubuntu / Wayland: embedding mpv via wid requires X11/XWayland (§13).
-    # Also unset WAYLAND_DISPLAY when using xcb so libmpv embeds into wid instead
-    # of opening a separate Wayland window.
+    # Linux: prefer native Wayland when running in a Wayland session (paired with
+    # libmpv's OpenGL render context, this avoids XWayland/Mutter fullscreen input
+    # desync / click-through issues), falling back to xcb if needed.
+    # Only unset WAYLAND_DISPLAY when the user explicitly forces xcb so wid-mode
+    # embedding stays inside the Qt window instead of spawning a separate window.
     if sys.platform.startswith("linux"):
-        if os.environ.get("XDG_SESSION_TYPE") == "wayland" and not os.environ.get("QT_QPA_PLATFORM"):
-            os.environ["QT_QPA_PLATFORM"] = "xcb"
+        if (
+            os.environ.get("XDG_SESSION_TYPE") == "wayland"
+            and os.environ.get("WAYLAND_DISPLAY")
+            and not os.environ.get("QT_QPA_PLATFORM")
+        ):
+            os.environ["QT_QPA_PLATFORM"] = "wayland;xcb"
         if os.environ.get("QT_QPA_PLATFORM") == "xcb":
             os.environ.pop("WAYLAND_DISPLAY", None)
 

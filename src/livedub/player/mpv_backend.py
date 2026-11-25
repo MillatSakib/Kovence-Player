@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import ctypes
 import logging
+import os
 import shutil
+import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from PySide6.QtCore import QObject, Signal
 
@@ -27,16 +30,18 @@ class MpvBackend(QObject):
 
     def __init__(
         self,
-        wid: int,
+        wid: int | None = None,
         hwdec: str = "auto-safe",
         vo: str = "",
         volume: int = 80,
+        use_render_context: bool = True,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
-        self._wid = int(wid)
+        self._wid = int(wid) if wid is not None else 0
         self._hwdec = hwdec or "auto-safe"
-        self._vo = vo
+        self._vo = (vo or "").strip()
+        self._render_mode = bool(use_render_context and self._vo in ("", "libmpv"))
         self._init_volume = max(0, min(130, int(volume)))
         self._ab_a: float | None = None
         self._ab_b: float | None = None
@@ -44,16 +49,23 @@ class MpvBackend(QObject):
         self._time_pos: float = 0.0
         self._paused: bool = True
         self._eof_reached: bool = False
+        self._render_ctx: Any = None
+        self._gl_proc_cb: Any = None
+        self._render_update_cb: Callable[[], None] | None = None
+        self._pending_load: tuple[str, bool, float] | None = None
 
         self._mpv = self._create_mpv()
         self._setup_observers()
+
+    @property
+    def uses_render_context(self) -> bool:
+        return self._render_mode
 
     def _create_mpv(self, vo_override: str | None = None):
         import mpv
 
         ytdl_path = shutil.which("yt-dlp") or shutil.which("youtube-dl") or ""
         kwargs: dict[str, Any] = {
-            "wid": str(self._wid),
             "hwdec": self._hwdec,
             "keep_open": "yes",
             "idle": "yes",
@@ -67,12 +79,16 @@ class MpvBackend(QObject):
             "volume_max": 130,
             "log_handler": self._on_mpv_log,
         }
-        import os, sys
-        if sys.platform.startswith("linux") and os.environ.get("QT_QPA_PLATFORM") == "xcb":
-            kwargs["gpu_context"] = "x11egl"
-        effective_vo = vo_override if vo_override is not None else self._vo
-        if effective_vo:
-            kwargs["vo"] = effective_vo
+        if self._render_mode:
+            kwargs["vo"] = "libmpv"
+        else:
+            if self._wid:
+                kwargs["wid"] = str(self._wid)
+            if sys.platform.startswith("linux") and os.environ.get("QT_QPA_PLATFORM") == "xcb":
+                kwargs["gpu_context"] = "x11egl"
+            effective_vo = vo_override if vo_override is not None else self._vo
+            if effective_vo:
+                kwargs["vo"] = effective_vo
         if ytdl_path:
             kwargs["script_opts"] = f"ytdl_hook-ytdl_path={ytdl_path}"
 
@@ -98,6 +114,10 @@ class MpvBackend(QObject):
         ):
             logger.debug("mpv [%s] %s", component, msg)
             return
+        # Harmless single probe error emitted by libmpv_render on some Mesa/Qt GL contexts
+        if component == "libmpv_render" and "INVALID_ENUM" in msg:
+            logger.debug("mpv [%s] %s", component, msg)
+            return
         if loglevel in ("fatal", "error"):
             logger.error("mpv [%s] %s", component, msg)
         elif loglevel == "warn":
@@ -106,11 +126,129 @@ class MpvBackend(QObject):
     def _ensure_alive(self) -> None:
         """Recreate mpv instance if libmpv core shut down unexpectedly (e.g. VO failure)."""
         if getattr(self._mpv, "core_shutdown", False):
-            logger.warning("libmpv core was shut down; reinitializing with safe vo=x11 fallback.")
-            self._vo = self._vo or "x11"
-            self._hwdec = "no"
-            self._mpv = self._create_mpv(vo_override=self._vo)
+            if self._render_mode:
+                logger.warning("libmpv core was shut down; reinitializing vo=libmpv.")
+                self._hwdec = "no"
+                self._mpv = self._create_mpv()
+            else:
+                logger.warning("libmpv core was shut down; reinitializing with safe vo=x11 fallback.")
+                self._vo = self._vo or "x11"
+                self._hwdec = "no"
+                self._mpv = self._create_mpv(vo_override=self._vo)
             self._setup_observers()
+
+    def attach_render_context(
+        self,
+        get_proc_address: Callable[[Any, bytes], int],
+        update_cb: Callable[[], None],
+        wl_display: int | None = None,
+        x11_display: int | None = None,
+    ) -> bool:
+        """Attach an OpenGL MpvRenderContext (must be called on the GUI thread with GL current)."""
+        if not self._render_mode:
+            return False
+        import mpv
+
+        self.detach_render_context()
+        self._ensure_alive()
+
+        try:
+            self._gl_proc_cb = mpv.MpvGlGetProcAddressFn(get_proc_address)
+            kwargs: dict[str, Any] = {
+                "opengl_init_params": {"get_proc_address": self._gl_proc_cb},
+            }
+            if wl_display:
+                kwargs["wl_display"] = ctypes.c_void_p(int(wl_display))
+            elif x11_display:
+                kwargs["x11_display"] = ctypes.c_void_p(int(x11_display))
+            try:
+                ctx = mpv.MpvRenderContext(self._mpv, "opengl", **kwargs)
+            except Exception:
+                if "wl_display" in kwargs or "x11_display" in kwargs:
+                    ctx = mpv.MpvRenderContext(
+                        self._mpv,
+                        "opengl",
+                        opengl_init_params={"get_proc_address": self._gl_proc_cb},
+                    )
+                else:
+                    raise
+            self._render_update_cb = update_cb
+            ctx.update_cb = update_cb
+            self._render_ctx = ctx
+        except Exception as exc:
+            logger.warning("Failed to create MpvRenderContext: %s", exc)
+            self._gl_proc_cb = None
+            self._render_update_cb = None
+            self._render_ctx = None
+            return False
+
+        pending = self._pending_load
+        self._pending_load = None
+        if pending is not None:
+            src, spaused, spos = pending
+            self.load(src, start_paused=spaused, start_pos=spos)
+        return True
+
+    def render_frame(self, width: int, height: int, fbo: int) -> None:
+        """Render current video frame into the given OpenGL FBO."""
+        ctx = self._render_ctx
+        if ctx is None:
+            return
+        try:
+            ctx.update()
+            ctx.render(
+                flip_y=True,
+                opengl_fbo={
+                    "w": max(1, int(width)),
+                    "h": max(1, int(height)),
+                    "fbo": int(fbo),
+                },
+            )
+        except Exception as exc:
+            logger.debug("render_frame error: %s", exc)
+
+    def report_swap(self) -> None:
+        ctx = self._render_ctx
+        if ctx is not None:
+            try:
+                ctx.report_swap()
+            except Exception:
+                pass
+
+    def detach_render_context(self) -> None:
+        """Free MpvRenderContext while its OpenGL context is still current."""
+        ctx = self._render_ctx
+        self._render_ctx = None
+        if ctx is not None:
+            try:
+                ctx.update_cb = None
+            except Exception:
+                pass
+            try:
+                ctx.free()
+            except Exception:
+                pass
+        self._render_update_cb = None
+        self._gl_proc_cb = None
+
+    def fallback_to_wid(self, wid: int) -> None:
+        """Fall back from OpenGL render context to native WID embedding (X11/Windows)."""
+        pending = self._pending_load
+        self._pending_load = None
+        self.detach_render_context()
+        try:
+            self._mpv.terminate()
+        except Exception:
+            pass
+        self._render_mode = False
+        self._wid = int(wid)
+        if sys.platform.startswith("linux") and os.environ.get("QT_QPA_PLATFORM") == "xcb":
+            os.environ.pop("WAYLAND_DISPLAY", None)
+        self._mpv = self._create_mpv()
+        self._setup_observers()
+        if pending is not None:
+            src, spaused, spos = pending
+            self.load(src, start_paused=spaused, start_pos=spos)
 
     def _setup_observers(self) -> None:
         @self._mpv.property_observer("time-pos")
@@ -159,6 +297,13 @@ class MpvBackend(QObject):
             return "unknown"
 
     @property
+    def media_title(self) -> str:
+        try:
+            return str(self._mpv.media_title or "")
+        except Exception:
+            return ""
+
+    @property
     def duration(self) -> float:
         return self._duration
 
@@ -189,10 +334,17 @@ class MpvBackend(QObject):
             return 1.0
 
     def load(self, source: str, start_paused: bool = False, start_pos: float = 0.0) -> None:
-        self._ensure_alive()
         self._ab_a = None
         self._ab_b = None
         self._eof_reached = False
+        self._paused = bool(start_paused)
+        if self._render_mode and self._render_ctx is None:
+            # Wait until QOpenGLWidget.initializeGL attaches MpvRenderContext;
+            # calling loadfile with vo=libmpv before render_context is set fails VO init.
+            self._pending_load = (source, bool(start_paused), float(start_pos))
+            return
+        self._pending_load = None
+        self._ensure_alive()
         try:
             self._mpv.ab_loop_a = "no"
             self._mpv.ab_loop_b = "no"
@@ -205,6 +357,12 @@ class MpvBackend(QObject):
         self._mpv.loadfile(source, "replace", **opts)
 
     def play(self) -> None:
+        if self._pending_load is not None:
+            src, _spaused, spos = self._pending_load
+            self._pending_load = (src, False, spos)
+            self._paused = False
+            self._eof_reached = False
+            return
         try:
             self._ensure_alive()
             self._eof_reached = False
@@ -213,6 +371,11 @@ class MpvBackend(QObject):
             logger.debug("play error: %s", exc)
 
     def pause(self) -> None:
+        if self._pending_load is not None:
+            src, _spaused, spos = self._pending_load
+            self._pending_load = (src, True, spos)
+            self._paused = True
+            return
         try:
             if not getattr(self._mpv, "core_shutdown", False):
                 self._mpv.pause = True
@@ -220,6 +383,11 @@ class MpvBackend(QObject):
             logger.debug("pause error: %s", exc)
 
     def toggle_pause(self) -> None:
+        if self._pending_load is not None:
+            src, spaused, spos = self._pending_load
+            self._pending_load = (src, not spaused, spos)
+            self._paused = not spaused
+            return
         try:
             self._ensure_alive()
             self._mpv.pause = not bool(self._mpv.pause)
@@ -227,6 +395,7 @@ class MpvBackend(QObject):
             logger.debug("toggle_pause error: %s", exc)
 
     def stop(self) -> None:
+        self._pending_load = None
         try:
             if not getattr(self._mpv, "core_shutdown", False):
                 self._mpv.command("stop")
@@ -413,6 +582,8 @@ class MpvBackend(QObject):
         return info
 
     def shutdown(self) -> None:
+        self._pending_load = None
+        self.detach_render_context()
         try:
             self._mpv.terminate()
         except Exception:
