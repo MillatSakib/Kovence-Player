@@ -4,7 +4,7 @@ from __future__ import annotations
 
 APP_NAME = "Kovence Player"
 APP_ID = "kovence-player"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.2"
 
 # Model registry: additional models (tiny/base/medium/tts) can be added here without UI changes.
 MODEL_REGISTRY: dict[str, dict] = {

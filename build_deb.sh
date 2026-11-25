@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 PKG_NAME="kovence-player"
-VERSION="1.0.0"
+VERSION="1.0.2"
 ARCH="amd64"
 BUILD_DIR="dist/deb_build/${PKG_NAME}_${VERSION}_${ARCH}"
 OUT_DEB="dist/${PKG_NAME}_${VERSION}_${ARCH}.deb"
@@ -72,6 +72,8 @@ cp resources/icons/png/kovence-player-256.png "${BUILD_DIR}/usr/share/icons/hico
 cat > "${BUILD_DIR}/usr/bin/kovence-player" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+unset CONDA_PREFIX CONDA_DEFAULT_ENV CONDA_EXE CONDA_PYTHON_EXE CONDA_SHLVL
+unset MAMBA_ROOT_PREFIX _CONDA_SET_MAMBA_ROOT_PREFIX PYTHONHOME
 APP_DIR="/opt/kovence-player"
 export PYTHONPATH="${APP_DIR}/src:${PYTHONPATH:-}"
 exec "${APP_DIR}/.venv/bin/python" -m livedub "$@"
