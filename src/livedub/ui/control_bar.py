@@ -1,9 +1,10 @@
-"""Player control bar with transport buttons, seek bar, volume, speed, dub chip, and toggles."""
+"""Professional player control bar with crisp SVG vector icons, seek bar, volume, speed, and dubbing pills."""
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtWidgets import (
+    QFrame,
     QHBoxLayout,
     QLabel,
     QMenu,
@@ -16,7 +17,9 @@ from PySide6.QtWidgets import (
 
 from ..constants import SPEED_PRESETS
 from .dub_status_chip import DubStatusChip
+from .icons import make_icon
 from .seek_bar import SeekBar, format_time
+from .theme import is_dark_theme
 
 
 class ClickableTimeLabel(QLabel):
@@ -26,6 +29,14 @@ class ClickableTimeLabel(QLabel):
         if ev.button() == Qt.MouseButton.LeftButton:
             self.clicked.emit()
         super().mousePressEvent(ev)
+
+
+def _make_divider(parent: QWidget) -> QFrame:
+    sep = QFrame(parent)
+    sep.setObjectName("ControlDivider")
+    sep.setFrameShape(QFrame.Shape.VLine)
+    sep.setFixedSize(1, 20)
+    return sep
 
 
 class ControlBar(QWidget):
@@ -51,116 +62,245 @@ class ControlBar(QWidget):
         self._duration = 0.0
         self._pos = 0.0
         self._muted = False
+        self._paused = True
+        self._has_media = False
+        self._volume = 80
+        self._fullscreen = False
+        self._dub_enabled = False
+        self._is_dark = is_dark_theme()
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(10, 4, 10, 6)
-        root.setSpacing(4)
+        root.setContentsMargins(16, 6, 16, 10)
+        root.setSpacing(6)
 
         self.seek_bar = SeekBar(self)
         self.seek_bar.seek_requested.connect(self.seek_requested.emit)
         root.addWidget(self.seek_bar)
 
         row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(6)
 
-        self.btn_play = QToolButton()
-        self.btn_play.setText("▶")
+        # Left transport cluster
+        self.btn_prev = self._make_icon_btn("TransportBtn", 34, 34, 17, "Previous (P)")
+        self.btn_prev.clicked.connect(self.prev_clicked.emit)
+
+        self.btn_play = QPushButton()
+        self.btn_play.setObjectName("PlayHeroBtn")
+        self.btn_play.setFixedSize(40, 40)
+        self.btn_play.setIconSize(QSize(20, 20))
+        self.btn_play.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_play.setToolTip("Play / Pause (Space)")
         self.btn_play.clicked.connect(self.play_pause_clicked.emit)
 
-        self.btn_stop = QToolButton()
-        self.btn_stop.setText("⏹")
-        self.btn_stop.setToolTip("Stop")
+        self.btn_stop = self._make_icon_btn("TransportBtn", 34, 34, 16, "Stop")
         self.btn_stop.clicked.connect(self.stop_clicked.emit)
 
-        self.btn_prev = QToolButton()
-        self.btn_prev.setText("⏮")
-        self.btn_prev.setToolTip("Previous (P)")
-        self.btn_prev.clicked.connect(self.prev_clicked.emit)
-
-        self.btn_next = QToolButton()
-        self.btn_next.setText("⏭")
-        self.btn_next.setToolTip("Next (N)")
+        self.btn_next = self._make_icon_btn("TransportBtn", 34, 34, 17, "Next (N)")
         self.btn_next.clicked.connect(self.next_clicked.emit)
 
         self.lbl_elapsed = QLabel("00:00")
+        self.lbl_elapsed.setObjectName("TimeElapsedLabel")
         self.lbl_sep = QLabel("/")
+        self.lbl_sep.setObjectName("TimeSepLabel")
         self.lbl_total = ClickableTimeLabel("00:00")
+        self.lbl_total.setObjectName("TimeTotalLabel")
         self.lbl_total.setCursor(Qt.CursorShape.PointingHandCursor)
         self.lbl_total.setToolTip("Click to toggle remaining time")
         self.lbl_total.clicked.connect(self._toggle_remaining)
 
-        self.btn_mute = QToolButton()
-        self.btn_mute.setText("🔊")
-        self.btn_mute.setToolTip("Mute (M)")
+        # Right controls cluster
+        self.dub_chip = DubStatusChip(self)
+        self.btn_dub_toggle = QPushButton("Enable Dubbing")
+        self.btn_dub_toggle.setFixedHeight(30)
+        self.btn_dub_toggle.setIconSize(QSize(15, 15))
+        self.btn_dub_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_dub_toggle.clicked.connect(self.dub_toggle_clicked.emit)
+
+        self.btn_speed = QPushButton("1.0×")
+        self.btn_speed.setObjectName("SpeedBtn")
+        self.btn_speed.setFixedHeight(30)
+        self.btn_speed.setMinimumWidth(52)
+        self.btn_speed.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_speed.setToolTip("Playback speed")
+        self.btn_speed.clicked.connect(self._show_speed_menu)
+
+        self.btn_mute = self._make_icon_btn("TransportBtn", 34, 32, 18, "Mute (M)")
         self.btn_mute.clicked.connect(self.mute_toggled.emit)
 
         self.vol_slider = QSlider(Qt.Orientation.Horizontal)
         self.vol_slider.setRange(0, 130)
         self.vol_slider.setValue(80)
-        self.vol_slider.setFixedWidth(90)
-        self.vol_slider.valueChanged.connect(self.volume_changed.emit)
+        self.vol_slider.setFixedSize(96, 24)
+        self.vol_slider.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.vol_slider.setToolTip("Volume")
+        self.vol_slider.valueChanged.connect(self._on_vol_slider_changed)
 
-        self.btn_speed = QPushButton("1.0×")
-        self.btn_speed.setToolTip("Playback speed")
-        self.btn_speed.clicked.connect(self._show_speed_menu)
-
-        self.dub_chip = DubStatusChip(self)
-        self.btn_dub_toggle = QPushButton("Enable Dubbing")
-        self.btn_dub_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_dub_toggle.clicked.connect(self.dub_toggle_clicked.emit)
-        self.set_dub_enabled(False)
-
-        self.btn_subs = QToolButton()
-        self.btn_subs.setText("CC")
-        self.btn_subs.setToolTip("Subtitles (V)")
+        self.btn_subs = self._make_icon_btn("UtilToggleBtn", 34, 32, 19, "Subtitles (V)", checkable=True)
+        self.btn_subs.setChecked(True)
         self.btn_subs.clicked.connect(self.subtitles_clicked.emit)
 
-        self.btn_playlist = QToolButton()
-        self.btn_playlist.setText("☰")
-        self.btn_playlist.setToolTip("Playlist (Ctrl+P)")
+        self.btn_playlist = self._make_icon_btn("UtilToggleBtn", 34, 32, 18, "Playlist (Ctrl+P)", checkable=True)
         self.btn_playlist.clicked.connect(self.playlist_clicked.emit)
 
-        self.btn_fullscreen = QToolButton()
-        self.btn_fullscreen.setText("⛶")
-        self.btn_fullscreen.setToolTip("Fullscreen (F)")
+        self.btn_fullscreen = self._make_icon_btn("TransportBtn", 34, 32, 18, "Fullscreen (F)")
         self.btn_fullscreen.clicked.connect(self.fullscreen_clicked.emit)
 
-        for w in (
-            self.btn_play, self.btn_stop, self.btn_prev, self.btn_next,
-            self.lbl_elapsed, self.lbl_sep, self.lbl_total,
-        ):
+        for w in (self.btn_prev, self.btn_play, self.btn_stop, self.btn_next):
+            row.addWidget(w)
+        row.addSpacing(4)
+        row.addWidget(_make_divider(self))
+        row.addSpacing(4)
+        for w in (self.lbl_elapsed, self.lbl_sep, self.lbl_total):
             row.addWidget(w)
 
         row.addStretch(1)
-        for w in (
-            self.dub_chip, self.btn_dub_toggle, self.btn_speed, self.btn_mute, self.vol_slider,
-            self.btn_subs, self.btn_playlist, self.btn_fullscreen,
-        ):
+
+        row.addWidget(self.dub_chip)
+        row.addWidget(self.btn_dub_toggle)
+        row.addSpacing(2)
+        row.addWidget(_make_divider(self))
+        row.addSpacing(2)
+        row.addWidget(self.btn_speed)
+        row.addWidget(self.btn_mute)
+        row.addWidget(self.vol_slider)
+        row.addSpacing(2)
+        row.addWidget(_make_divider(self))
+        row.addSpacing(2)
+        for w in (self.btn_subs, self.btn_playlist, self.btn_fullscreen):
             row.addWidget(w)
 
         root.addLayout(row)
 
+        self.set_media_loaded(False)
+        self.refresh_theme(self._is_dark)
+
+    @staticmethod
+    def _make_icon_btn(
+        obj_name: str,
+        width: int,
+        height: int,
+        icon_px: int,
+        tooltip: str,
+        checkable: bool = False,
+    ) -> QToolButton:
+        btn = QToolButton()
+        btn.setObjectName(obj_name)
+        btn.setFixedSize(width, height)
+        btn.setIconSize(QSize(icon_px, icon_px))
+        btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setToolTip(tooltip)
+        btn.setCheckable(checkable)
+        return btn
+
+    def _fg_color(self) -> str:
+        return "#e2e8f0" if self._is_dark else "#1e293b"
+
+    def _disabled_color(self) -> str:
+        return "#64748b" if self._is_dark else "#94a3b8"
+
+    def refresh_theme(self, is_dark: bool) -> None:
+        self._is_dark = bool(is_dark)
+        fg = self._fg_color()
+        dis = self._disabled_color()
+
+        self.seek_bar.set_dark_mode(self._is_dark)
+        self.dub_chip.set_dark_mode(self._is_dark)
+
+        self.btn_prev.setIcon(make_icon("prev", fg, 17, dis))
+        self.btn_stop.setIcon(make_icon("stop", fg, 16, dis))
+        self.btn_next.setIcon(make_icon("next", fg, 17, dis))
+        self.btn_subs.setIcon(make_icon("subtitles", fg, 19, dis))
+        self.btn_playlist.setIcon(make_icon("playlist", fg, 18, dis))
+        self._refresh_play_icon()
+        self._refresh_volume_icon()
+        self._refresh_fullscreen_icon()
+        self.set_dub_enabled(self._dub_enabled)
+
+    def _refresh_play_icon(self) -> None:
+        self.btn_play.setIcon(
+            make_icon("play" if self._paused else "pause", "#ffffff", 20, self._disabled_color())
+        )
+
+    def _refresh_volume_icon(self) -> None:
+        fg = self._fg_color()
+        dis = self._disabled_color()
+        if self._muted or self._volume <= 0:
+            name = "volume_muted"
+        elif self._volume <= 50:
+            name = "volume_low"
+        else:
+            name = "volume_high"
+        self.btn_mute.setIcon(make_icon(name, fg, 18, dis))
+
+    def _refresh_fullscreen_icon(self) -> None:
+        fg = self._fg_color()
+        dis = self._disabled_color()
+        name = "fullscreen_exit" if self._fullscreen else "fullscreen"
+        self.btn_fullscreen.setIcon(make_icon(name, fg, 18, dis))
+
+    def _on_vol_slider_changed(self, val: int) -> None:
+        self._volume = val
+        self._refresh_volume_icon()
+        self.volume_changed.emit(val)
+
+    def set_media_loaded(self, has_media: bool) -> None:
+        self._has_media = bool(has_media)
+        self.btn_play.setEnabled(self._has_media)
+        self.btn_play.setCursor(
+            Qt.CursorShape.PointingHandCursor if self._has_media else Qt.CursorShape.ArrowCursor
+        )
+        if not self._has_media:
+            self._paused = True
+            self._refresh_play_icon()
+
     def set_paused(self, paused: bool) -> None:
-        self.btn_play.setText("▶" if paused else "⏸")
+        self._paused = True if not self._has_media else bool(paused)
+        self._refresh_play_icon()
 
     def set_dub_enabled(self, enabled: bool) -> None:
+        self._dub_enabled = bool(enabled)
         if enabled:
             self.btn_dub_toggle.setText("Disable Dubbing")
             self.btn_dub_toggle.setToolTip("Disable dubbing to listen to original audio (D)")
+            if self._is_dark:
+                bg, fg, border, h_bg = "#3f1d28", "#fca5a5", "#ef4444", "#5c2535"
+            else:
+                bg, fg, border, h_bg = "#fee2e2", "#b91c1c", "#ef4444", "#fecaca"
+            self.btn_dub_toggle.setIcon(make_icon("dub_wave", fg, 15))
             self.btn_dub_toggle.setStyleSheet(
-                "QPushButton { background-color: #374151; color: #f87171; border: 1px solid #ef4444; "
-                "border-radius: 6px; padding: 3px 9px; font-weight: 600; font-size: 11px; }"
-                "QPushButton:hover { background-color: #4b5563; color: #fca5a5; }"
+                f"QPushButton {{ background-color: {bg}; color: {fg}; border: 1px solid {border}; "
+                f"border-radius: 15px; padding: 0 13px; min-height: 28px; font-weight: 600; font-size: 12px; }}"
+                f"QPushButton:hover {{ background-color: {h_bg}; }}"
             )
         else:
             self.btn_dub_toggle.setText("Enable Dubbing")
             self.btn_dub_toggle.setToolTip("Enable dubbing (D)")
+            if self._is_dark:
+                bg, fg, border, h_bg = "#1e3a8a", "#dbeafe", "#3b82f6", "#2563eb"
+            else:
+                bg, fg, border, h_bg = "#2563eb", "#ffffff", "#1d4ed8", "#1d4ed8"
+            self.btn_dub_toggle.setIcon(make_icon("dub_wave", fg, 15))
             self.btn_dub_toggle.setStyleSheet(
-                "QPushButton { background-color: #1e3a8a; color: #93c5fd; border: 1px solid #3b82f6; "
-                "border-radius: 6px; padding: 3px 9px; font-weight: 600; font-size: 11px; }"
-                "QPushButton:hover { background-color: #1d4ed8; color: #ffffff; }"
+                f"QPushButton {{ background-color: {bg}; color: {fg}; border: 1px solid {border}; "
+                f"border-radius: 15px; padding: 0 13px; min-height: 28px; font-weight: 600; font-size: 12px; }}"
+                f"QPushButton:hover {{ background-color: {h_bg}; color: #ffffff; }}"
             )
+
+    def set_subtitles_active(self, visible: bool) -> None:
+        self.btn_subs.blockSignals(True)
+        self.btn_subs.setChecked(bool(visible))
+        self.btn_subs.blockSignals(False)
+
+    def set_playlist_visible(self, visible: bool) -> None:
+        self.btn_playlist.blockSignals(True)
+        self.btn_playlist.setChecked(bool(visible))
+        self.btn_playlist.blockSignals(False)
+
+    def set_fullscreen(self, fullscreen: bool) -> None:
+        self._fullscreen = bool(fullscreen)
+        self._refresh_fullscreen_icon()
 
     def set_duration(self, dur: float) -> None:
         self._duration = max(0.0, dur)
@@ -173,13 +313,15 @@ class ControlBar(QWidget):
         self._refresh_time_labels()
 
     def set_volume(self, vol: int) -> None:
+        self._volume = max(0, min(130, vol))
         self.vol_slider.blockSignals(True)
-        self.vol_slider.setValue(max(0, min(130, vol)))
+        self.vol_slider.setValue(self._volume)
         self.vol_slider.blockSignals(False)
+        self._refresh_volume_icon()
 
     def set_muted(self, muted: bool) -> None:
-        self._muted = muted
-        self.btn_mute.setText("🔇" if muted else "🔊")
+        self._muted = bool(muted)
+        self._refresh_volume_icon()
 
     def set_speed(self, spd: float) -> None:
         self.btn_speed.setText(f"{spd:.2g}×")

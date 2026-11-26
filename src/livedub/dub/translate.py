@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
 import threading
 import time
 from abc import ABC, abstractmethod
+from collections import deque
+from typing import Any
 
 from ..constants import DEFAULT_AI_SYSTEM_PROMPT, LANGUAGE_NAMES
 from ..utils.net import create_session
@@ -152,11 +155,12 @@ class LibreTranslateProvider(Translator):
 
 class AITranslatorProvider(Translator):
     """
-    OpenAI-compatible & Anthropic AI translator with CSE technical-term preservation
-    and automatic fallback to GoogleTranslatorProvider if API key is missing or call fails.
+    OpenAI-compatible & Anthropic AI translator with natural spoken-Bangla prompting,
+    sliding 2-response context window, and automatic fallback to GoogleTranslatorProvider.
     """
 
     name = "ai"
+    CHUNK_SIZE = 5
 
     def __init__(
         self,
@@ -166,19 +170,57 @@ class AITranslatorProvider(Translator):
         api_key: str = "",
         system_prompt: str = DEFAULT_AI_SYSTEM_PROMPT,
         timeout_s: int = 20,
+        context_window_size: int = 2,
     ) -> None:
         self._ai_provider = ai_provider
         self._base_url = base_url.strip().rstrip("/")
         self._model = model.strip()
         self._api_key = api_key.strip()
         self._system_prompt = system_prompt.strip() or DEFAULT_AI_SYSTEM_PROMPT
+        self._prompt_sig = hashlib.sha1(self._system_prompt.encode("utf-8")).hexdigest()[:10]
         self._timeout_s = max(5, int(timeout_s))
+        self._context_window_size = max(0, int(context_window_size))
+        self._context_lock = threading.Lock()
+        self._context_window: deque[list[str]] = deque(maxlen=self._context_window_size)
         self._session = create_session(self._timeout_s)
         self._fallback = GoogleTranslatorProvider(timeout_s=self._timeout_s)
+        self._cooldown_until: float = 0.0
 
     @property
     def provider_cache_id(self) -> str:
         return f"ai:{self._ai_provider}:{self._model}"
+
+    def clear_context(self) -> None:
+        """Reset the sliding context window of previous translated responses."""
+        with self._context_lock:
+            self._context_window.clear()
+
+    def get_context_window(self) -> list[list[str]]:
+        """Return a snapshot of up to the last `context_window_size` response batches."""
+        with self._context_lock:
+            return [list(batch) for batch in self._context_window]
+
+    def push_context(self, response_sentences: list[str]) -> None:
+        """Append non-empty translated sentences from a response to the sliding window."""
+        cleaned = [str(s).strip() for s in response_sentences if s and str(s).strip()]
+        if not cleaned or self._context_window_size <= 0:
+            return
+        with self._context_lock:
+            self._context_window.append(cleaned)
+
+    def context_cache_key(self) -> str:
+        """Return a deterministic signature for the current sliding context window."""
+        with self._context_lock:
+            if not self._context_window:
+                return ""
+            payload = "\n---\n".join("\n".join(batch) for batch in self._context_window)
+        return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:12]
+
+    def cache_provider_key(self) -> str:
+        """Cache namespace incorporating provider, model, prompt hash, and context window."""
+        base = f"{self.provider_cache_id}:{self._prompt_sig}"
+        ctx_sig = self.context_cache_key()
+        return f"{base}:ctx={ctx_sig}" if ctx_sig else base
 
     def _format_system_prompt(self, src: str, dst: str) -> tuple[str, str, str]:
         src_name = "auto-detected language" if (not src or src == "auto") else LANGUAGE_NAMES.get(src.split("-")[0].lower(), src)
@@ -188,6 +230,71 @@ class AITranslatorProvider(Translator):
         prompt = prompt.replace("{{", "{").replace("}}", "}")
         return prompt, src_name, dst_name
 
+    def _build_user_prompt(
+        self,
+        texts: list[str],
+        src_name: str,
+        dst_name: str,
+        prev_responses: list[list[str]],
+    ) -> str:
+        numbered = "\n".join(f"{i + 1}. {t}" for i, t in enumerate(texts))
+        flow_hint = (
+            "Read all numbered lines together first so the explanation flows logically, clearly, and smoothly across lines "
+            "(if a sentence is split across adjacent lines, bridge the incomplete line naturally with a comma instead of breaking the thought)."
+            if len(texts) > 1
+            else "Express this line clearly and naturally for smooth spoken learning."
+        )
+        if not prev_responses:
+            return (
+                f"Adapt these {len(texts)} spoken educational lines from {src_name} into clear, well-organized, natural {dst_name} in order. "
+                f"{flow_hint}\n"
+                f"Return ONLY JSON {{\"translations\": [...]}} with {len(texts)} strings:\n\n{numbered}"
+            )
+
+        if len(prev_responses) == 1:
+            prev_lines = "\n".join(f"- {s}" for s in prev_responses[0])
+            ctx_block = (
+                "PREVIOUS CONVERSATION CONTEXT (already translated — DO NOT re-translate or include these in your JSON output; "
+                "use ONLY to understand what was just explained, keep terminology consistent, and continue the lesson naturally):\n"
+                f"Previous response:\n{prev_lines}\n\n"
+            )
+        else:
+            older_lines = "\n".join(f"- {s}" for s in prev_responses[-2])
+            recent_lines = "\n".join(f"- {s}" for s in prev_responses[-1])
+            ctx_block = (
+                "PREVIOUS CONVERSATION CONTEXT (already translated in chronological order — DO NOT re-translate or include these in your JSON output; "
+                "use ONLY to understand the full ongoing explanation, pronouns, and terminology so the next lines sound 100% cohesive and organized):\n"
+                f"Earlier response:\n{older_lines}\n"
+                f"Last response:\n{recent_lines}\n\n"
+            )
+
+        return (
+            f"{ctx_block}"
+            f"Now adapt ONLY these {len(texts)} new lines from {src_name} into clear, well-organized, natural {dst_name} in order "
+            f"as a seamless continuation of the explanation above. {flow_hint}\n"
+            f"Return ONLY JSON {{\"translations\": [...]}} with {len(texts)} strings:\n\n{numbered}"
+        )
+
+    @staticmethod
+    def _iter_json_values(txt: str) -> list[Any]:
+        """Parse whole JSON or scan embedded JSON objects/arrays safely."""
+        try:
+            return [json.loads(txt)]
+        except Exception:
+            pass
+
+        found: list[Any] = []
+        decoder = json.JSONDecoder()
+        for idx, ch in enumerate(txt):
+            if ch not in "{[":
+                continue
+            try:
+                val, _end = decoder.raw_decode(txt, idx)
+                found.append(val)
+            except Exception:
+                continue
+        return found
+
     def _parse_json_translations(self, content: str, expected_count: int) -> list[str]:
         txt = content.strip()
         # Strip markdown code fences if present
@@ -196,33 +303,19 @@ class AITranslatorProvider(Translator):
             txt = re.sub(r"\s*```$", "", txt)
 
         items: list[str] | None = None
+        for data in self._iter_json_values(txt):
+            candidate: list[str] | None = None
+            if isinstance(data, dict) and isinstance(data.get("translations"), list):
+                candidate = [str(x).strip() for x in data["translations"]]
+            elif isinstance(data, list):
+                candidate = [str(x).strip() for x in data]
 
-        # Extract JSON object or array
-        obj_match = re.search(r"\{.*\}", txt, re.DOTALL)
-        if obj_match:
-            try:
-                data = json.loads(obj_match.group(0))
-                if isinstance(data, dict) and isinstance(data.get("translations"), list):
-                    candidate = [str(x).strip() for x in data["translations"]]
-                    if len(candidate) == expected_count:
-                        return candidate
-                    if 0 < len(candidate) < expected_count:
-                        items = candidate  # partial — save and try to fill below
-            except Exception:
-                pass
-
-        arr_match = re.search(r"\[.*\]", txt, re.DOTALL)
-        if arr_match and items is None:
-            try:
-                data = json.loads(arr_match.group(0))
-                if isinstance(data, list):
-                    candidate = [str(x).strip() for x in data]
-                    if len(candidate) == expected_count:
-                        return candidate
-                    if 0 < len(candidate) < expected_count:
-                        items = candidate
-            except Exception:
-                pass
+            if candidate is None:
+                continue
+            if len(candidate) == expected_count:
+                return candidate
+            if 0 < len(candidate) < expected_count and items is None:
+                items = candidate  # partial — save and try other candidates first
 
         if items is not None:
             # Partial response: use what we got, leave the rest empty (caller will fallback per-item)
@@ -247,13 +340,20 @@ class AITranslatorProvider(Translator):
             "max_tokens": 4096,
             "system": sys_prompt,
             "messages": [{"role": "user", "content": user_prompt}],
-            "temperature": 0.3,
+            "temperature": 0.4,
         }
-        resp = self._session.post(url, headers=headers, json=payload, timeout=self._timeout_s)
-        resp.raise_for_status()
-        data = resp.json()
-        blocks = data.get("content") or []
-        return "".join(str(b.get("text", "")) for b in blocks if b.get("type") == "text")
+        for attempt in range(3):
+            resp = self._session.post(url, headers=headers, json=payload, timeout=self._timeout_s)
+            if resp.status_code == 429:
+                wait_s = 2.0 * (attempt + 1)
+                logger.warning("Anthropic API 429 Too Many Requests; backing off for %.1fs...", wait_s)
+                time.sleep(wait_s)
+                continue
+            resp.raise_for_status()
+            data = resp.json()
+            blocks = data.get("content") or []
+            return "".join(str(b.get("text", "")) for b in blocks if b.get("type") == "text")
+        raise RuntimeError("Anthropic completions failed after retries (429 Too Many Requests)")
 
     def _call_openai_compat(self, sys_prompt: str, user_prompt: str) -> str:
         base = self._base_url
@@ -269,7 +369,7 @@ class AITranslatorProvider(Translator):
                 {"role": "system", "content": sys_prompt},
                 {"role": "user", "content": user_prompt},
             ],
-            "temperature": 0.3,
+            "temperature": 0.4,
         }
         for attempt in range(3):
             resp = self._session.post(url, headers=headers, json=payload, timeout=self._timeout_s)
@@ -286,6 +386,41 @@ class AITranslatorProvider(Translator):
             return str(choices[0]["message"]["content"])
         raise RuntimeError("AI completions failed after retries (429 Too Many Requests)")
 
+    def _translate_single_batch(self, texts: list[str], src: str, dst: str) -> list[str]:
+        if time.monotonic() < self._cooldown_until:
+            fb_results = self._fallback.translate(texts, src, dst)
+            self.push_context(fb_results)
+            return fb_results
+
+        sys_prompt, src_name, dst_name = self._format_system_prompt(src, dst)
+        prev_responses = self.get_context_window()
+        user_prompt = self._build_user_prompt(texts, src_name, dst_name, prev_responses)
+
+        try:
+            if self._ai_provider == "anthropic":
+                raw = self._call_anthropic(sys_prompt, user_prompt)
+            else:
+                raw = self._call_openai_compat(sys_prompt, user_prompt)
+            results = self._parse_json_translations(raw, len(texts))
+            self._cooldown_until = 0.0
+            # Fill any empty slots (partial AI response) with Google Translate
+            missing = [i for i, r in enumerate(results) if not r]
+            if missing:
+                fb = self._fallback.translate([texts[i] for i in missing], src, dst)
+                for idx, tr in zip(missing, fb):
+                    results[idx] = tr
+            self.push_context(results)
+            return results
+        except Exception as exc:
+            if not isinstance(exc, ValueError):
+                # Cool down unreachable/timed-out AI endpoints briefly so subsequent
+                # chunks don't block 20s each before falling back to Google Translate.
+                self._cooldown_until = time.monotonic() + 60.0
+            logger.warning("AI translation failed (%s); falling back to Google Translate.", exc)
+            fb_results = self._fallback.translate(texts, src, dst)
+            self.push_context(fb_results)
+            return fb_results
+
     def translate(self, texts: list[str], src: str, dst: str) -> list[str]:
         if not texts:
             return []
@@ -294,38 +429,15 @@ class AITranslatorProvider(Translator):
             logger.info("AI API key is empty; falling back to Google Translate.")
             return self._fallback.translate(texts, src, dst)
 
-        # Batch in chunks of 5 full sentences to avoid LLM token limits & rate-limiting
-        CHUNK_SIZE = 5
-        if len(texts) > CHUNK_SIZE:
+        # Batch in chunks of CHUNK_SIZE full sentences so each request updates the sliding window
+        if len(texts) > self.CHUNK_SIZE:
             all_results: list[str] = []
-            for i in range(0, len(texts), CHUNK_SIZE):
-                chunk = texts[i : i + CHUNK_SIZE]
-                all_results.extend(self.translate(chunk, src, dst))
+            for i in range(0, len(texts), self.CHUNK_SIZE):
+                chunk = texts[i : i + self.CHUNK_SIZE]
+                all_results.extend(self._translate_single_batch(chunk, src, dst))
             return all_results
 
-        sys_prompt, src_name, dst_name = self._format_system_prompt(src, dst)
-        numbered = "\n".join(f"{i + 1}. {t}" for i, t in enumerate(texts))
-        user_prompt = (
-            f"Translate these {len(texts)} sentences from {src_name} into {dst_name} in order "
-            f"and return ONLY JSON {{\"translations\": [...]}} with {len(texts)} strings:\n\n{numbered}"
-        )
-
-        try:
-            if self._ai_provider == "anthropic":
-                raw = self._call_anthropic(sys_prompt, user_prompt)
-            else:
-                raw = self._call_openai_compat(sys_prompt, user_prompt)
-            results = self._parse_json_translations(raw, len(texts))
-            # Fill any empty slots (partial AI response) with Google Translate
-            missing = [i for i, r in enumerate(results) if not r]
-            if missing:
-                fb = self._fallback.translate([texts[i] for i in missing], src, dst)
-                for idx, tr in zip(missing, fb):
-                    results[idx] = tr
-            return results
-        except Exception as exc:
-            logger.warning("AI translation failed (%s); falling back to Google Translate.", exc)
-            return self._fallback.translate(texts, src, dst)
+        return self._translate_single_batch(texts, src, dst)
 
 
 def build_translator(
@@ -373,6 +485,19 @@ class CachedTranslator:
         if src and src != "auto" and src.split("-")[0].lower() == dst.split("-")[0].lower():
             return list(texts)
 
+        if hasattr(self._provider, "cache_provider_key") and hasattr(self._provider, "push_context"):
+            chunk_size = max(1, int(getattr(self._provider, "CHUNK_SIZE", 5)))
+            out: list[str] = []
+            for i in range(0, len(texts), chunk_size):
+                cache_prov = self._provider.cache_provider_key()  # type: ignore[attr-defined]
+                out.extend(self._translate_stateless_batch(texts[i : i + chunk_size], src, dst, cache_prov))
+            return out
+
+        return self._translate_stateless_batch(texts, src, dst, self._provider.name)
+
+    def _translate_stateless_batch(
+        self, texts: list[str], src: str, dst: str, cache_provider: str
+    ) -> list[str]:
         results: list[str | None] = [None] * len(texts)
         missing_indices: list[int] = []
         missing_texts: list[str] = []
@@ -382,7 +507,7 @@ class CachedTranslator:
                 results[i] = ""
                 continue
             if self._cache is not None:
-                cached = self._cache.get_translation(txt, src, dst, self._provider.name)
+                cached = self._cache.get_translation(txt, src, dst, cache_provider)
                 if cached is not None:
                     results[i] = cached
                     continue
@@ -394,7 +519,11 @@ class CachedTranslator:
             for idx, orig, tr_txt in zip(missing_indices, missing_texts, translated):
                 results[idx] = tr_txt
                 if self._cache is not None and tr_txt:
-                    self._cache.put_translation(orig, src, dst, self._provider.name, tr_txt)
+                    self._cache.put_translation(orig, src, dst, cache_provider, tr_txt)
+        elif hasattr(self._provider, "push_context"):
+            cached_non_empty = [r for r in results if r and r.strip()]
+            if cached_non_empty:
+                self._provider.push_context(cached_non_empty)  # type: ignore[attr-defined]
 
         return [r if r is not None else orig for r, orig in zip(results, texts)]
 

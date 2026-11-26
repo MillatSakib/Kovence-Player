@@ -24,8 +24,13 @@ def _apply_pre_qt_platform_fixes() -> None:
         if os.environ.get("QT_QPA_PLATFORM") == "xcb":
             os.environ.pop("WAYLAND_DISPLAY", None)
 
-    # Windows: add <app>/bin to DLL search path and PATH before importing mpv (§2, §13)
+    # Windows: detach taskbar identity from python.exe/pythonw.exe BEFORE Qt/HWND init,
+    # and add <app>/bin to DLL search path and PATH before importing mpv (§2, §13)
     if sys.platform.startswith("win"):
+        from .utils.win_shell import set_windows_app_user_model_id
+
+        set_windows_app_user_model_id()
+
         from .paths import get_bin_dir
         bin_dir: Path = get_bin_dir()
         if bin_dir.exists():

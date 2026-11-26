@@ -10,6 +10,7 @@ from livedub.config import (
     reset_section,
     save_config,
 )
+from livedub.constants import DEFAULT_AI_SYSTEM_PROMPT, LEGACY_AI_SYSTEM_PROMPTS
 
 
 def test_exact_spec_defaults():
@@ -81,3 +82,13 @@ def test_reset_section():
     cfg.dub.buffer_seconds = 180
     reset_section(cfg, "dub")
     assert cfg.dub.buffer_seconds == 90
+
+
+def test_legacy_ai_system_prompt_auto_upgrades_and_custom_preserved():
+    for old_prompt in LEGACY_AI_SYSTEM_PROMPTS:
+        cfg = config_from_dict({"translate": {"ai_system_prompt": old_prompt}})
+        assert cfg.translate.ai_system_prompt == DEFAULT_AI_SYSTEM_PROMPT
+
+    custom_prompt = "Custom prompt from {src} to {dst} returning {{\"translations\": []}}"
+    cfg_custom = config_from_dict({"translate": {"ai_system_prompt": custom_prompt}})
+    assert cfg_custom.translate.ai_system_prompt == custom_prompt

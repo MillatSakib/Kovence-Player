@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -33,10 +34,11 @@ def setup_logging(logs_dir: Path, level_name: str = "INFO", debug_cli: bool = Fa
     file_handler.setFormatter(fmt)
     root.addHandler(file_handler)
 
-    stream_handler = logging.StreamHandler()
-    stream_handler.setLevel(level)
-    stream_handler.setFormatter(fmt)
-    root.addHandler(stream_handler)
+    if sys.stderr is not None:
+        stream_handler = logging.StreamHandler(sys.stderr)
+        stream_handler.setLevel(level)
+        stream_handler.setFormatter(fmt)
+        root.addHandler(stream_handler)
 
     # Quiet noisy third-party loggers unless debugging
     if level > logging.DEBUG:

@@ -21,6 +21,8 @@ dependencies = [
     "requests>=2.31.0",
     "numpy>=1.24.0",
     "certifi>=2024.2.2",
+    "yt-dlp[default]>=2025.12.08",
+    "deno>=2.0.0",
 ]
 
 [project.optional-dependencies]

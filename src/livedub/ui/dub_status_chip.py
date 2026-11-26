@@ -31,8 +31,14 @@ class DubStatusChip(QPushButton):
         self._ahead_s = 0.0
         self._tempo = 1.0
         self._lag_s = 0.0
+        self._dark = True
+        self.setFixedHeight(30)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.set_state("off")
+
+    def set_dark_mode(self, is_dark: bool) -> None:
+        self._dark = bool(is_dark)
+        self._apply_pill_style()
 
     def configure_meta(self, target_lang: str, voice: str, buffer_s: int, strategy: str) -> None:
         self._target_lang = target_lang
@@ -46,36 +52,55 @@ class DubStatusChip(QPushButton):
         self._tempo = tempo
         self._lag_s = lag_s
         if self._state == "ready":
-            self.setText(tr("dub.chip.ready", ahead=format_time(ahead_s)))
-            # Green when 10s+ safe ahead; Amber/Yellow when thin buffer
-            bg, fg = ("#15803d", "#f0fdf4") if ahead_s >= 10.0 else ("#b45309", "#fffbeb")
-            self.setStyleSheet(
-                f"QPushButton {{ background-color: {bg}; color: {fg}; border: none; "
-                f"border-radius: 11px; padding: 3px 10px; font-weight: 600; font-size: 12px; }}"
-            )
+            self.setText(f"● {tr('dub.chip.ready', ahead=format_time(ahead_s))}")
+            self._apply_pill_style()
         self._refresh_tooltip()
 
     def set_state(self, state: str) -> None:
         self._state = state
-        ready_bg, ready_fg = ("#15803d", "#f0fdf4") if self._ahead_s >= 10.0 else ("#b45309", "#fffbeb")
-        colors = {
-            "off": ("#2b303b", "#b0b7c3"),
-            "loading": ("#2563eb", "#ffffff"),
-            "ready": (ready_bg, ready_fg),
-            "buffering": ("#b45309", "#fffbeb"),
-            "degraded": ("#b45309", "#fffbeb"),
-            "error": ("#b91c1c", "#fef2f2"),
-        }
-        bg, fg = colors.get(state, ("#2b303b", "#ffffff"))
-        self.setStyleSheet(
-            f"QPushButton {{ background-color: {bg}; color: {fg}; border: none; "
-            f"border-radius: 11px; padding: 3px 10px; font-weight: 600; font-size: 12px; }}"
-        )
+        self._apply_pill_style()
         if state == "ready":
-            self.setText(tr("dub.chip.ready", ahead=format_time(self._ahead_s)))
+            self.setText(f"● {tr('dub.chip.ready', ahead=format_time(self._ahead_s))}")
         else:
-            self.setText(tr(f"dub.chip.{state}"))
+            self.setText(f"● {tr(f'dub.chip.{state}')}")
         self._refresh_tooltip()
+
+    def _apply_pill_style(self) -> None:
+        if self._state == "ready":
+            bg, fg, border = (
+                ("#14532d", "#bbf7d0", "#22c55e")
+                if self._ahead_s >= 10.0
+                else ("#78350f", "#fef3c7", "#f59e0b")
+            )
+            if not self._dark:
+                bg, fg, border = (
+                    ("#dcfce7", "#166534", "#22c55e")
+                    if self._ahead_s >= 10.0
+                    else ("#fef3c7", "#92400e", "#f59e0b")
+                )
+        else:
+            dark_palette = {
+                "off": ("#1e2533", "#94a3b8", "#334155"),
+                "loading": ("#1e3a8a", "#dbeafe", "#3b82f6"),
+                "buffering": ("#78350f", "#fef3c7", "#f59e0b"),
+                "degraded": ("#78350f", "#fef3c7", "#f59e0b"),
+                "error": ("#7f1d1d", "#fee2e2", "#ef4444"),
+            }
+            light_palette = {
+                "off": ("#e2e8f0", "#475569", "#cbd5e1"),
+                "loading": ("#dbeafe", "#1e40af", "#3b82f6"),
+                "buffering": ("#fef3c7", "#92400e", "#f59e0b"),
+                "degraded": ("#fef3c7", "#92400e", "#f59e0b"),
+                "error": ("#fee2e2", "#991b1b", "#ef4444"),
+            }
+            pal = dark_palette if self._dark else light_palette
+            bg, fg, border = pal.get(self._state, pal["off"])
+
+        self.setStyleSheet(
+            f"QPushButton {{ background-color: {bg}; color: {fg}; border: 1px solid {border}; "
+            f"border-radius: 15px; padding: 0 12px; min-height: 28px; font-weight: 600; font-size: 12px; }}"
+            f"QPushButton:hover {{ border-color: {fg}; }}"
+        )
 
     def _refresh_tooltip(self) -> None:
         lang_name = LANGUAGE_NAMES.get(self._target_lang, self._target_lang)

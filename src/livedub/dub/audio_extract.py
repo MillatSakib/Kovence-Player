@@ -82,6 +82,7 @@ def extract_audio_slice(
 
     if StreamManager.is_stream_url(file_path):
         file_path = StreamManager.resolve_audio_source(file_path)
+        track_idx = 0
 
     cmd = [
         ffmpeg,

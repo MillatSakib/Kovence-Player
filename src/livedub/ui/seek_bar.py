@@ -1,10 +1,12 @@
-"""Custom seek bar with hover timestamp tooltip and ready-dub region highlight."""
+"""Custom cinema seek bar with hover timestamp tooltip, smooth scrubbing, and dub-ready track."""
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPaintEvent
+from PySide6.QtCore import QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QLinearGradient, QMouseEvent, QPainter, QPaintEvent, QPen
 from PySide6.QtWidgets import QSlider, QToolTip, QWidget
+
+from .theme import is_dark_theme
 
 
 def format_time(seconds: float) -> str:
@@ -17,19 +19,28 @@ def format_time(seconds: float) -> str:
 
 
 class SeekBar(QSlider):
-    """Horizontal seek slider with click-to-seek, hover tooltip, and dub-ready highlight."""
+    """Horizontal seek slider with click-to-seek, hover tooltip, and integrated dub-ready track."""
 
     seek_requested = Signal(float)  # seconds
+    _PAD_X = 8.0
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(Qt.Orientation.Horizontal, parent)
         self.setRange(0, 1000)
+        self.setFixedHeight(22)
         self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
         self._duration: float = 0.0
         self._dub_window_start: float = 0.0
         self._dub_ready_until: float = 0.0
         self._dub_active: bool = False
         self._dragging: bool = False
+        self._hovered: bool = False
+        self._dark_override: bool | None = None
+
+    def set_dark_mode(self, is_dark: bool) -> None:
+        self._dark_override = bool(is_dark)
+        self.update()
 
     def set_duration(self, duration: float) -> None:
         self._duration = max(0.0, float(duration))
@@ -42,6 +53,7 @@ class SeekBar(QSlider):
         self.blockSignals(True)
         self.setValue(val)
         self.blockSignals(False)
+        self.update()
 
     def set_dub_ready_range(self, active: bool, start_s: float, ready_until_s: float) -> None:
         self._dub_active = active
@@ -50,15 +62,26 @@ class SeekBar(QSlider):
         self.update()
 
     def _x_to_seconds(self, x: float) -> float:
-        w = max(1, self.width())
-        ratio = max(0.0, min(1.0, x / w))
+        usable = max(1.0, float(self.width()) - 2.0 * self._PAD_X)
+        ratio = max(0.0, min(1.0, (x - self._PAD_X) / usable))
         return ratio * self._duration
+
+    def enterEvent(self, ev) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(ev)
+
+    def leaveEvent(self, ev) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(ev)
 
     def mousePressEvent(self, ev: QMouseEvent) -> None:
         if ev.button() == Qt.MouseButton.LeftButton and self._duration > 0.0:
             self._dragging = True
             sec = self._x_to_seconds(ev.position().x())
             self.setValue(int((sec / self._duration) * 1000))
+            self.update()
             ev.accept()
             return
         super().mousePressEvent(ev)
@@ -69,6 +92,7 @@ class SeekBar(QSlider):
             QToolTip.showText(ev.globalPosition().toPoint(), format_time(sec), self)
             if self._dragging:
                 self.setValue(int((sec / self._duration) * 1000))
+                self.update()
         super().mouseMoveEvent(ev)
 
     def mouseReleaseEvent(self, ev: QMouseEvent) -> None:
@@ -77,17 +101,59 @@ class SeekBar(QSlider):
             if self._duration > 0.0:
                 sec = self._x_to_seconds(ev.position().x())
                 self.seek_requested.emit(sec)
+            self.update()
             ev.accept()
             return
         super().mouseReleaseEvent(ev)
 
     def paintEvent(self, ev: QPaintEvent) -> None:
-        super().paintEvent(ev)
+        dark = self._dark_override if self._dark_override is not None else is_dark_theme()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        w = float(self.width())
+        h = float(self.height())
+        track_left = self._PAD_X
+        track_w = max(1.0, w - 2.0 * self._PAD_X)
+        active = self._hovered or self._dragging
+        track_h = 6.5 if active else 4.5
+        track_y = (h - track_h) / 2.0
+        radius = track_h / 2.0
+
+        # 1. Track groove
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#2c3547") if dark else QColor("#cbd5e1"))
+        p.drawRoundedRect(QRectF(track_left, track_y, track_w, track_h), radius, radius)
+
+        # 2. Dub-ready buffered segment integrated directly inside track
         if self._dub_active and self._duration > 0.0 and self._dub_ready_until > self._dub_window_start:
-            painter = QPainter(self)
-            x1 = int((max(0.0, self._dub_window_start) / self._duration) * self.width())
-            x2 = int((min(self._duration, self._dub_ready_until) / self._duration) * self.width())
+            r1 = max(0.0, min(1.0, self._dub_window_start / self._duration))
+            r2 = max(0.0, min(1.0, self._dub_ready_until / self._duration))
+            x1 = track_left + r1 * track_w
+            x2 = track_left + r2 * track_w
             if x2 > x1:
-                y = self.height() // 2 + 5
-                painter.fillRect(x1, y, x2 - x1, 3, QColor(52, 211, 153, 210))
-            painter.end()
+                p.setBrush(QColor(16, 185, 129, 175))
+                p.drawRoundedRect(QRectF(x1, track_y, x2 - x1, track_h), radius, radius)
+
+        # 3. Played progress bar
+        frac = max(0.0, min(1.0, float(self.value()) / max(1, self.maximum())))
+        fill_w = frac * track_w
+        if fill_w > 0.5:
+            grad = QLinearGradient(track_left, 0.0, track_left + fill_w, 0.0)
+            grad.setColorAt(0.0, QColor("#2563eb"))
+            grad.setColorAt(1.0, QColor("#60a5fa") if dark else QColor("#3b82f6"))
+            p.setBrush(grad)
+            p.drawRoundedRect(QRectF(track_left, track_y, fill_w, track_h), radius, radius)
+
+        # 4. Circular scrubber knob
+        knob_x = track_left + fill_w
+        knob_y = h / 2.0
+        knob_r = 7.2 if active else 5.4
+        if active:
+            p.setBrush(QColor(59, 130, 246, 65))
+            p.drawEllipse(QRectF(knob_x - (knob_r + 3.5), knob_y - (knob_r + 3.5), (knob_r + 3.5) * 2.0, (knob_r + 3.5) * 2.0))
+
+        p.setPen(QPen(QColor("#3b82f6"), 2.0))
+        p.setBrush(QColor("#ffffff"))
+        p.drawEllipse(QRectF(knob_x - knob_r, knob_y - knob_r, knob_r * 2.0, knob_r * 2.0))
+        p.end()

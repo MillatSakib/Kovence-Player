@@ -148,6 +148,7 @@ class ASREngine:
         language: str | None = None,
         beam_size: int = 1,
         vad_filter: bool = True,
+        abort_if_language: str | None = None,
     ) -> ASRResult:
         """Transcribe 16 kHz mono float32 PCM and return words shifted by `time_offset`."""
         with self._lock:
@@ -166,6 +167,20 @@ class ASREngine:
                 word_timestamps=True,
                 condition_on_previous_text=False,
             )
+
+            det_lang = str(getattr(info, "language", language or "en") or "en")
+            det_prob = float(getattr(info, "language_probability", 0.0) or 0.0)
+            if (
+                abort_if_language
+                and det_lang.split("-")[0].lower() == abort_if_language.split("-")[0].lower()
+                and (lang_arg is not None or det_prob >= 0.6)
+            ):
+                return ASRResult(
+                    words=[],
+                    language=det_lang,
+                    language_probability=det_prob,
+                    raw_segments=[],
+                )
 
             raw_segments: list[RawSegment] = []
             for seg in segments_iter:
@@ -208,8 +223,6 @@ class ASREngine:
             for rs in filtered:
                 all_words.extend(rs.words)
 
-            det_lang = str(getattr(info, "language", language or "en") or "en")
-            det_prob = float(getattr(info, "language_probability", 0.0) or 0.0)
             return ASRResult(
                 words=all_words,
                 language=det_lang,

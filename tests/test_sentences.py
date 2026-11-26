@@ -128,3 +128,25 @@ def test_compute_window_commit():
     assert c_last == [s1, s3]
     assert nxt_last == 100.0
     assert is_last is True
+
+
+def test_coalesce_short_fragments_natural_breath():
+    # Starter "So." + sentence -> merged; trailing "Right?" after sentence -> merged backward;
+    # long pause (2.0s) is NOT merged.
+    words = [
+        Word("So.", 0.0, 0.4),
+        Word("Look", 0.5, 0.8),
+        Word("at", 0.85, 1.0),
+        Word("this", 1.05, 1.3),
+        Word("graph.", 1.35, 1.8),
+        Word("Right?", 2.0, 2.3),
+        Word("Next.", 4.5, 4.9),  # 2.2s gap -> stays separate from previous, merges into following
+        Word("We", 5.0, 5.2),
+        Word("train", 5.25, 5.6),
+        Word("the", 5.65, 5.8),
+        Word("model.", 5.85, 6.3),
+    ]
+    sents = group_into_sentences(words, max_sentence_seconds=12.0)
+    assert len(sents) == 2
+    assert sents[0].text == "So. Look at this graph. Right?"
+    assert sents[1].text == "Next. We train the model."

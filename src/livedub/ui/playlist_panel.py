@@ -5,7 +5,7 @@ from __future__ import annotations
 import random
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QFileDialog,
@@ -19,6 +19,8 @@ from PySide6.QtWidgets import (
 )
 
 from ..i18n import tr
+from .icons import make_icon
+from .theme import is_dark_theme
 
 
 class PlaylistPanel(QWidget):
@@ -35,20 +37,31 @@ class PlaylistPanel(QWidget):
         self._repeat = "off"
         self._shuffle = False
         self._current_row = -1
+        self._is_dark = is_dark_theme()
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(6, 6, 6, 6)
-        layout.setSpacing(6)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(8)
 
         header = QHBoxLayout()
-        header.addWidget(QLabel(f"<b>{tr('playlist.title')}</b>"))
+        header.setSpacing(6)
+        title_lbl = QLabel(f"<b>{tr('playlist.title')}</b>")
+        title_lbl.setStyleSheet("font-size: 13.5px;")
+        header.addWidget(title_lbl)
         header.addStretch(1)
-        self.btn_shuffle = QPushButton("🔀")
+        self.btn_shuffle = QPushButton()
+        self.btn_shuffle.setObjectName("UtilToggleBtn")
+        self.btn_shuffle.setFixedSize(32, 30)
+        self.btn_shuffle.setIconSize(QSize(16, 16))
         self.btn_shuffle.setCheckable(True)
+        self.btn_shuffle.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_shuffle.setToolTip(tr("menu.shuffle"))
         self.btn_shuffle.toggled.connect(self._on_shuffle_toggled)
 
-        self.btn_repeat = QPushButton("🔁 Off")
+        self.btn_repeat = QPushButton("Off")
+        self.btn_repeat.setFixedHeight(30)
+        self.btn_repeat.setIconSize(QSize(16, 16))
+        self.btn_repeat.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_repeat.setToolTip(tr("menu.repeat"))
         self.btn_repeat.clicked.connect(self._cycle_repeat)
 
@@ -74,8 +87,18 @@ class PlaylistPanel(QWidget):
         self.btn_load.clicked.connect(self._load_m3u)
 
         for b in (self.btn_remove, self.btn_clear, self.btn_save, self.btn_load):
+            b.setFixedHeight(30)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
             btns.addWidget(b)
         layout.addLayout(btns)
+        self.refresh_theme(self._is_dark)
+
+    def refresh_theme(self, is_dark: bool) -> None:
+        self._is_dark = bool(is_dark)
+        fg = "#e2e8f0" if self._is_dark else "#1e293b"
+        dis = "#64748b" if self._is_dark else "#94a3b8"
+        self.btn_shuffle.setIcon(make_icon("shuffle", fg, 16, dis))
+        self.set_repeat_mode(self._repeat)
 
     def add_items(self, paths: list[str], play_first: bool = False) -> None:
         first_row = self.list_widget.count()
@@ -154,7 +177,15 @@ class PlaylistPanel(QWidget):
 
     def set_repeat_mode(self, mode: str) -> None:
         self._repeat = mode if mode in ("off", "one", "all") else "off"
-        labels = {"off": "🔁 Off", "one": "🔂 One", "all": "🔁 All"}
+        labels = {"off": "Off", "one": "One", "all": "All"}
+        fg = "#e2e8f0" if self._is_dark else "#1e293b"
+        muted = "#94a3b8" if self._is_dark else "#64748b"
+        if self._repeat == "one":
+            self.btn_repeat.setIcon(make_icon("repeat_one", "#60a5fa" if self._is_dark else "#2563eb", 16))
+        elif self._repeat == "all":
+            self.btn_repeat.setIcon(make_icon("repeat", "#60a5fa" if self._is_dark else "#2563eb", 16))
+        else:
+            self.btn_repeat.setIcon(make_icon("repeat", muted, 16, fg))
         self.btn_repeat.setText(labels[self._repeat])
 
     def set_shuffle_mode(self, enabled: bool) -> None:

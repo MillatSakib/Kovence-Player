@@ -75,6 +75,7 @@ set -euo pipefail
 unset CONDA_PREFIX CONDA_DEFAULT_ENV CONDA_EXE CONDA_PYTHON_EXE CONDA_SHLVL
 unset MAMBA_ROOT_PREFIX _CONDA_SET_MAMBA_ROOT_PREFIX PYTHONHOME
 APP_DIR="/opt/kovence-player"
+export PATH="${APP_DIR}/.venv/bin:${PATH}"
 export PYTHONPATH="${APP_DIR}/src:${PYTHONPATH:-}"
 exec "${APP_DIR}/.venv/bin/python" -m livedub "$@"
 EOF

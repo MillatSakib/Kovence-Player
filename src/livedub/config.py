@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .constants import DEFAULT_AI_SYSTEM_PROMPT
+from .constants import DEFAULT_AI_SYSTEM_PROMPT, LEGACY_AI_SYSTEM_PROMPTS
 from .paths import AppPaths
 
 logger = logging.getLogger(__name__)
@@ -307,7 +307,11 @@ def validate_and_clamp(cfg: AppConfig) -> AppConfig:
         tr_c.ai_model = "gemma4:31b-cloud"
     if not isinstance(tr_c.ai_api_key, str):
         tr_c.ai_api_key = ""
-    if not isinstance(tr_c.ai_system_prompt, str) or not tr_c.ai_system_prompt.strip():
+    if (
+        not isinstance(tr_c.ai_system_prompt, str)
+        or not tr_c.ai_system_prompt.strip()
+        or tr_c.ai_system_prompt.strip() in LEGACY_AI_SYSTEM_PROMPTS
+    ):
         tr_c.ai_system_prompt = DEFAULT_AI_SYSTEM_PROMPT
 
     c = cfg.cache

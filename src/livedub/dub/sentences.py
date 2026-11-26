@@ -217,11 +217,86 @@ def _split_long_sentence(sent: Sentence, max_seconds: float) -> list[Sentence]:
     return _split_long_sentence(left, max_seconds) + _split_long_sentence(right, max_seconds)
 
 
+def _merge_sentences(left: Sentence, right: Sentence) -> Sentence:
+    merged_words = list(left.words) + list(right.words)
+    text = _join_words(merged_words) if merged_words else f"{left.text.strip()} {right.text.strip()}".strip()
+    return Sentence(
+        text=text,
+        start=left.start,
+        end=right.end,
+        words=merged_words,
+        ends_with_terminator=right.ends_with_terminator,
+    )
+
+
+def _coalesce_short_fragments(
+    sentences: list[Sentence],
+    max_sentence_seconds: float,
+    max_gap_seconds: float = 0.45,
+) -> list[Sentence]:
+    """Merge tiny 1-2 word discourse starters/tags into adjacent sentences when spoken in one breath.
+
+    Avoids isolated micro-clips (e.g. 'Okay.' / 'So.' / 'Right?') so AI translates full
+    thoughts naturally and TTS delivers smooth, well-paced speech.
+    """
+    if len(sentences) < 2:
+        return sentences
+
+    work = list(sentences)
+
+    # Pass 1: fold tiny terminated starter (<=2 words, <=1.2s) forward into the next sentence,
+    # unless it is a question tag ('Right?') directly following an earlier terminated sentence.
+    forward_merged: list[Sentence] = []
+    i = 0
+    while i < len(work):
+        cur = work[i]
+        cur_words = len(cur.words) if cur.words else len(cur.text.split())
+        is_trailing_q_tag = (
+            cur.text.strip().endswith("?")
+            and bool(forward_merged)
+            and forward_merged[-1].ends_with_terminator
+            and (cur.start - forward_merged[-1].end) <= max_gap_seconds
+        )
+        if (
+            i + 1 < len(work)
+            and cur.ends_with_terminator
+            and not is_trailing_q_tag
+            and cur_words <= 2
+            and cur.duration <= 1.2
+        ):
+            nxt = work[i + 1]
+            gap = nxt.start - cur.end
+            if gap <= max_gap_seconds and (nxt.end - cur.start) <= max_sentence_seconds:
+                work[i + 1] = _merge_sentences(cur, nxt)
+                i += 1
+                continue
+        forward_merged.append(cur)
+        i += 1
+
+    # Pass 2: fold tiny terminated trailing tag (<=2 words, <=1.0s) backward into previous terminated sentence
+    out: list[Sentence] = []
+    for cur in forward_merged:
+        cur_words = len(cur.words) if cur.words else len(cur.text.split())
+        if (
+            out
+            and out[-1].ends_with_terminator
+            and cur.ends_with_terminator
+            and cur_words <= 2
+            and cur.duration <= 1.0
+            and (cur.start - out[-1].end) <= max_gap_seconds
+            and (cur.end - out[-1].start) <= max_sentence_seconds
+        ):
+            out[-1] = _merge_sentences(out[-1], cur)
+        else:
+            out.append(cur)
+    return out
+
+
 def group_into_sentences(
     words: list[Word],
     max_sentence_seconds: float = 12.0,
 ) -> list[Sentence]:
-    """Group word-level timestamps into Sentence objects and split overly long ones."""
+    """Group word-level timestamps into Sentence objects, split overly long ones, and coalesce micro-fragments."""
     if not words:
         return []
 
@@ -262,7 +337,7 @@ def group_into_sentences(
             result.extend(_split_long_sentence(s, max_sentence_seconds))
         else:
             result.append(s)
-    return result
+    return _coalesce_short_fragments(result, max_sentence_seconds)
 
 
 def compute_window_commit(

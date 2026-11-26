@@ -53,6 +53,8 @@ class MpvBackend(QObject):
         self._gl_proc_cb: Any = None
         self._render_update_cb: Callable[[], None] | None = None
         self._pending_load: tuple[str, bool, float] | None = None
+        self._pending_load_meta: tuple[str | None, str | None, dict[str, str]] | None = None
+        self._last_error: str = ""
 
         self._mpv = self._create_mpv()
         self._setup_observers()
@@ -61,14 +63,28 @@ class MpvBackend(QObject):
     def uses_render_context(self) -> bool:
         return self._render_mode
 
+    @staticmethod
+    def _find_ytdl_path() -> str:
+        from pathlib import Path
+
+        exe_name = "yt-dlp.exe" if sys.platform.startswith("win") else "yt-dlp"
+        try:
+            sibling = Path(sys.executable).resolve().parent / exe_name
+            if sibling.is_file():
+                return str(sibling)
+        except Exception:
+            pass
+        return shutil.which("yt-dlp") or shutil.which("youtube-dl") or ""
+
     def _create_mpv(self, vo_override: str | None = None):
         import mpv
 
-        ytdl_path = shutil.which("yt-dlp") or shutil.which("youtube-dl") or ""
+        ytdl_path = self._find_ytdl_path()
         kwargs: dict[str, Any] = {
             "hwdec": self._hwdec,
             "keep_open": "yes",
             "idle": "yes",
+            "cache": "yes",
             "input_default_bindings": False,
             "input_vo_keyboard": False,
             "input_cursor": False,
@@ -119,6 +135,7 @@ class MpvBackend(QObject):
             logger.debug("mpv [%s] %s", component, msg)
             return
         if loglevel in ("fatal", "error"):
+            self._last_error = f"[{component}] {msg}"
             logger.error("mpv [%s] %s", component, msg)
         elif loglevel == "warn":
             logger.warning("mpv [%s] %s", component, msg)
@@ -183,10 +200,20 @@ class MpvBackend(QObject):
             return False
 
         pending = self._pending_load
+        meta = self._pending_load_meta
         self._pending_load = None
+        self._pending_load_meta = None
         if pending is not None:
             src, spaused, spos = pending
-            self.load(src, start_paused=spaused, start_pos=spos)
+            audio_u, title, hdrs = meta or (None, None, None)
+            self.load(
+                src,
+                start_paused=spaused,
+                start_pos=spos,
+                audio_url=audio_u,
+                title=title,
+                http_headers=hdrs,
+            )
         return True
 
     def render_frame(self, width: int, height: int, fbo: int) -> None:
@@ -234,7 +261,9 @@ class MpvBackend(QObject):
     def fallback_to_wid(self, wid: int) -> None:
         """Fall back from OpenGL render context to native WID embedding (X11/Windows)."""
         pending = self._pending_load
+        meta = self._pending_load_meta
         self._pending_load = None
+        self._pending_load_meta = None
         self.detach_render_context()
         try:
             self._mpv.terminate()
@@ -248,7 +277,15 @@ class MpvBackend(QObject):
         self._setup_observers()
         if pending is not None:
             src, spaused, spos = pending
-            self.load(src, start_paused=spaused, start_pos=spos)
+            audio_u, title, hdrs = meta or (None, None, None)
+            self.load(
+                src,
+                start_paused=spaused,
+                start_pos=spos,
+                audio_url=audio_u,
+                title=title,
+                http_headers=hdrs,
+            )
 
     def _setup_observers(self) -> None:
         @self._mpv.property_observer("time-pos")
@@ -288,6 +325,22 @@ class MpvBackend(QObject):
         @self._mpv.event_callback("file-loaded")
         def _on_loaded(_event):
             self.file_loaded.emit()
+
+        @self._mpv.event_callback("end-file")
+        def _on_end_file(event):
+            try:
+                data = event.as_dict() if hasattr(event, "as_dict") else (event if isinstance(event, dict) else {})
+            except Exception:
+                data = {}
+            reason = data.get("reason")
+            if isinstance(reason, bytes):
+                reason = reason.decode("utf-8", errors="replace")
+            if str(reason) == "error":
+                ferr = data.get("file_error") or data.get("error") or ""
+                if isinstance(ferr, bytes):
+                    ferr = ferr.decode("utf-8", errors="replace")
+                detail = str(ferr or self._last_error or "Failed to load media stream")
+                self.error_occurred.emit(detail)
 
     @property
     def mpv_version(self) -> str:
@@ -333,23 +386,50 @@ class MpvBackend(QObject):
         except Exception:
             return 1.0
 
-    def load(self, source: str, start_paused: bool = False, start_pos: float = 0.0) -> None:
+    def load(
+        self,
+        source: str,
+        start_paused: bool = False,
+        start_pos: float = 0.0,
+        *,
+        audio_url: str | None = None,
+        title: str | None = None,
+        http_headers: dict[str, str] | None = None,
+    ) -> None:
         self._ab_a = None
         self._ab_b = None
         self._eof_reached = False
+        self._last_error = ""
         self._paused = bool(start_paused)
         if self._render_mode and self._render_ctx is None:
             # Wait until QOpenGLWidget.initializeGL attaches MpvRenderContext;
             # calling loadfile with vo=libmpv before render_context is set fails VO init.
             self._pending_load = (source, bool(start_paused), float(start_pos))
+            self._pending_load_meta = (
+                audio_url,
+                title,
+                dict(http_headers) if http_headers else {},
+            )
             return
         self._pending_load = None
+        self._pending_load_meta = None
         self._ensure_alive()
         try:
             self._mpv.ab_loop_a = "no"
             self._mpv.ab_loop_b = "no"
         except Exception:
             pass
+        try:
+            hdrs = dict(http_headers or {})
+            ua = hdrs.pop("User-Agent", None) or hdrs.pop("user-agent", None)
+            if ua:
+                self._mpv.user_agent = str(ua)
+            fields = [f"{k}: {v}" for k, v in hdrs.items() if k and v is not None]
+            self._mpv.http_header_fields = fields
+            self._mpv.force_media_title = str(title) if title else ""
+            self._mpv.audio_files = [audio_url] if audio_url else []
+        except Exception as exc:
+            logger.debug("Optional mpv load property apply skipped: %s", exc)
         self._mpv.pause = bool(start_paused)
         opts: dict[str, str] = {}
         if start_pos > 0.5:
@@ -396,6 +476,7 @@ class MpvBackend(QObject):
 
     def stop(self) -> None:
         self._pending_load = None
+        self._pending_load_meta = None
         try:
             if not getattr(self._mpv, "core_shutdown", False):
                 self._mpv.command("stop")

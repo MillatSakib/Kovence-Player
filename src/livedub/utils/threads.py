@@ -29,10 +29,16 @@ class _RunnableWorker(QRunnable):
     def run(self) -> None:
         try:
             res = self.fn(*self.args, **self.kwargs)
-            self.signals.finished.emit(res)
+            try:
+                self.signals.finished.emit(res)
+            except RuntimeError:
+                pass
         except Exception as exc:
             logger.debug("Worker error: %s\n%s", exc, traceback.format_exc())
-            self.signals.error.emit(str(exc))
+            try:
+                self.signals.error.emit(str(exc))
+            except RuntimeError:
+                pass
 
 
 def run_in_thread(

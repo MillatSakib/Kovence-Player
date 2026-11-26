@@ -274,6 +274,59 @@ def test_pre_qt_platform_fixes_prefers_wayland(monkeypatch):
     assert "WAYLAND_DISPLAY" not in os.environ
 
 
+def test_windows_app_user_model_id_and_multi_size_app_icon(qapp, monkeypatch):
+    import ctypes
+    from types import SimpleNamespace
+    from PySide6.QtCore import QSize
+    from livedub import __main__ as entry
+    from livedub.constants import APP_USER_MODEL_ID
+    from livedub.paths import get_resources_dir
+    from livedub.ui.icons import load_app_icon
+    from livedub.utils.win_shell import set_windows_app_user_model_id
+
+    calls: list[str] = []
+
+    class _FakeFn:
+        argtypes = None
+        restype = None
+
+        def __call__(self, app_id: str) -> int:
+            calls.append(app_id)
+            return 0
+
+    fake_fn = _FakeFn()
+    fake_windll = SimpleNamespace(
+        shell32=SimpleNamespace(SetCurrentProcessExplicitAppUserModelID=fake_fn)
+    )
+
+    # Non-Windows is a clean no-op
+    monkeypatch.setattr("sys.platform", "linux")
+    assert set_windows_app_user_model_id() is False
+    assert calls == []
+
+    # Windows sets AppUserModelID cleanly with wchar_p argtypes before Qt/mpv
+    monkeypatch.setattr("sys.platform", "win32")
+    monkeypatch.setattr(ctypes, "windll", fake_windll, raising=False)
+    monkeypatch.setattr(os, "add_dll_directory", lambda _p: None, raising=False)
+    assert set_windows_app_user_model_id() is True
+    assert fake_fn.argtypes == [ctypes.c_wchar_p]
+    assert calls == [APP_USER_MODEL_ID]
+
+    entry._apply_pre_qt_platform_fixes()
+    assert calls == [APP_USER_MODEL_ID, APP_USER_MODEL_ID]
+
+    # App icon has crisp multi-resolution pixmaps (including taskbar 32/40/48/256) and .ico exists
+    app_icon = load_app_icon()
+    assert not app_icon.isNull()
+    sizes = {(s.width(), s.height()) for s in app_icon.availableSizes()}
+    assert (16, 16) in sizes
+    assert (32, 32) in sizes
+    assert (48, 48) in sizes
+    assert (256, 256) in sizes
+    assert not app_icon.pixmap(QSize(32, 32)).isNull()
+    assert (get_resources_dir() / "icons" / "kovence-player.ico").exists()
+
+
 def test_mainwindow_maximized_fullscreen_roundtrip(qapp, tmp_path: Path):
     from livedub.ui.main_window import MainWindow
 
@@ -415,3 +468,410 @@ def test_mpv_backend_render_mode_defers_load_until_context():
     backend.stop()
     assert backend._pending_load is None
     backend.shutdown()
+
+
+def test_vector_icons_and_pro_control_bar(qapp):
+    from PySide6.QtCore import QSize
+    from livedub.ui.control_bar import ControlBar
+    from livedub.ui.icons import make_icon
+    from livedub.ui.playlist_panel import PlaylistPanel
+    from livedub.ui.theme import DARK_QSS, LIGHT_QSS, apply_theme
+
+    icon_names = (
+        "play", "pause", "stop", "prev", "next",
+        "volume_high", "volume_low", "volume_muted",
+        "subtitles", "playlist", "fullscreen", "fullscreen_exit",
+        "shuffle", "repeat", "repeat_one", "dub_wave",
+    )
+    for name in icon_names:
+        ic = make_icon(name, "#e2e8f0", 18)
+        assert not ic.isNull(), f"Icon {name} failed to render"
+        assert not ic.pixmap(QSize(18, 18)).isNull()
+
+    bar = ControlBar()
+    # Transport & utility buttons use crisp SVG icons with pro button geometry (>= 32px)
+    for btn in (bar.btn_play, bar.btn_stop, bar.btn_prev, bar.btn_next, bar.btn_mute, bar.btn_subs, bar.btn_playlist, bar.btn_fullscreen):
+        assert not btn.icon().isNull()
+        assert btn.width() >= 34
+        assert btn.height() >= 32
+        assert btn.text() == ""
+
+    assert bar.btn_play.width() >= 40
+    assert bar.btn_play.height() >= 34
+    assert bar.btn_play.width() == bar.btn_play.height()
+    assert "#FF5E00" in DARK_QSS and "#FF5E00" in LIGHT_QSS
+    assert "border-radius: 20px" in DARK_QSS and "border-radius: 20px" in LIGHT_QSS
+    assert bar.btn_dub_toggle.height() >= 30
+    assert bar.dub_chip.height() >= 30
+
+    assert bar.btn_play.isEnabled() is False
+    bar.set_paused(False)
+    assert bar._paused is True
+    bar.set_media_loaded(True)
+    assert bar.btn_play.isEnabled() is True
+    bar.set_paused(False)
+    assert bar._paused is False
+    bar.set_muted(True)
+    bar.set_fullscreen(True)
+    bar.set_subtitles_active(False)
+    bar.set_playlist_visible(True)
+    assert bar.btn_subs.isChecked() is False
+    assert bar.btn_playlist.isChecked() is True
+
+    # Test theme application across system/dark/light modes
+    apply_theme(qapp, "dark", "en")
+    style_name = qapp.style().name().lower() if hasattr(qapp.style(), "name") else qapp.style().metaObject().className().lower()
+    assert "fusion" in style_name or "stylesheet" in qapp.style().metaObject().className().lower()
+    assert qapp.styleSheet() == DARK_QSS
+
+    apply_theme(qapp, "light", "en")
+    assert qapp.styleSheet() == LIGHT_QSS
+
+    apply_theme(qapp, "system", "en")
+    assert qapp.styleSheet() in (DARK_QSS, LIGHT_QSS)
+
+    bar.refresh_theme(False)
+    bar.refresh_theme(True)
+
+    pl = PlaylistPanel()
+    assert not pl.btn_shuffle.icon().isNull()
+    assert not pl.btn_repeat.icon().isNull()
+    pl.set_repeat_mode("one")
+    assert pl.btn_repeat.text() == "One"
+
+
+def test_mpv_backend_stream_load_and_end_file_error():
+    from livedub.player.mpv_backend import MpvBackend
+
+    backend = MpvBackend(wid=0, use_render_context=False)
+    backend._mpv.loadfile = MagicMock()
+
+    backend.load(
+        "https://cdn.example/video.m3u8",
+        start_paused=False,
+        start_pos=0.0,
+        audio_url="https://cdn.example/audio.webm",
+        title="Sample YouTube Title",
+        http_headers={"User-Agent": "CustomAgent", "Referer": "https://www.youtube.com/"},
+    )
+    assert backend._mpv.audio_files == ["https://cdn.example/audio.webm"]
+    assert backend._mpv.force_media_title == "Sample YouTube Title"
+    assert backend._mpv.user_agent == "CustomAgent"
+    assert backend._mpv.http_header_fields == ["Referer: https://www.youtube.com/"]
+    backend._mpv.loadfile.assert_called_once_with("https://cdn.example/video.m3u8", "replace")
+
+    # Loading a local file resets previous stream audio/title/header overrides
+    backend.load("/tmp/local_video.mp4", start_paused=True, start_pos=5.0)
+    assert backend._mpv.audio_files == []
+    assert backend._mpv.force_media_title == ""
+    assert backend._mpv.http_header_fields == []
+
+    # Trigger registered end-file callback with error reason
+    from types import SimpleNamespace
+    import mpv as _mpv
+
+    errors: list[str] = []
+    backend.error_occurred.connect(errors.append)
+    end_cb = next(
+        cb for cb in backend._mpv._event_callbacks if getattr(cb, "__name__", "") == "_on_end_file"
+    )
+    end_ev = SimpleNamespace(
+        event_id=SimpleNamespace(value=_mpv.MpvEventID.from_str("end-file")),
+        as_dict=lambda: {"reason": "error", "file_error": "loading failed (HTTP 403)"},
+    )
+    end_cb(end_ev)
+    assert errors == ["loading failed (HTTP 403)"]
+    backend.shutdown()
+
+
+def test_main_window_youtube_async_load_and_stale_token(qapp, tmp_path, monkeypatch):
+    from unittest.mock import patch
+    from livedub.config import AppConfig
+    from livedub.dub.stream import PlaybackStream, StreamManager
+    from livedub.paths import AppPaths
+    from livedub.ui.main_window import MainWindow
+
+    monkeypatch.setattr(StreamManager, "needs_extraction", classmethod(lambda cls, u: "youtube.com" in u))
+
+    cfg = AppConfig()
+    cfg.dub.enabled = False
+    cfg.player.resume_position = False
+    paths = AppPaths(config_override=tmp_path / "cfg.json")
+    win = MainWindow(cfg=cfg, paths=paths, no_dub_cli=True, initial_files=[])
+
+    yt_url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    with patch("livedub.ui.main_window.run_in_thread") as mock_thread:
+        win.open_sources([yt_url])
+        assert win._current_source == yt_url
+        assert win._resolving_stream is True
+        mock_thread.assert_called_once()
+        token = win._load_generation
+
+    # Simulate stale resolution response -> ignored
+    stale = PlaybackStream(source_url=yt_url, video_url="https://stale/url.m3u8", title="Stale")
+    with patch.object(win.mpv, "load") as mock_load:
+        win._on_stream_resolved(token - 1, yt_url, stale)
+        mock_load.assert_not_called()
+
+    # Simulate valid resolution response -> calls mpv.load while preserving _current_source
+    resolved = PlaybackStream(
+        source_url=yt_url,
+        video_url="https://valid/1080.m3u8",
+        audio_url="https://valid/audio.webm",
+        title="Never Gonna Give You Up",
+        http_headers={"Referer": "https://www.youtube.com/"},
+    )
+    with patch.object(win.mpv, "load") as mock_load:
+        win._on_stream_resolved(token, yt_url, resolved)
+        assert win._resolving_stream is False
+        assert win._current_source == yt_url
+        mock_load.assert_called_once_with(
+            "https://valid/1080.m3u8",
+            start_paused=False,
+            start_pos=0.0,
+            audio_url="https://valid/audio.webm",
+            title="Never Gonna Give You Up",
+            http_headers={"Referer": "https://www.youtube.com/"},
+        )
+    win.close()
+
+
+def test_settings_dialog_apply_button_dirty_state(qapp, tmp_path: Path):
+    from unittest.mock import patch
+    from livedub.dub.tts import VoiceInfo
+
+    paths = AppPaths(config_override=tmp_path / "cfg_apply.json")
+    cfg = AppConfig()
+    cache = MagicMock(spec=CacheManager)
+    cache.cache_dir = tmp_path / "cache"
+    cache.get_cache_size_bytes.return_value = 0
+    model_mgr = MagicMock(spec=ModelManager)
+    model_mgr.is_installed.return_value = False
+    model_mgr.get_status.return_value = "not_installed"
+    tts = MagicMock(spec=EdgeTTSProvider)
+    dub_player = MagicMock(spec=DubAudioPlayer)
+
+    with patch("livedub.ui.settings_dialog.run_in_thread"):
+        dlg = SettingsDialog(
+            cfg=cfg,
+            paths=paths,
+            cache=cache,
+            model_manager=model_mgr,
+            tts=tts,
+            dub_player=dub_player,
+            audio_devices=[],
+        )
+
+    applied_configs: list[AppConfig] = []
+    dlg.settings_applied.connect(applied_configs.append)
+
+    # 1. Initially no changes -> Apply must be disabled
+    assert dlg._btn_apply.isEnabled() is False
+
+    # 2. Async voices arriving for initial saved voice must keep Apply disabled
+    dlg._on_voices_loaded(
+        [
+            VoiceInfo(
+                short_name=cfg.tts.voice,
+                locale="bn-BD",
+                gender="Female",
+                friendly_name="Nabanita",
+            ),
+            VoiceInfo(
+                short_name="bn-BD-PradeepNeural",
+                locale="bn-BD",
+                gender="Male",
+                friendly_name="Pradeep",
+            ),
+        ]
+    )
+    assert dlg._btn_apply.isEnabled() is False
+
+    # 3. Preview text edit is transient and must not enable Apply
+    dlg.ed_preview.setText("Temporary preview text")
+    assert dlg._btn_apply.isEnabled() is False
+
+    # 4. Modifying a setting enables Apply; reverting disables it again
+    orig_vol = dlg.spn_player_vol.value()
+    dlg.spn_player_vol.setValue(orig_vol + 5)
+    assert dlg._btn_apply.isEnabled() is True
+
+    dlg.spn_player_vol.setValue(orig_vol)
+    assert dlg._btn_apply.isEnabled() is False
+
+    # 5. Also verify text/combo/checkbox/slider/shortcut edits enable Apply, and clicking Apply disables it
+    dlg.spn_player_vol.setValue(min(130, orig_vol + 10))
+    dlg.chk_resume.setChecked(not dlg.chk_resume.isChecked())
+    assert dlg._btn_apply.isEnabled() is True
+
+    dlg._btn_apply.click()
+    assert len(applied_configs) == 1
+    assert applied_configs[0].player.volume == min(130, orig_vol + 10)
+    assert dlg._btn_apply.isEnabled() is False
+
+    # 6. A new edit after Apply re-enables Apply
+    dlg.sld_rate.setValue(15)
+    assert dlg._btn_apply.isEnabled() is True
+
+    # 7. Clicking Apply applies the new change and disables Apply again
+    dlg._btn_apply.click()
+    assert len(applied_configs) == 2
+    assert applied_configs[1].tts.rate == "+15%"
+    assert dlg._btn_apply.isEnabled() is False
+
+    # 8. Shortcut conflict prevents Apply from succeeding or clearing dirty state
+    keys = list(dlg._shortcut_edits.keys())
+    if len(keys) >= 2:
+        seq0 = dlg._shortcut_edits[keys[0]].keySequence()
+        dlg._shortcut_edits[keys[1]].setKeySequence(seq0)
+        assert dlg._btn_apply.isEnabled() is True
+        with patch("livedub.ui.settings_dialog.QMessageBox.warning") as mock_warn:
+            dlg._btn_apply.click()
+            mock_warn.assert_called_once()
+        assert len(applied_configs) == 2
+        assert dlg._btn_apply.isEnabled() is True
+
+    dlg.close()
+
+
+def test_main_window_same_language_unmutes_and_resolving_dub_toggle(qapp, tmp_path, monkeypatch):
+    from unittest.mock import patch
+    from livedub.config import AppConfig
+    from livedub.dub.stream import StreamManager
+    from livedub.paths import AppPaths
+    from livedub.ui.main_window import MainWindow
+
+    cfg = AppConfig()
+    cfg.dub.enabled = True
+    cfg.dub.privacy_acknowledged = True
+    cfg.player.volume = 85
+    cfg.player.resume_position = False
+    paths = AppPaths(config_override=tmp_path / "cfg_yt_dub.json")
+    win = MainWindow(cfg=cfg, paths=paths, no_dub_cli=False, initial_files=[])
+
+    # Simulate same_language_detected (e.g. Bangla YouTube video when target=bn)
+    win.mpv.set_mute(True)
+    win.mpv.set_volume(0.0)
+    with patch.object(win.sync, "stop") as mock_stop, patch.object(win.mpv, "play") as mock_play:
+        win._on_same_language_detected("Bengali")
+        mock_stop.assert_called_once()
+        mock_play.assert_called_once()
+    assert win.mpv.is_muted() is False
+    assert win.mpv.get_volume() == 85.0
+
+    # Enabling dub while stream URL is still resolving marks _dub_starting_for_file without "no audio track"
+    win.cfg.dub.enabled = False
+    monkeypatch.setattr(StreamManager, "needs_extraction", classmethod(lambda cls, u: True))
+    with patch.object(win.model_manager, "is_installed", return_value=True), patch("livedub.ui.main_window.run_in_thread"):
+        win.open_sources(["https://youtu.be/aircAruvnKk"])
+        assert win._resolving_stream is True
+        win.action_toggle_dub()
+        assert win.cfg.dub.enabled is True
+        assert win._dub_starting_for_file is True
+
+    win.close()
+
+
+def test_light_mode_model_manager_chips_icons_and_dub_chip(qapp, tmp_path: Path):
+    from livedub.ui.dub_status_chip import DubStatusChip
+    from livedub.ui.icons import make_icon
+    from livedub.ui.model_manager_dialog import ModelManagerDialog, _chip_stylesheet
+    from livedub.ui.theme import apply_theme
+
+    apply_theme(qapp, "light", "en")
+    for icon_name in ("download", "trash", "folder", "close"):
+        assert not make_icon(icon_name, "#1e293b", 15).isNull()
+
+    # In Light Mode, "Not installed" badge must use light background + dark legible text (never dark charcoal #2b303b)
+    not_inst_css = _chip_stylesheet("not_installed")
+    assert "#2b303b" not in not_inst_css
+    assert "color:" in not_inst_css and "background-color:" in not_inst_css
+
+    mm = MagicMock(spec=ModelManager)
+    mm.get_status.side_effect = lambda mid, *a: "installed" if "whisper" in mid else "not_installed"
+    mm.is_installed.side_effect = lambda mid, *a: "whisper" in mid
+    mm.get_task.return_value = None
+    mm.get_model_dir.return_value = tmp_path
+
+    cfg = AppConfig()
+    cfg.ui.theme = "light"
+    dlg = ModelManagerDialog(mm, cfg, banner_msg="Need model")
+    row_not_inst = dlg.widget._rows[1]
+    assert "#2b303b" not in row_not_inst.status_chip.styleSheet()
+    assert not row_not_inst.btn_download.icon().isNull()
+    assert not row_not_inst.btn_open.icon().isNull()
+
+    chip = DubStatusChip()
+    chip.set_dark_mode(False)
+    chip.set_state("off")
+    assert "#e2e8f0" in chip.styleSheet()
+    assert "#475569" in chip.styleSheet()
+    dlg.close()
+
+    # Verify Dark Mode switching updates styles cleanly
+    apply_theme(qapp, "dark", "en")
+    dlg.widget.refresh_theme()
+    assert "#1e2533" in row_not_inst.status_chip.styleSheet()
+
+
+def test_play_button_disabled_when_no_video_loaded(qapp, tmp_path: Path, monkeypatch):
+    from unittest.mock import patch
+    from livedub.config import AppConfig
+    from livedub.dub.stream import StreamManager
+    from livedub.paths import AppPaths
+    from livedub.ui.main_window import MainWindow
+
+    cfg = AppConfig()
+    cfg.dub.enabled = False
+    cfg.player.resume_position = False
+    paths = AppPaths(config_override=tmp_path / "cfg_idle_play.json")
+    win = MainWindow(cfg=cfg, paths=paths, no_dub_cli=True, initial_files=[])
+
+    # 1. Idle state at startup: Play button must be disabled and paused=True (Play icon)
+    assert win.control_bar.btn_play.isEnabled() is False
+    assert win.control_bar._paused is True
+
+    # Clicking disabled button, toggling play/pause (Spacebar), or stray unpause events must do nothing
+    with patch.object(win.mpv, "toggle_pause") as mock_toggle:
+        win.control_bar.btn_play.click()
+        win.action_toggle_play_pause()
+        mock_toggle.assert_not_called()
+    win._on_pause_changed(False)
+    assert win.control_bar._paused is True
+    assert win.control_bar.btn_play.isEnabled() is False
+
+    # 2. Loading a local video enables Play button and allows toggle_play_pause
+    sample = tmp_path / "demo.mp4"
+    sample.write_bytes(b"\x00" * 16)
+    with patch.object(win.mpv, "load"):
+        win.open_sources([str(sample)])
+    assert win._current_source == str(sample)
+    assert win.control_bar.btn_play.isEnabled() is True
+
+    with patch.object(win.mpv, "toggle_pause") as mock_toggle:
+        win.action_toggle_play_pause()
+        mock_toggle.assert_called_once()
+
+    # 3. Stopping video disables Play button and resets icon/time
+    win.control_bar.set_paused(False)
+    win.action_stop()
+    assert win._current_source == ""
+    assert win.control_bar.btn_play.isEnabled() is False
+    assert win.control_bar._paused is True
+
+    # 4. While resolving a stream URL and on stream failure, Play remains disabled
+    monkeypatch.setattr(StreamManager, "needs_extraction", classmethod(lambda cls, u: True))
+    with patch("livedub.ui.main_window.run_in_thread"):
+        win.open_sources(["https://youtu.be/aircAruvnKk"])
+    assert win._resolving_stream is True
+    assert win.control_bar.btn_play.isEnabled() is False
+    with patch.object(win.mpv, "toggle_pause") as mock_toggle:
+        win.action_toggle_play_pause()
+        mock_toggle.assert_not_called()
+
+    win._on_stream_resolved(win._load_generation, "https://youtu.be/aircAruvnKk", RuntimeError("boom"))
+    assert win._current_source == ""
+    assert win.control_bar.btn_play.isEnabled() is False
+    assert win.control_bar._paused is True
+
+    win.close()

@@ -9,6 +9,8 @@ platformdirs>=4.2.0
 requests>=2.31.0
 numpy>=1.24.0
 certifi>=2024.2.2
+yt-dlp[default]>=2025.12.08
+deno>=2.0.0
 pytest>=8.0.0
 
 # Optional: uncomment for Mithi v1 Flash offline TTS (~200 MB model, ~1.5 GB deps including torch)

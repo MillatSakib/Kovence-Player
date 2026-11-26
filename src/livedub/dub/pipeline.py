@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
@@ -24,10 +25,20 @@ from .cache import CacheManager, make_asr_key
 from .ledger import CoverageLedger
 from .sentences import Sentence, Word, compute_window_commit, group_into_sentences
 from .timeline import DubSegment, DubTimeline
-from .translate import CachedTranslator, build_translator
+from .translate import CachedTranslator, Translator, build_translator
 from .tts import AutoTTSProvider, EdgeTTSProvider, OfflineTTSUnavailableError
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class _RangeTranslateContext:
+    """Per-range sequential gate and reusable translator preserving sliding context."""
+
+    cv: threading.Condition = field(default_factory=threading.Condition)
+    next_seq: int = 0
+    translator: Translator | None = None
+    cfg_sig: tuple | None = None
 
 
 class DubPipeline(QObject):
@@ -82,6 +93,7 @@ class DubPipeline(QObject):
         self._startup_emitted: bool = False
         self._offline_warned: bool = False  # warn only once per pipeline lifetime
         self._coverage = CoverageLedger()
+        self._active_range_ctxs: list[_RangeTranslateContext] = []
 
     @property
     def generation(self) -> int:
@@ -100,6 +112,12 @@ class DubPipeline(QObject):
     def update_config(self, cfg: AppConfig) -> None:
         self._cfg = cfg
 
+    def _wake_range_contexts_locked(self) -> None:
+        for rctx in self._active_range_ctxs:
+            with rctx.cv:
+                rctx.cv.notify_all()
+        self._active_range_ctxs.clear()
+
     def start(
         self,
         file_path: str,
@@ -112,6 +130,7 @@ class DubPipeline(QObject):
         with self._lock:
             self._cancel_token.cancel()
             self._generation += 1
+            self._wake_range_contexts_locked()
             gen = self._generation
             token = CancellationToken(gen)
             self._cancel_token = token
@@ -150,6 +169,7 @@ class DubPipeline(QObject):
         with self._lock:
             self._cancel_token.cancel()
             self._generation += 1
+            self._wake_range_contexts_locked()
         with self._playhead_cv:
             self._playhead_cv.notify_all()
 
@@ -381,6 +401,12 @@ class DubPipeline(QObject):
                 ranges.append((0.0, cursor))
 
             for range_start, range_end in ranges:
+                range_ctx = _RangeTranslateContext()
+                with self._lock:
+                    if self._is_stale(gen, token):
+                        return
+                    self._active_range_ctxs.append(range_ctx)
+                window_seq = 0
                 cursor = range_start
                 while cursor < range_end - 0.1 and not self._is_stale(gen, token):
                     # Optional back-pressure: only pause between windows if continuous_processing is False
@@ -449,37 +475,55 @@ class DubPipeline(QObject):
                             return
 
                         self.stage_changed.emit("dub.stage.asr")
+                        target_base = self._cfg.dub.target_language.split("-")[0].lower()
+                        abort_lang = (
+                            target_base
+                            if (self._cfg.dub.skip_when_same_language and src_lang_cfg == "auto" and not self._detected_src_lang)
+                            else None
+                        )
                         asr_res = ASREngine.instance().transcribe(
                             pcm,
                             time_offset=cursor,
                             language=None if effective_src == "auto" else effective_src,
                             beam_size=self._cfg.asr.beam_size,
                             vad_filter=self._cfg.asr.vad_filter,
+                            abort_if_language=abort_lang,
                         )
                         if self._is_stale(gen, token):
                             return
 
                         det_lang = asr_res.language
                         det_prob = asr_res.language_probability
-                        sents = group_into_sentences(
-                            asr_res.words,
-                            max_sentence_seconds=self._cfg.dub.max_sentence_seconds,
+                        skipped_same = bool(
+                            abort_lang
+                            and det_lang
+                            and det_lang.split("-")[0].lower() == abort_lang
+                            and det_prob >= 0.6
                         )
-                        sents, next_start, is_last = compute_window_commit(
-                            sents, cursor, end_t, range_end
-                        )
-                        self._cache.put_asr_window(
-                            asr_key,
-                            {
-                                "sentences": [
-                                    {"text": s.text, "start": s.start, "end": s.end, "term": s.ends_with_terminator}
-                                    for s in sents
-                                ],
-                                "next_start": next_start,
-                                "detected_lang": det_lang,
-                                "detected_prob": det_prob,
-                            },
-                        )
+                        if skipped_same:
+                            sents = []
+                            next_start = end_t
+                            is_last = end_t >= range_end - 0.25
+                        else:
+                            sents = group_into_sentences(
+                                asr_res.words,
+                                max_sentence_seconds=self._cfg.dub.max_sentence_seconds,
+                            )
+                            sents, next_start, is_last = compute_window_commit(
+                                sents, cursor, end_t, range_end
+                            )
+                            self._cache.put_asr_window(
+                                asr_key,
+                                {
+                                    "sentences": [
+                                        {"text": s.text, "start": s.start, "end": s.end, "term": s.ends_with_terminator}
+                                        for s in sents
+                                    ],
+                                    "next_start": next_start,
+                                    "detected_lang": det_lang,
+                                    "detected_prob": det_prob,
+                                },
+                            )
 
                     # Language detection tracking (§7.4)
                     if src_lang_cfg == "auto" and det_lang:
@@ -527,6 +571,8 @@ class DubPipeline(QObject):
                             self._startup_emitted = True
                             self.startup_ready.emit(gen)
                     else:
+                        seq = window_seq
+                        window_seq += 1
                         fut = self._post_executor.submit(
                             self._translate_and_tts_window,
                             gen,
@@ -536,6 +582,8 @@ class DubPipeline(QObject):
                             next_start,
                             is_last and range_end >= self._duration - 0.25,
                             first_window,
+                            range_ctx,
+                            seq,
                         )
                         pending_post_futures.append(fut)
 
@@ -551,6 +599,9 @@ class DubPipeline(QObject):
                     fut.result()
                 except Exception as exc:
                     logger.debug("Post-window future error: %s", exc)
+            with self._lock:
+                if gen == self._generation:
+                    self._active_range_ctxs.clear()
 
             # Save full .dub sidecar script if whole video completed cleanly
             if not self._is_stale(gen, token) and not self._degraded:
@@ -578,6 +629,50 @@ class DubPipeline(QObject):
                 logger.exception("Pipeline error in gen=%d", gen)
                 self.error_occurred.emit(str(exc))
 
+    def _translator_config_sig(self) -> tuple:
+        tr = self._cfg.translate
+        return (
+            tr.provider,
+            tr.timeout_s,
+            tr.libretranslate_url,
+            tr.libretranslate_key,
+            tr.ai_provider,
+            tr.ai_base_url,
+            tr.ai_model,
+            tr.ai_api_key,
+            tr.ai_system_prompt,
+        )
+
+    def _get_or_update_range_translator(self, range_ctx: _RangeTranslateContext) -> Translator:
+        sig = self._translator_config_sig()
+        if range_ctx.translator is not None and range_ctx.cfg_sig == sig:
+            return range_ctx.translator
+
+        prev = range_ctx.translator
+        tr = self._cfg.translate
+        new_impl = build_translator(
+            tr.provider,
+            timeout_s=tr.timeout_s,
+            libretranslate_url=tr.libretranslate_url,
+            libretranslate_key=tr.libretranslate_key,
+            ai_provider=tr.ai_provider,
+            ai_base_url=tr.ai_base_url,
+            ai_model=tr.ai_model,
+            ai_api_key=tr.ai_api_key,
+            ai_system_prompt=tr.ai_system_prompt,
+        )
+        # Preserve sliding context across live settings tweaks within the same range
+        if (
+            prev is not None
+            and hasattr(prev, "get_context_window")
+            and hasattr(new_impl, "push_context")
+        ):
+            for batch in prev.get_context_window():  # type: ignore[attr-defined]
+                new_impl.push_context(batch)  # type: ignore[attr-defined]
+        range_ctx.translator = new_impl
+        range_ctx.cfg_sig = sig
+        return new_impl
+
     def _translate_and_tts_window(
         self,
         gen: int,
@@ -587,47 +682,61 @@ class DubPipeline(QObject):
         next_start: float,
         is_last: bool,
         is_first_window: bool,
+        range_ctx: _RangeTranslateContext | None = None,
+        window_seq: int = 0,
     ) -> None:
         if self._is_stale(gen, token):
             return
 
-        dst_lang = self._cfg.dub.target_language
-        translator_impl = build_translator(
-            self._cfg.translate.provider,
-            timeout_s=self._cfg.translate.timeout_s,
-            libretranslate_url=self._cfg.translate.libretranslate_url,
-            libretranslate_key=self._cfg.translate.libretranslate_key,
-            ai_provider=self._cfg.translate.ai_provider,
-            ai_base_url=self._cfg.translate.ai_base_url,
-            ai_model=self._cfg.translate.ai_model,
-            ai_api_key=self._cfg.translate.ai_api_key,
-            ai_system_prompt=self._cfg.translate.ai_system_prompt,
-        )
-        translator = CachedTranslator(
-            translator_impl, self._cache, retries=self._cfg.translate.retries
-        )
+        if range_ctx is None:
+            range_ctx = _RangeTranslateContext()
 
-        # 1. Translate
-        self.stage_changed.emit("dub.stage.translate")
+        # Serialize only translation per range so each request receives up to the
+        # previous 2 responses as sliding context, while TTS continues concurrently.
+        with range_ctx.cv:
+            while range_ctx.next_seq != window_seq and not self._is_stale(gen, token):
+                range_ctx.cv.wait(timeout=0.2)
+
+        if self._is_stale(gen, token):
+            with range_ctx.cv:
+                if range_ctx.next_seq <= window_seq:
+                    range_ctx.next_seq = window_seq + 1
+                range_ctx.cv.notify_all()
+            return
+
+        dst_lang = self._cfg.dub.target_language
         texts = [s.src_text for s in segs]
         translated: list[str] = []
-        for attempt in range(4):
-            if self._is_stale(gen, token):
-                return
-            try:
-                translated = translator.translate_batch(texts, src_lang, dst_lang)
-                if self._degraded:
-                    self._degraded = False
-                    self.network_degraded.emit(False, "")
-                self.translation_provider_changed.emit(translator.provider_name)
-                break
-            except Exception as exc:
-                logger.warning("Translation attempt %d/4 failed: %s", attempt + 1, exc)
-                if attempt == 3:
-                    logger.warning("All translation attempts failed; falling back to source text to prevent speech drop")
-                    translated = list(texts)
-                else:
-                    time.sleep(2.0 * (attempt + 1))
+        try:
+            translator_impl = self._get_or_update_range_translator(range_ctx)
+            translator = CachedTranslator(
+                translator_impl, self._cache, retries=self._cfg.translate.retries
+            )
+
+            # 1. Translate
+            self.stage_changed.emit("dub.stage.translate")
+            for attempt in range(4):
+                if self._is_stale(gen, token):
+                    return
+                try:
+                    translated = translator.translate_batch(texts, src_lang, dst_lang)
+                    if self._degraded:
+                        self._degraded = False
+                        self.network_degraded.emit(False, "")
+                    self.translation_provider_changed.emit(translator.provider_name)
+                    break
+                except Exception as exc:
+                    logger.warning("Translation attempt %d/4 failed: %s", attempt + 1, exc)
+                    if attempt == 3:
+                        logger.warning("All translation attempts failed; falling back to source text to prevent speech drop")
+                        translated = list(texts)
+                    else:
+                        time.sleep(2.0 * (attempt + 1))
+        finally:
+            with range_ctx.cv:
+                if range_ctx.next_seq <= window_seq:
+                    range_ctx.next_seq = window_seq + 1
+                range_ctx.cv.notify_all()
 
         if self._is_stale(gen, token):
             return

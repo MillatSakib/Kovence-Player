@@ -6,7 +6,7 @@ import base64
 import logging
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, QCoreApplication, QEvent, QObject, Qt, QTimer
+from PySide6.QtCore import QByteArray, QCoreApplication, QEvent, QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QCloseEvent, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -43,6 +43,7 @@ from ..dub.cache import CacheManager
 from ..dub.controller import SyncController
 from ..dub.model_manager import ModelManager
 from ..dub.pipeline import DubPipeline
+from ..dub.stream import PlaybackStream, StreamManager
 from ..dub.timeline import DubTimeline
 from ..dub.tts import EdgeTTSProvider, list_voices_cached, pick_default_voice
 from ..i18n import set_language, tr
@@ -53,6 +54,7 @@ from ..player.ducking import DuckController
 from ..player.mpv_backend import MpvBackend
 from ..utils.threads import run_in_thread
 from .control_bar import ControlBar
+from .icons import load_app_icon
 from .dialogs import (
     DiagnosticsDialog,
     MediaInfoDialog,
@@ -63,7 +65,7 @@ from .dialogs import (
 from .model_manager_dialog import ModelManagerDialog, _open_folder_in_os
 from .playlist_panel import PlaylistPanel
 from .settings_dialog import SettingsDialog
-from .theme import PreventInputScrollFilter, apply_theme
+from .theme import PreventInputScrollFilter, apply_theme, is_dark_theme
 from .video_widget import VideoWidget
 
 logger = logging.getLogger(__name__)
@@ -71,6 +73,8 @@ logger = logging.getLogger(__name__)
 
 class MainWindow(QMainWindow):
     """Primary desktop window for LiveDub Player."""
+
+    _stream_resolved = Signal(int, str, object)
 
     def __init__(
         self,
@@ -87,6 +91,11 @@ class MainWindow(QMainWindow):
 
         set_language(self.cfg.ui.language)
         self.setWindowTitle(APP_NAME)
+        app_icon = QApplication.windowIcon()
+        if app_icon.isNull():
+            app_icon = load_app_icon()
+        if not app_icon.isNull():
+            self.setWindowIcon(app_icon)
         self.setMinimumSize(720, 480)
         self.resize(1120, 680)
 
@@ -122,6 +131,8 @@ class MainWindow(QMainWindow):
         self.control_bar = ControlBar(central)
         self.control_bar.set_volume(cfg.player.volume)
         self.control_bar.set_dub_enabled(cfg.dub.enabled)
+        self.control_bar.set_subtitles_active(cfg.player.subtitle_visible)
+        self.control_bar.set_playlist_visible(cfg.window.playlist_visible)
         self.control_bar.dub_chip.configure_meta(
             cfg.dub.target_language, cfg.tts.voice, cfg.dub.buffer_seconds, cfg.dub.overflow_strategy
         )
@@ -133,17 +144,13 @@ class MainWindow(QMainWindow):
         self.setStatusBar(self.status_bar)
 
         # Permanent badges: translation provider + TTS engine (right-aligned in status bar)
-        self._translate_badge = QLabel("🌐 Translation: —")
-        self._translate_badge.setStyleSheet(
-            "QLabel { padding: 0 8px; font-size: 11px; color: #aaaaaa; }"
-        )
+        self._translate_badge = QLabel("Translation: —")
         self.status_bar.addPermanentWidget(self._translate_badge)
 
-        self._tts_badge = QLabel("🎙️ TTS: —")
-        self._tts_badge.setStyleSheet(
-            "QLabel { padding: 0 8px; font-size: 11px; color: #aaaaaa; }"
-        )
+        self._tts_badge = QLabel("TTS: —")
         self.status_bar.addPermanentWidget(self._tts_badge)
+        self._apply_badge_style(self._translate_badge, "neutral")
+        self._apply_badge_style(self._tts_badge, "neutral")
 
         # Initialize mpv backends
         self.mpv = MpvBackend(
@@ -185,6 +192,9 @@ class MainWindow(QMainWindow):
         self._rotation_deg: int = 0
         self._zoom_fill: bool = False
         self._dub_starting_for_file: bool = False
+        self._load_generation: int = 0
+        self._resolving_stream: bool = False
+        self._stream_probe_retries: int = 0
         self._pregenerated_captions: list[tuple[float, float, str, str]] = []
         self._using_pregenerated_opus: bool = False
         self._shortcuts_list: list[QShortcut] = []
@@ -198,6 +208,7 @@ class MainWindow(QMainWindow):
         self._connect_signals()
         self._bind_shortcuts()
         self._restore_geometry()
+        self._refresh_theme_widgets()
         app_inst = QCoreApplication.instance()
         if app_inst:
             app_inst.installEventFilter(self)
@@ -237,7 +248,7 @@ class MainWindow(QMainWindow):
 
         # Playback
         m_play = mb.addMenu(tr("menu.playback"))
-        m_play.addAction(tr("menu.play_pause"), self.mpv.toggle_pause)
+        m_play.addAction(tr("menu.play_pause"), self.action_toggle_play_pause)
         m_play.addAction(tr("menu.stop"), self.action_stop)
         m_play.addAction(tr("menu.prev"), self.action_prev)
         m_play.addAction(tr("menu.next"), self.action_next)
@@ -349,6 +360,8 @@ class MainWindow(QMainWindow):
         self.mpv.eof_reached.connect(self._on_eof)
         self.mpv.file_loaded.connect(self._on_file_loaded)
         self.mpv.tracks_changed.connect(self._rebuild_track_menus)
+        self.mpv.error_occurred.connect(self._on_mpv_error)
+        self._stream_resolved.connect(self._on_stream_resolved)
 
         # Video widget
         self.video_widget.double_clicked.connect(self.action_toggle_fullscreen)
@@ -402,9 +415,7 @@ class MainWindow(QMainWindow):
         self.pipeline.dub_audio_saved.connect(
             lambda p: self.status_bar.showMessage(f"Compressed dub audio saved: {Path(p).name}", 8000)
         )
-        self.pipeline.same_language_detected.connect(
-            lambda lang: self.video_widget.show_toast(tr("dub.same_language", lang=lang))
-        )
+        self.pipeline.same_language_detected.connect(self._on_same_language_detected)
         self.pipeline.tts_engine_changed.connect(self._on_tts_engine_changed)
         self.pipeline.translation_provider_changed.connect(self._on_translation_provider_changed)
         self.pipeline.offline_tts_warning.connect(self._on_offline_tts_warning)
@@ -474,13 +485,17 @@ class MainWindow(QMainWindow):
     def open_sources(self, sources: list[str]) -> None:
         expanded: list[str] = []
         for src in sources:
-            p = Path(src)
-            if p.is_dir():
-                for child in sorted(p.rglob("*")):
-                    if child.is_file() and child.suffix.lower() in MEDIA_EXTENSIONS:
-                        expanded.append(str(child))
-            else:
-                expanded.append(src)
+            if "://" not in src:
+                try:
+                    p = Path(src)
+                    if p.is_dir():
+                        for child in sorted(p.rglob("*")):
+                            if child.is_file() and child.suffix.lower() in MEDIA_EXTENSIONS:
+                                expanded.append(str(child))
+                        continue
+                except OSError:
+                    pass
+            expanded.append(src)
         if not expanded:
             return
         self.playlist_panel.add_items(expanded, play_first=True)
@@ -488,6 +503,11 @@ class MainWindow(QMainWindow):
     def _load_media(self, source: str) -> None:
         if self._current_source and self.cfg.player.resume_position:
             self.resume_store.set(self._current_source, self.mpv.time_pos)
+
+        self._load_generation += 1
+        token = self._load_generation
+        self._resolving_stream = False
+        self._stream_probe_retries = 0
 
         self.sync.stop()
         self._current_source = source
@@ -500,6 +520,60 @@ class MainWindow(QMainWindow):
         self.recent_store.add(source)
         self._rebuild_recent_menu()
 
+        if StreamManager.needs_extraction(source):
+            self._resolving_stream = True
+            self._dub_starting_for_file = False
+            self.mpv.stop()
+            self.control_bar.set_media_loaded(False)
+            self.control_bar.set_position(0.0)
+            self.control_bar.set_duration(0.0)
+            self.video_widget.loading_overlay.show_stage("Resolving stream URL…")
+            self.setWindowTitle(f"Resolving stream… — {APP_NAME}")
+            self.status_bar.showMessage(f"Resolving stream: {source}")
+            run_in_thread(self._resolve_stream_worker, token, source)
+            return
+
+        self._begin_mpv_load(
+            source,
+            PlaybackStream(source_url=source, video_url=source, is_resolved=False),
+        )
+
+    def _resolve_stream_worker(self, token: int, source: str) -> None:
+        try:
+            resolved = StreamManager.resolve_playback_source(source)
+            payload: object = resolved
+        except Exception as exc:
+            payload = exc
+        try:
+            self._stream_resolved.emit(token, source, payload)
+        except RuntimeError:
+            pass
+
+    def _on_stream_resolved(self, token: int, source: str, payload: object) -> None:
+        if token != self._load_generation or self._current_source != source:
+            return
+        self._resolving_stream = False
+        if isinstance(payload, Exception):
+            logger.error("Failed to resolve stream %s: %s", source, payload)
+            self._dub_starting_for_file = False
+            self._current_source = ""
+            self.control_bar.set_media_loaded(False)
+            self.control_bar.set_position(0.0)
+            self.control_bar.set_duration(0.0)
+            self.video_widget.loading_overlay.hide_overlay()
+            self.video_widget.set_idle(True)
+            self.setWindowTitle(APP_NAME)
+            self.status_bar.showMessage(f"Stream error: {payload}", 10000)
+            self.video_widget.show_toast(f"Failed to open stream: {payload}", 6000)
+            return
+        if isinstance(payload, PlaybackStream):
+            self._begin_mpv_load(source, payload)
+
+    def _begin_mpv_load(self, source: str, stream: PlaybackStream) -> None:
+        self._current_duration = float(stream.duration or 0.0)
+        self.control_bar.set_media_loaded(True)
+        if self._current_duration > 0:
+            self.control_bar.set_duration(self._current_duration)
         start_pos = self.resume_store.get(source) if self.cfg.player.resume_position else 0.0
         dub_on = self.cfg.dub.enabled and self.model_manager.is_installed(self.cfg.model.id, self.cfg.model.dir)
         self._dub_starting_for_file = dub_on
@@ -508,13 +582,42 @@ class MainWindow(QMainWindow):
             self.video_widget.loading_overlay.show_stage("dub.stage.model")
             self.mpv.set_mute(True)
             self.mpv.set_volume(0.0)
-            self.mpv.load(source, start_paused=True, start_pos=start_pos)
+            self.mpv.load(
+                stream.video_url,
+                start_paused=True,
+                start_pos=start_pos,
+                audio_url=stream.audio_url,
+                title=stream.title or None,
+                http_headers=stream.http_headers or None,
+            )
         else:
             self.video_widget.loading_overlay.hide_overlay()
-            self.mpv.load(source, start_paused=False, start_pos=start_pos)
+            self.mpv.load(
+                stream.video_url,
+                start_paused=False,
+                start_pos=start_pos,
+                audio_url=stream.audio_url,
+                title=stream.title or None,
+                http_headers=stream.http_headers or None,
+            )
 
-        title = Path(source).name if "://" not in source else source
+        title = stream.title or (Path(source).name if "://" not in source else source)
         self.setWindowTitle(f"{title} — {APP_NAME}")
+
+    def _on_mpv_error(self, message: str) -> None:
+        logger.error("mpv playback error for %s: %s", self._current_source, message)
+        if self._dub_starting_for_file:
+            self._dub_starting_for_file = False
+            self.sync.stop()
+        if self.mpv.duration <= 0:
+            self._current_source = ""
+            self.control_bar.set_media_loaded(False)
+            self.control_bar.set_position(0.0)
+            self.control_bar.set_duration(0.0)
+            self.video_widget.set_idle(True)
+        self.video_widget.loading_overlay.hide_overlay()
+        self.status_bar.showMessage(f"Playback error: {message}", 10000)
+        self.video_widget.show_toast(f"Playback failed: {message}", 6000)
 
     def _on_file_loaded(self) -> None:
         self._rebuild_track_menus()
@@ -527,17 +630,17 @@ class MainWindow(QMainWindow):
 
         atracks = self.mpv.get_audio_tracks()
         if not atracks:
-            if "://" in (self._current_source or "") and not getattr(self, "_stream_probe_retried", False):
-                self._stream_probe_retried = True
+            if "://" in (self._current_source or "") and self._stream_probe_retries < 6:
+                self._stream_probe_retries += 1
                 self._dub_starting_for_file = True
-                QTimer.singleShot(400, self._on_file_loaded)
+                QTimer.singleShot(350, self._on_file_loaded)
                 return
-            self._stream_probe_retried = False
+            self._stream_probe_retries = 0
             self.video_widget.loading_overlay.hide_overlay()
             self.video_widget.show_toast(tr("dub.no_audio_track"))
             self.mpv.play()
             return
-        self._stream_probe_retried = False
+        self._stream_probe_retries = 0
 
         dur = self.mpv.duration or self._current_duration
         if dur <= 0:
@@ -549,7 +652,7 @@ class MainWindow(QMainWindow):
     def _start_dub_after_duration(self) -> None:
         if not self.cfg.dub.enabled or not self._current_source:
             return
-        dur = self.mpv.duration or 3600.0
+        dur = self.mpv.duration or self._current_duration or 3600.0
         pos = self.mpv.time_pos
         if dur > 3.0 and pos >= dur - 2.5:
             pos = 0.0
@@ -619,12 +722,17 @@ class MainWindow(QMainWindow):
             self.open_sources([dlg.url()])
 
     def action_stop(self) -> None:
+        self._load_generation += 1
+        self._resolving_stream = False
         if self._current_source and self.cfg.player.resume_position:
             self.resume_store.set(self._current_source, self.mpv.time_pos)
         self.sync.stop()
         self.video_widget.loading_overlay.hide_overlay()
         self.mpv.stop()
         self._current_source = ""
+        self.control_bar.set_media_loaded(False)
+        self.control_bar.set_position(0.0)
+        self.control_bar.set_duration(0.0)
         self.video_widget.set_idle(True)
         self.setWindowTitle(APP_NAME)
 
@@ -734,6 +842,7 @@ class MainWindow(QMainWindow):
         self.cfg.player.subtitle_visible = not self.cfg.player.subtitle_visible
         self.mpv.set_subtitle_visibility(self.cfg.player.subtitle_visible)
         self.act_sub_vis.setChecked(self.cfg.player.subtitle_visible)
+        self.control_bar.set_subtitles_active(self.cfg.player.subtitle_visible)
 
     def adjust_sub_delay(self, delta_s: float) -> None:
         new_d = self.mpv.get_subtitle_delay() + delta_s
@@ -789,6 +898,11 @@ class MainWindow(QMainWindow):
             self.act_dub_toggle.setChecked(True)
             self.control_bar.set_dub_enabled(True)
             if self._current_source:
+                if self._resolving_stream:
+                    self._dub_starting_for_file = True
+                    self.video_widget.loading_overlay.show_stage("dub.stage.model")
+                    self.video_widget.show_toast("Dubbing enabled — starting once stream loads", 2000)
+                    return
                 atracks = self.mpv.get_audio_tracks()
                 if not atracks:
                     self.video_widget.show_toast(tr("dub.no_audio_track"))
@@ -932,6 +1046,7 @@ class MainWindow(QMainWindow):
             self.showFullScreen()
             self.activateWindow()
             self.control_bar.show()
+            self.control_bar.set_fullscreen(True)
             self.unsetCursor()
             self.video_widget.unsetCursor()
             self._autohide_timer.start(int(max(1, getattr(self.cfg.player, "controls_autohide_s", 2)) * 1000))
@@ -956,6 +1071,7 @@ class MainWindow(QMainWindow):
             self.menuBar().show()
             self.status_bar.show()
             self.control_bar.show()
+            self.control_bar.set_fullscreen(False)
             self.unsetCursor()
             self.video_widget.unsetCursor()
 
@@ -1002,6 +1118,26 @@ class MainWindow(QMainWindow):
         vis = not self.playlist_panel.isVisible()
         self.playlist_panel.setVisible(vis)
         self.cfg.window.playlist_visible = vis
+        self.control_bar.set_playlist_visible(vis)
+
+    def _refresh_theme_widgets(self) -> None:
+        dark = is_dark_theme(self.cfg.ui.theme)
+        self.control_bar.refresh_theme(dark)
+        self.playlist_panel.refresh_theme(dark)
+
+    @staticmethod
+    def _apply_badge_style(lbl: QLabel, role: str) -> None:
+        dark = is_dark_theme()
+        if role == "ai":
+            fg, bg, border = ("#86efac", "rgba(22, 101, 52, 0.35)", "#22c55e") if dark else ("#166534", "#dcfce7", "#22c55e")
+        elif role == "mithi":
+            fg, bg, border = ("#7dd3fc", "rgba(3, 105, 161, 0.35)", "#38bdf8") if dark else ("#0369a1", "#e0f2fe", "#0284c7")
+        else:
+            fg, bg, border = ("#94a3b8", "rgba(255, 255, 255, 0.04)", "#2b3446") if dark else ("#475569", "#f1f5f9", "#cbd5e1")
+        lbl.setStyleSheet(
+            f"QLabel {{ padding: 2px 9px; margin: 2px 3px; border-radius: 5px; "
+            f"font-size: 11px; font-weight: 500; color: {fg}; background-color: {bg}; border: 1px solid {border}; }}"
+        )
 
     def action_toggle_ontop(self) -> None:
         ontop = not self.cfg.window.always_on_top
@@ -1032,6 +1168,7 @@ class MainWindow(QMainWindow):
             parent=self,
         )
         dlg.settings_applied.connect(self._apply_new_config)
+        dlg.settings_applied.connect(lambda _c: dlg.refresh_theme())
         dlg.exec()
 
     def _apply_new_config(self, new_cfg: AppConfig) -> None:
@@ -1063,6 +1200,7 @@ class MainWindow(QMainWindow):
             app = QApplication.instance()
             if isinstance(app, QApplication):
                 apply_theme(app, self.cfg.ui.theme, self.cfg.ui.language)
+            self._refresh_theme_widgets()
             self._build_menus()
 
         if self.cfg.dub.enabled and not was_dub_enabled:
@@ -1101,6 +1239,9 @@ class MainWindow(QMainWindow):
         self.control_bar.set_duration(dur)
 
     def _on_pause_changed(self, paused: bool) -> None:
+        if not self._current_source:
+            self.control_bar.set_paused(True)
+            return
         if paused and self.sync.is_active and (self.sync.is_internal_pause() or self.mpv.is_eof):
             # Video pause was triggered internally by SyncController (startup/hold/buffering)
             # or at video EOF while dubbed audio is still finishing;
@@ -1126,12 +1267,32 @@ class MainWindow(QMainWindow):
                 self._load_media(nxt)
 
     def action_toggle_play_pause(self) -> None:
+        if not self._current_source or self._resolving_stream:
+            return
         if self.sync.is_active and self.sync.is_waiting_for_chunk():
             self.video_widget.show_toast(tr("dub.waiting_for_chunk"))
             return
         if self.sync.is_active and (self.sync.is_internal_pause() or self.mpv.is_eof):
             return
         self.mpv.toggle_pause()
+
+    def _on_same_language_detected(self, lang: str) -> None:
+        """Restore original audio cleanly when detected video language matches target language."""
+        self._dub_starting_for_file = False
+        self.sync.stop()
+        self.video_widget.loading_overlay.hide_overlay()
+        atracks = self.mpv.get_audio_tracks()
+        orig_track = next((t for t in atracks if not t.get("external")), None)
+        if orig_track is not None:
+            self.mpv.set_audio_track(orig_track["id"])
+        elif atracks:
+            self.mpv.set_audio_track(atracks[0]["id"])
+        self.mpv.set_mute(self.control_bar._muted)
+        self.mpv.set_volume(self.cfg.player.volume)
+        self.mpv.play()
+        msg = tr("dub.same_language", lang=lang)
+        self.video_widget.show_toast(msg, 4500)
+        self.status_bar.showMessage(msg, 6000)
 
     def _on_pipeline_stage(self, stage_key: str) -> None:
         label = tr(stage_key) if stage_key.startswith("dub.") else stage_key
@@ -1146,15 +1307,11 @@ class MainWindow(QMainWindow):
 
     def _on_tts_engine_changed(self, engine: str) -> None:
         if engine == "mithi":
-            self._tts_badge.setText("🎙️ TTS: Mithi v1 Flash (offline)")
-            self._tts_badge.setStyleSheet(
-                "QLabel { padding: 0 8px; font-size: 11px; color: #4fc3f7; }"
-            )
+            self._tts_badge.setText("TTS: Mithi v1 Flash (offline)")
+            self._apply_badge_style(self._tts_badge, "mithi")
         else:
-            self._tts_badge.setText("🎙️ TTS: Edge TTS (online)")
-            self._tts_badge.setStyleSheet(
-                "QLabel { padding: 0 8px; font-size: 11px; color: #aaaaaa; }"
-            )
+            self._tts_badge.setText("TTS: Edge TTS (online)")
+            self._apply_badge_style(self._tts_badge, "neutral")
 
     def _on_translation_provider_changed(self, provider_id: str) -> None:
         _DISPLAY = {
@@ -1167,16 +1324,12 @@ class MainWindow(QMainWindow):
             parts = provider_id.split(":", 2)
             model = parts[2] if len(parts) > 2 else "AI"
             label = f"AI ({model})"
-            self._translate_badge.setText(f"🌐 Translation: {label}")
-            self._translate_badge.setStyleSheet(
-                "QLabel { padding: 0 8px; font-size: 11px; color: #81c784; }"
-            )
+            self._translate_badge.setText(f"Translation: {label}")
+            self._apply_badge_style(self._translate_badge, "ai")
         else:
             label = _DISPLAY.get(provider_id, provider_id)
-            self._translate_badge.setText(f"🌐 Translation: {label}")
-            self._translate_badge.setStyleSheet(
-                "QLabel { padding: 0 8px; font-size: 11px; color: #aaaaaa; }"
-            )
+            self._translate_badge.setText(f"Translation: {label}")
+            self._apply_badge_style(self._translate_badge, "neutral")
 
     def _on_offline_tts_warning(self, reason: str) -> None:
         """Show a one-time warning when Mithi v1 Flash falls back to Edge TTS."""
@@ -1214,14 +1367,10 @@ class MainWindow(QMainWindow):
                 title_base = Path(self._current_source).name if "://" not in self._current_source else self._current_source
                 self.setWindowTitle(f"{title_base} — {APP_NAME}")
             if st == "off":
-                self._tts_badge.setText("🎙️ TTS: —")
-                self._tts_badge.setStyleSheet(
-                    "QLabel { padding: 0 8px; font-size: 11px; color: #aaaaaa; }"
-                )
-                self._translate_badge.setText("🌐 Translation: —")
-                self._translate_badge.setStyleSheet(
-                    "QLabel { padding: 0 8px; font-size: 11px; color: #aaaaaa; }"
-                )
+                self._tts_badge.setText("TTS: —")
+                self._apply_badge_style(self._tts_badge, "neutral")
+                self._translate_badge.setText("Translation: —")
+                self._apply_badge_style(self._translate_badge, "neutral")
         self._on_ready_until_changed(self.timeline.ready_until)
 
     def _on_buffering_changed(self, buffering: bool) -> None:
@@ -1263,7 +1412,7 @@ class MainWindow(QMainWindow):
 
     def _show_video_context_menu(self, global_pos) -> None:
         menu = QMenu(self)
-        menu.addAction(tr("menu.play_pause"), self.mpv.toggle_pause)
+        menu.addAction(tr("menu.play_pause"), self.action_toggle_play_pause)
         menu.addAction(tr("menu.stop"), self.action_stop)
         menu.addSeparator()
         menu.addAction(tr("menu.dub_toggle"), self.action_toggle_dub)
@@ -1295,6 +1444,9 @@ class MainWindow(QMainWindow):
 
         save_config(self.cfg, self.paths.config_file)
         self.sync.stop()
+        from PySide6.QtCore import QThreadPool
+
+        QThreadPool.globalInstance().clear()
         self.tts.shutdown()
         self.dub_player.shutdown()
         self.video_widget.shutdown()

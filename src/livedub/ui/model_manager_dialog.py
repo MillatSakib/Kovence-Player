@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
@@ -25,6 +25,31 @@ from ..config import AppConfig
 from ..constants import MODEL_REGISTRY
 from ..dub.model_manager import ModelDownloadTask, ModelManager
 from ..i18n import tr
+from .icons import make_icon
+from .theme import is_dark_theme
+
+
+def _chip_stylesheet(role: str) -> str:
+    dark = is_dark_theme()
+    dark_styles = {
+        "installed": ("#14532d", "#bbf7d0", "#22c55e"),
+        "corrupted": ("#7f1d1d", "#fee2e2", "#ef4444"),
+        "downloading": ("#1e3a8a", "#dbeafe", "#3b82f6"),
+        "not_installed": ("#1e2533", "#cbd5e1", "#334155"),
+    }
+    light_styles = {
+        "installed": ("#dcfce7", "#166534", "#86efac"),
+        "corrupted": ("#fee2e2", "#991b1b", "#fca5a5"),
+        "downloading": ("#dbeafe", "#1e40af", "#93c5fd"),
+        "not_installed": ("#e2e8f0", "#334155", "#cbd5e1"),
+    }
+    bg, fg, border = (dark_styles if dark else light_styles).get(
+        role, (dark_styles if dark else light_styles)["not_installed"]
+    )
+    return (
+        f"padding: 3px 10px; border-radius: 10px; font-weight: 600; font-size: 12px; "
+        f"background-color: {bg}; color: {fg}; border: 1px solid {border};"
+    )
 
 
 def _open_folder_in_os(path: Path) -> None:
@@ -63,23 +88,30 @@ class ModelRowWidget(QFrame):
 
         top = QHBoxLayout()
         title = QLabel(f"<b>{info['title']}</b>  (≈ {info['approx_size_mb']} MB)")
+        self._chip_role = "not_installed"
         self.status_chip = QLabel("Not installed")
-        self.status_chip.setStyleSheet("padding: 2px 8px; border-radius: 10px; background: #2b303b;")
+        self.status_chip.setStyleSheet(_chip_stylesheet("not_installed"))
 
-        self.btn_download = QPushButton("⬇ Download")
+        self.btn_download = QPushButton("Download")
+        self.btn_download.setIconSize(QSize(15, 15))
         self.btn_download.setToolTip("Download model")
         self.btn_download.clicked.connect(self._on_download)
 
-        self.btn_pause = QPushButton("⏸ Pause")
+        self.btn_pause = QPushButton("Pause")
+        self.btn_pause.setIconSize(QSize(15, 15))
         self.btn_pause.clicked.connect(self._on_pause_resume)
 
-        self.btn_cancel = QPushButton("✖ Cancel")
+        self.btn_cancel = QPushButton("Cancel")
+        self.btn_cancel.setIconSize(QSize(15, 15))
         self.btn_cancel.clicked.connect(self._on_cancel)
 
-        self.btn_delete = QPushButton("🗑 Delete")
+        self.btn_delete = QPushButton("Delete")
+        self.btn_delete.setIconSize(QSize(15, 15))
         self.btn_delete.clicked.connect(self._on_delete)
 
-        self.btn_open = QPushButton("📂")
+        self.btn_open = QPushButton("")
+        self.btn_open.setFixedWidth(36)
+        self.btn_open.setIconSize(QSize(16, 16))
         self.btn_open.setToolTip(tr("btn.open_folder"))
         self.btn_open.clicked.connect(self._on_open_folder)
 
@@ -101,14 +133,29 @@ class ModelRowWidget(QFrame):
         root.addWidget(self.detail_label)
 
         self._connected_task: ModelDownloadTask | None = None
+        self._pause_icon_mode = "pause"
+        self.refresh_theme()
         self.refresh_state()
+
+    def refresh_theme(self) -> None:
+        dark = is_dark_theme()
+        fg = "#e2e8f0" if dark else "#1e293b"
+        dis = "#64748b" if dark else "#94a3b8"
+        danger = "#fca5a5" if dark else "#dc2626"
+        self.status_chip.setStyleSheet(_chip_stylesheet(self._chip_role))
+        self.btn_download.setIcon(make_icon("download", "#2563eb" if not dark else "#60a5fa", 15, dis))
+        self.btn_pause.setIcon(make_icon(self._pause_icon_mode, fg, 15, dis))
+        self.btn_cancel.setIcon(make_icon("close", fg, 15, dis))
+        self.btn_delete.setIcon(make_icon("trash", danger, 15, dis))
+        self.btn_open.setIcon(make_icon("folder", fg, 16, dis))
 
     def refresh_state(self) -> None:
         custom = self.cfg.model.dir if self.cfg.model.id == self.model_id else ""
         st = self.manager.get_status(self.model_id, custom)
         if st == "installed":
+            self._chip_role = "installed"
             self.status_chip.setText("Installed ✓")
-            self.status_chip.setStyleSheet("padding: 2px 8px; border-radius: 10px; background: #1b5e3c; color: #fff;")
+            self.status_chip.setStyleSheet(_chip_stylesheet("installed"))
             self.btn_download.hide()
             self.btn_pause.hide()
             self.btn_cancel.hide()
@@ -116,17 +163,23 @@ class ModelRowWidget(QFrame):
             self.progress_bar.hide()
             self.detail_label.hide()
         elif st in ("downloading", "paused"):
+            self._chip_role = "downloading"
+            self.status_chip.setStyleSheet(_chip_stylesheet("downloading"))
             self.btn_download.hide()
             self.btn_pause.show()
-            self.btn_pause.setText("▶ Resume" if st == "paused" else "⏸ Pause")
+            self._pause_icon_mode = "play" if st == "paused" else "pause"
+            fg = "#e2e8f0" if is_dark_theme() else "#1e293b"
+            self.btn_pause.setIcon(make_icon(self._pause_icon_mode, fg, 15))
+            self.btn_pause.setText("Resume" if st == "paused" else "Pause")
             self.btn_cancel.show()
             self.btn_delete.hide()
             self.progress_bar.show()
             self.detail_label.show()
         elif st == "corrupted":
+            self._chip_role = "corrupted"
             self.status_chip.setText("Corrupted")
-            self.status_chip.setStyleSheet("padding: 2px 8px; border-radius: 10px; background: #7a2222; color: #fff;")
-            self.btn_download.setText("⬇ Re-download")
+            self.status_chip.setStyleSheet(_chip_stylesheet("corrupted"))
+            self.btn_download.setText("Re-download")
             self.btn_download.show()
             self.btn_pause.hide()
             self.btn_cancel.hide()
@@ -134,9 +187,10 @@ class ModelRowWidget(QFrame):
             self.progress_bar.hide()
             self.detail_label.hide()
         else:
+            self._chip_role = "not_installed"
             self.status_chip.setText("Not installed")
-            self.status_chip.setStyleSheet("padding: 2px 8px; border-radius: 10px; background: #2b303b;")
-            self.btn_download.setText("⬇ Download")
+            self.status_chip.setStyleSheet(_chip_stylesheet("not_installed"))
+            self.btn_download.setText("Download")
             self.btn_download.show()
             self.btn_pause.hide()
             self.btn_cancel.hide()
@@ -171,8 +225,9 @@ class ModelRowWidget(QFrame):
             asr_compute=self.cfg.asr.compute_type,
         )
         self._attach_task(task)
+        self._chip_role = "downloading"
         self.status_chip.setText("Downloading…")
-        self.status_chip.setStyleSheet("padding: 2px 8px; border-radius: 10px; background: #2d4a7c; color: #fff;")
+        self.status_chip.setStyleSheet(_chip_stylesheet("downloading"))
         self._connected_task: ModelDownloadTask | None = None
         self.refresh_state()
 
@@ -180,13 +235,18 @@ class ModelRowWidget(QFrame):
         task = self.manager.get_task(self.model_id)
         if not task:
             return
+        fg = "#e2e8f0" if is_dark_theme() else "#1e293b"
         if task.is_paused:
             task.resume()
-            self.btn_pause.setText("⏸ Pause")
+            self._pause_icon_mode = "pause"
+            self.btn_pause.setIcon(make_icon("pause", fg, 15))
+            self.btn_pause.setText("Pause")
             self.status_chip.setText("Downloading…")
         else:
             task.pause()
-            self.btn_pause.setText("▶ Resume")
+            self._pause_icon_mode = "play"
+            self.btn_pause.setIcon(make_icon("play", fg, 15))
+            self.btn_pause.setText("Resume")
             self.status_chip.setText("Paused")
 
     def _on_cancel(self) -> None:
@@ -238,6 +298,7 @@ class ModelManagerWidget(QWidget):
     """Embeddable Model Manager widget (used in both dialog and Settings -> Model)."""
 
     model_ready_for_dub = Signal(str)
+    model_dir_changed = Signal(str)
 
     def __init__(self, manager: ModelManager, cfg: AppConfig, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -275,6 +336,11 @@ class ModelManagerWidget(QWidget):
         self.lbl_custom.setText(str(p))
         for r in self._rows:
             r.refresh_state()
+        self.model_dir_changed.emit(str(p))
+
+    def refresh_theme(self) -> None:
+        for r in self._rows:
+            r.refresh_theme()
 
 
 class ModelManagerDialog(QDialog):
@@ -297,7 +363,16 @@ class ModelManagerDialog(QDialog):
         if banner_msg:
             lbl = QLabel(banner_msg)
             lbl.setWordWrap(True)
-            lbl.setStyleSheet("background: #23304a; padding: 8px; border-radius: 6px;")
+            if is_dark_theme():
+                lbl.setStyleSheet(
+                    "background: #1e293b; color: #e2e8f0; border: 1px solid #334155; "
+                    "padding: 9px 12px; border-radius: 7px; font-weight: 500;"
+                )
+            else:
+                lbl.setStyleSheet(
+                    "background: #eff6ff; color: #1e3a8a; border: 1px solid #bfdbfe; "
+                    "padding: 9px 12px; border-radius: 7px; font-weight: 500;"
+                )
             layout.addWidget(lbl)
 
         self.widget = ModelManagerWidget(manager, cfg, self)

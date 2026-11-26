@@ -40,11 +40,20 @@ _EMOJI_RE = re.compile(
 )
 
 
+_MARKDOWN_NOISE_RE = re.compile(r"[*_`~]+")
+_PAUSE_PUNCT_RE = re.compile(r"\s*[—–;]\s*")
+
+
 def normalize_tts_text(text: str) -> str:
-    """Strip emoji/music symbols and collapse whitespace before TTS."""
+    """Strip emoji/music/markdown noise, turn dashes into spoken pauses, and collapse whitespace."""
     cleaned = _MUSIC_AND_SYMBOL_RE.sub(" ", text)
     cleaned = _EMOJI_RE.sub(" ", cleaned)
+    cleaned = _MARKDOWN_NOISE_RE.sub("", cleaned)
+    cleaned = _PAUSE_PUNCT_RE.sub(", ", cleaned)
+    cleaned = re.sub(r"\s+([,?!।.])", r"\1", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not any(ch.isalnum() for ch in cleaned):
+        return ""
     return cleaned
 
 
@@ -382,6 +391,8 @@ class MithiProvider:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_mp3 = out_path.with_suffix(".mp3.part")
 
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
         # 1. Fast in-process synthesis using cached model (avoids ~2.3s startup/model load overhead)
         try:
             model = self._ensure_loaded()
@@ -398,6 +409,7 @@ class MithiProvider:
                 stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
+                creationflags=creationflags,
             )
             _, err = proc.communicate(input=audio.astype("float32").tobytes())
             if proc.returncode != 0:
@@ -463,6 +475,7 @@ class MithiProvider:
                     capture_output=True,
                     text=True,
                     timeout=120,
+                    creationflags=creationflags,
                 )
                 if result.returncode != 0:
                     err = (result.stderr or result.stdout or "").strip()
@@ -477,6 +490,7 @@ class MithiProvider:
                  "-y", "-i", str(wav_path), "-f", "mp3", "-b:a", "64k", str(tmp_mp3)],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                creationflags=creationflags,
             )
             dur = measure_mp3_duration(tmp_mp3)
             if dur <= 0.0:

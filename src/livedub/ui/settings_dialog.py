@@ -50,6 +50,7 @@ from ..player.dub_audio_player import DubAudioPlayer
 from ..utils.threads import run_in_thread
 from .model_manager_dialog import ModelManagerWidget, _open_folder_in_os
 from .shortcuts import SHORTCUT_LABELS, find_shortcut_conflicts
+from .theme import is_dark_theme
 
 
 def _parse_pct_int(s: str) -> int:
@@ -87,7 +88,8 @@ class SettingsDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Settings")
-        self.resize(760, 560)
+        self.resize(830, 580)
+        self._hint_labels: list[QLabel] = []
 
         self._orig_cfg = cfg
         self._cfg = copy.deepcopy(cfg)
@@ -126,13 +128,18 @@ class SettingsDialog(QDialog):
             | QDialogButtonBox.StandardButton.Apply
             | QDialogButtonBox.StandardButton.Cancel
         )
+        self._btn_apply = box.button(QDialogButtonBox.StandardButton.Apply)
+        self._btn_apply.setEnabled(False)
         box.accepted.connect(self._on_ok)
-        box.button(QDialogButtonBox.StandardButton.Apply).clicked.connect(self._on_apply)
+        self._btn_apply.clicked.connect(self._on_apply)
         box.rejected.connect(self.reject)
         btn_row.addWidget(box)
         root.addLayout(btn_row)
 
+        self._baseline_snapshot: tuple | None = None
         self._load_values_to_ui()
+        self._connect_dirty_signals()
+        self._mark_clean()
         self._load_voices_async()
 
     def _wrap_tab(self, inner: QWidget, title: str) -> None:
@@ -261,16 +268,23 @@ class SettingsDialog(QDialog):
         form.addRow("", self.chk_continuous_proc)
         self._wrap_tab(w, "Dubbing")
 
+    def _hint_color(self) -> str:
+        return "#94a3b8" if is_dark_theme() else "#475569"
+
+    def _make_hint_label(self, txt: str) -> QLabel:
+        lbl = QLabel(txt)
+        lbl.setStyleSheet(f"color: {self._hint_color()}; font-size: 11px;")
+        lbl.setWordWrap(True)
+        self._hint_labels.append(lbl)
+        return lbl
+
     # --- 4. Sync ---
     def _build_sync_tab(self) -> None:
         w = QWidget()
         form = QFormLayout(w)
 
         def _hint(txt: str) -> QLabel:
-            lbl = QLabel(txt)
-            lbl.setStyleSheet("color: #94a3b8; font-size: 11px;")
-            lbl.setWordWrap(True)
-            return lbl
+            return self._make_hint_label(txt)
 
         self.spn_max_audio_speed = QDoubleSpinBox()
         self.spn_max_audio_speed.setRange(1.00, 2.00)
@@ -332,13 +346,11 @@ class SettingsDialog(QDialog):
         self.cmb_mithi_voice.addItem("Charvi (Female)", "charvi")
         self.cmb_mithi_voice.addItem("Satvik (Male)", "satvik")
 
-        self.lbl_mithi_note = QLabel(
+        self.lbl_mithi_note = self._make_hint_label(
             "Mithi v1 Flash supports: Bengali, Hindi, English, Gujarati, Kannada, "
             "Malayalam, Marathi, Odia, Punjabi, Tamil, Telugu. "
             "Download model from Tools \u2192 Model Manager."
         )
-        self.lbl_mithi_note.setStyleSheet("color: #94a3b8; font-size: 11px;")
-        self.lbl_mithi_note.setWordWrap(True)
 
         mithi_form.addRow("Status:", self.lbl_mithi_status)
         mithi_form.addRow("Voice:", self.cmb_mithi_voice)
@@ -395,9 +407,7 @@ class SettingsDialog(QDialog):
         # 3. Default TTS Engine
         default_tts_layout = QFormLayout()
         self.cmb_default_tts = QComboBox()
-        self.lbl_default_tts_hint = QLabel("")
-        self.lbl_default_tts_hint.setStyleSheet("color: #94a3b8; font-size: 11px;")
-        self.lbl_default_tts_hint.setWordWrap(True)
+        self.lbl_default_tts_hint = self._make_hint_label("")
         default_tts_layout.addRow("Default TTS Engine:", self.cmb_default_tts)
         default_tts_layout.addRow("", self.lbl_default_tts_hint)
         vbox.addLayout(default_tts_layout)
@@ -408,13 +418,18 @@ class SettingsDialog(QDialog):
     def _update_tts_ui_state(self) -> None:
         mithi_installed = self._model_manager.is_installed("mithi-v1-flash")
 
+        dark = is_dark_theme()
         if mithi_installed:
             self.lbl_mithi_status.setText("Installed (Ready to use)")
-            self.lbl_mithi_status.setStyleSheet("color: #4ade80; font-weight: bold;")
+            self.lbl_mithi_status.setStyleSheet(
+                f"color: {'#4ade80' if dark else '#15803d'}; font-weight: bold;"
+            )
             self.cmb_mithi_voice.setEnabled(True)
         else:
             self.lbl_mithi_status.setText("Not downloaded (Download from Tools \u2192 Model Manager to enable)")
-            self.lbl_mithi_status.setStyleSheet("color: #f87171;")
+            self.lbl_mithi_status.setStyleSheet(
+                f"color: {'#f87171' if dark else '#dc2626'}; font-weight: 500;"
+            )
             self.cmb_mithi_voice.setEnabled(False)
 
         cur_sel = self.cmb_default_tts.currentData() or self._cfg.tts.engine
@@ -493,12 +508,10 @@ class SettingsDialog(QDialog):
         self.ed_ai_prompt.setMinimumHeight(110)
         self.ed_ai_prompt.setPlaceholderText(DEFAULT_AI_SYSTEM_PROMPT)
 
-        self.lbl_ai_note = QLabel(
-            "Note: Full buffer window (up to last full stop) is sent together for rich context. "
-            "If API Key is empty or AI fails, Google Translate is used as fallback."
+        self.lbl_ai_note = self._make_hint_label(
+            "Note: Each AI request sends up to the previous 2 translated responses as a sliding context window "
+            "for natural native continuity. If API Key is empty or AI fails, Google Translate is used as fallback."
         )
-        self.lbl_ai_note.setStyleSheet("color: #94a3b8; font-size: 11px;")
-        self.lbl_ai_note.setWordWrap(True)
 
         self.ed_lt_url = QLineEdit()
         self.ed_lt_url.setPlaceholderText("https://libretranslate.com")
@@ -590,7 +603,7 @@ class SettingsDialog(QDialog):
         form.addRow("Max Cache Size:", self.spn_cache_max_gb)
         form.addRow("Log Level:", self.cmb_log_level)
         form.addRow("", row_btns)
-        self._wrap_tab(w, "Cache & Logs")
+        self._wrap_tab(w, "Cache && Logs")
         self._refresh_cache_size_label()
 
     # --- 9. Shortcuts ---
@@ -788,6 +801,120 @@ class SettingsDialog(QDialog):
         validate_and_clamp(c)
         return True
 
+    def _current_ui_snapshot(self) -> tuple:
+        """Return comparable snapshot of all persisted UI control states."""
+        tr_prov = self.cmb_tr_provider.currentData() or "google"
+        if tr_prov == "ai" and not self.ed_ai_key.text().strip():
+            tr_prov = "google"
+        if tr_prov == "libretranslate" and not self.ed_lt_key.text().strip():
+            tr_prov = "google"
+        return (
+            # General
+            self.cmb_ui_lang.currentData(),
+            self.cmb_theme.currentData(),
+            self.chk_resume.isChecked(),
+            self.chk_autoplay.isChecked(),
+            self.cmb_repeat.currentData(),
+            self.cmb_hwdec.currentData(),
+            self.ed_vo.text().strip(),
+            self.ed_shot_dir.text().strip(),
+            self.spn_recent_max.value(),
+            self.chk_remember_geom.isChecked(),
+            # Playback
+            self.spn_player_vol.value(),
+            self.cmb_audio_dev.currentData() or "auto",
+            self.spn_seek_short.value(),
+            self.spn_seek_long.value(),
+            self.spn_sub_size.value(),
+            self.chk_sub_vis.isChecked(),
+            # Dubbing
+            self.chk_dub_enabled.isChecked(),
+            self.cmb_target_lang.currentData(),
+            self.cmb_source_lang.currentData(),
+            self.spn_buffer_s.value(),
+            self.spn_startup_s.value(),
+            self.spn_resume_ahead.value(),
+            self.spn_dub_vol.value(),
+            self.spn_orig_speech.value(),
+            self.spn_orig_other.value(),
+            self.chk_dub_caps.isChecked(),
+            self.chk_src_caps.isChecked(),
+            self.chk_skip_same.isChecked(),
+            self.chk_fallback_orig.isChecked(),
+            self.chk_continuous_proc.isChecked(),
+            # Sync
+            round(self.spn_max_audio_speed.value(), 4),
+            self.cmb_overflow.currentData(),
+            round(self.spn_tolerance.value(), 4),
+            round(self.spn_min_vid_speed.value(), 4),
+            self.spn_offset_ms.value(),
+            # Voice
+            self.cmb_default_tts.currentData() or "edge",
+            self.cmb_mithi_voice.currentData() or "charvi",
+            self.cmb_voice.currentData() or self._cfg.tts.voice,
+            self.chk_all_voices.isChecked(),
+            self.sld_rate.value(),
+            self.sld_pitch.value(),
+            self.sld_tts_vol.value(),
+            # Model / ASR
+            self._cfg.model.dir,
+            self.cmb_asr_dev.currentData(),
+            self.cmb_asr_compute.currentData(),
+            self.spn_beam.value(),
+            self.spn_threads.value(),
+            self.chk_vad.isChecked(),
+            self.ed_hf_endpoint.text().strip(),
+            # Translation
+            tr_prov,
+            self.cmb_ai_preset.currentData() or "ollama_cloud",
+            self.ed_ai_base_url.text().strip(),
+            self.ed_ai_model.text().strip(),
+            self.ed_ai_key.text().strip(),
+            self.ed_ai_prompt.toPlainText().strip() or DEFAULT_AI_SYSTEM_PROMPT,
+            self.ed_lt_url.text().strip(),
+            self.ed_lt_key.text().strip(),
+            self.spn_tr_timeout.value(),
+            self.spn_tr_retries.value(),
+            # Cache & Logs
+            round(self.spn_cache_max_gb.value(), 4),
+            self.cmb_log_level.currentData(),
+            # Shortcuts
+            tuple((act, edit.keySequence().toString()) for act, edit in sorted(self._shortcut_edits.items())),
+        )
+
+    def _is_dirty(self) -> bool:
+        if self._baseline_snapshot is None:
+            return False
+        return self._current_ui_snapshot() != self._baseline_snapshot
+
+    def _update_apply_state(self, *_args) -> None:
+        self._btn_apply.setEnabled(self._is_dirty())
+
+    def _mark_clean(self) -> None:
+        self._baseline_snapshot = self._current_ui_snapshot()
+        self._btn_apply.setEnabled(False)
+
+    def _connect_dirty_signals(self) -> None:
+        for w in self.tabs.findChildren(QCheckBox):
+            w.toggled.connect(self._update_apply_state)
+        for w in self.tabs.findChildren(QComboBox):
+            w.currentIndexChanged.connect(self._update_apply_state)
+        for w in self.tabs.findChildren(QSpinBox):
+            w.valueChanged.connect(self._update_apply_state)
+        for w in self.tabs.findChildren(QDoubleSpinBox):
+            w.valueChanged.connect(self._update_apply_state)
+        for w in self.tabs.findChildren(QSlider):
+            w.valueChanged.connect(self._update_apply_state)
+        for w in self.tabs.findChildren(QLineEdit):
+            if w is self.ed_preview or w.objectName() == "qt_spinbox_lineedit":
+                continue
+            w.textChanged.connect(self._update_apply_state)
+        for w in self.tabs.findChildren(QPlainTextEdit):
+            w.textChanged.connect(self._update_apply_state)
+        for w in self.tabs.findChildren(QKeySequenceEdit):
+            w.keySequenceChanged.connect(self._update_apply_state)
+        self.model_mgr_widget.model_dir_changed.connect(self._update_apply_state)
+
     def _load_voices_async(self) -> None:
         run_in_thread(
             list_voices_cached,
@@ -797,8 +924,12 @@ class SettingsDialog(QDialog):
         )
 
     def _on_voices_loaded(self, voices: list[VoiceInfo]) -> None:
+        was_dirty = self._is_dirty()
         self._all_voices = voices
         self._populate_voice_combo()
+        if not was_dirty and self._baseline_snapshot is not None:
+            self._baseline_snapshot = self._current_ui_snapshot()
+        self._update_apply_state()
 
     def _on_target_lang_changed(self) -> None:
         lang = self.cmb_target_lang.currentData()
@@ -879,11 +1010,22 @@ class SettingsDialog(QDialog):
         for sec in tab_sections.get(idx, ()):
             reset_section(self._cfg, sec)
         self._load_values_to_ui()
+        self._update_apply_state()
+
+    def refresh_theme(self) -> None:
+        hint_css = f"color: {self._hint_color()}; font-size: 11px;"
+        for lbl in self._hint_labels:
+            lbl.setStyleSheet(hint_css)
+        self.model_mgr_widget.refresh_theme()
+        self._update_tts_ui_state()
 
     def _on_apply(self) -> bool:
         if not self._collect_ui_to_cfg():
             return False
-        self.settings_applied.emit(copy.deepcopy(self._cfg))
+        applied = copy.deepcopy(self._cfg)
+        self._orig_cfg = copy.deepcopy(applied)
+        self.settings_applied.emit(applied)
+        self._mark_clean()
         return True
 
     def _on_ok(self) -> None:

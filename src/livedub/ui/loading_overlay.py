@@ -18,9 +18,13 @@ class LoadingOverlay(QWidget):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(
-            "LoadingOverlay { background-color: rgba(18, 22, 30, 215); "
-            "border: 1px solid rgba(90, 130, 220, 140); border-radius: 8px; }"
-            "QLabel { color: #eef2ff; font-size: 13px; background: transparent; }"
+            "LoadingOverlay { background-color: rgba(15, 23, 42, 232); "
+            "border: 1px solid rgba(59, 130, 246, 145); border-radius: 10px; }"
+            "QLabel { color: #f1f5f9; font-size: 13px; font-weight: 500; background: transparent; }"
+            "QPushButton { background-color: rgba(255, 255, 255, 0.08); color: #e2e8f0; "
+            "border: 1px solid rgba(148, 163, 184, 0.35); border-radius: 7px; "
+            "padding: 5px 12px; min-height: 24px; font-weight: 600; font-size: 12px; }"
+            "QPushButton:hover { background-color: rgba(255, 255, 255, 0.16); color: #ffffff; }"
         )
         layout = QHBoxLayout(self)
         layout.setContentsMargins(14, 8, 14, 8)
