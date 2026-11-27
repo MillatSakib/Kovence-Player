@@ -587,11 +587,13 @@ SectionEnd
 Section "Start Menu Shortcuts" SecStartMenu
     CreateDirectory "\$SMPROGRAMS\\\${APP_NAME}"
     CreateShortcut "\$SMPROGRAMS\\\${APP_NAME}\\\${APP_NAME}.lnk" "\$INSTDIR\\\${APP_EXE}" "" "\$INSTDIR\\\${APP_EXE}" 0
+    nsExec::ExecToLog '"\$INSTDIR\\python\\pythonw.exe" -s -m livedub.utils.win_shell --shortcut-appid "\$SMPROGRAMS\\\${APP_NAME}\\\${APP_NAME}.lnk"'
     CreateShortcut "\$SMPROGRAMS\\\${APP_NAME}\\Uninstall \${APP_NAME}.lnk" "\$INSTDIR\\Uninstall.exe" "" "\$INSTDIR\\Uninstall.exe" 0
 SectionEnd
 
 Section "Desktop Shortcut" SecDesktop
     CreateShortcut "\$DESKTOP\\\${APP_NAME}.lnk" "\$INSTDIR\\\${APP_EXE}" "" "\$INSTDIR\\\${APP_EXE}" 0
+    nsExec::ExecToLog '"\$INSTDIR\\python\\pythonw.exe" -s -m livedub.utils.win_shell --shortcut-appid "\$DESKTOP\\\${APP_NAME}.lnk"'
 SectionEnd
 
 Section "Register Video 'Open With' Menu" SecFileAssoc

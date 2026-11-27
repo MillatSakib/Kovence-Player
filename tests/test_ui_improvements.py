@@ -327,6 +327,121 @@ def test_windows_app_user_model_id_and_multi_size_app_icon(qapp, monkeypatch):
     assert (get_resources_dir() / "icons" / "kovence-player.ico").exists()
 
 
+def test_windows_window_and_shortcut_property_store(tmp_path: Path, monkeypatch):
+    import ctypes
+    from types import SimpleNamespace
+    from livedub.constants import APP_NAME, APP_USER_MODEL_ID
+    from livedub.utils import win_shell
+
+    # 1. Verify ABI struct sizes on host pointer architecture
+    assert ctypes.sizeof(win_shell._GUID) == 16
+    assert ctypes.sizeof(win_shell._PROPERTYKEY) == 20
+    assert ctypes.sizeof(win_shell._PROPVARIANT) == 8 + 2 * ctypes.sizeof(ctypes.c_void_p)
+
+    # Build a real in-memory COM IPropertyStore vtable to exercise SetValue / Commit / Release
+    recorded: list[tuple[int, str]] = []
+    commits: list[int] = []
+    releases: list[int] = []
+
+    def _qi(_this, _riid, _ppv):
+        return 0
+
+    def _addref(_this):
+        return 1
+
+    def _release(_this):
+        releases.append(1)
+        return 0
+
+    def _getcount(_this, _cnt):
+        return 0
+
+    def _getat(_this, _idx, _pkey):
+        return 0
+
+    def _getvalue(_this, _pkey, _pv):
+        return 0
+
+    def _setvalue(_this, pkey_ptr, pv_ptr):
+        key = ctypes.cast(pkey_ptr, ctypes.POINTER(win_shell._PROPERTYKEY)).contents
+        pv = ctypes.cast(pv_ptr, ctypes.POINTER(win_shell._PROPVARIANT)).contents
+        assert pv.vt == win_shell._VT_LPWSTR
+        recorded.append((int(key.pid), str(pv.pwszVal or "")))
+        return 0
+
+    def _commit(_this):
+        commits.append(1)
+        return 0
+
+    vtbl = win_shell._IPropertyStoreVtbl()
+    vtbl.QueryInterface = win_shell._IPropertyStoreVtbl._fields_[0][1](_qi)
+    vtbl.AddRef = win_shell._IPropertyStoreVtbl._fields_[1][1](_addref)
+    vtbl.Release = win_shell._IPropertyStoreVtbl._fields_[2][1](_release)
+    vtbl.GetCount = win_shell._IPropertyStoreVtbl._fields_[3][1](_getcount)
+    vtbl.GetAt = win_shell._IPropertyStoreVtbl._fields_[4][1](_getat)
+    vtbl.GetValue = win_shell._IPropertyStoreVtbl._fields_[5][1](_getvalue)
+    vtbl.SetValue = win_shell._IPropertyStoreVtbl._fields_[6][1](_setvalue)
+    vtbl.Commit = win_shell._IPropertyStoreVtbl._fields_[7][1](_commit)
+    store = win_shell._IPropertyStore(ctypes.pointer(vtbl))
+
+    com_calls: list[str] = []
+
+    def _co_init(_pv, _flags):
+        com_calls.append("init")
+        return 0
+
+    def _co_uninit():
+        com_calls.append("uninit")
+
+    def _get_for_window(hwnd, riid, ppv_out):
+        assert int(getattr(hwnd, "value", hwnd)) == 0x1234
+        ptr_out = ctypes.cast(ppv_out, ctypes.POINTER(ctypes.c_void_p))
+        ptr_out[0] = ctypes.addressof(store)
+        return 0
+
+    def _get_from_parsing(path, _pbc, flags, _riid, ppv_out):
+        assert flags == win_shell._GPS_READWRITE
+        assert path.endswith("Kovence Player.lnk")
+        ptr_out = ctypes.cast(ppv_out, ctypes.POINTER(ctypes.c_void_p))
+        ptr_out[0] = ctypes.addressof(store)
+        return 0
+
+    fake_windll = SimpleNamespace(
+        ole32=SimpleNamespace(CoInitializeEx=_co_init, CoUninitialize=_co_uninit),
+        shell32=SimpleNamespace(
+            SHGetPropertyStoreForWindow=_get_for_window,
+            SHGetPropertyStoreFromParsingName=_get_from_parsing,
+        ),
+    )
+
+    monkeypatch.setattr("sys.platform", "win32")
+    monkeypatch.setattr(ctypes, "windll", fake_windll, raising=False)
+
+    # 2. Verify installed KovencePlayer.exe relaunch spec & window PropertyStore population
+    fake_launcher = tmp_path / "KovencePlayer.exe"
+    fake_launcher.write_bytes(b"MZ")
+    monkeypatch.setattr(win_shell, "get_app_root", lambda: tmp_path)
+
+    assert win_shell.set_windows_window_app_properties(0x1234) is True
+    by_pid = dict(recorded)
+    assert by_pid[win_shell._PID_APP_USER_MODEL_ID] == APP_USER_MODEL_ID
+    assert by_pid[win_shell._PID_RELAUNCH_DISPLAY_NAME] == APP_NAME
+    assert by_pid[win_shell._PID_RELAUNCH_COMMAND] == f'"{fake_launcher.resolve()}"'
+    assert by_pid[win_shell._PID_RELAUNCH_ICON] == f"{fake_launcher.resolve()},0"
+    assert len(commits) == 1
+    assert len(releases) == 1
+
+    # 3. Verify shortcut .lnk AppUserModelID stamping
+    recorded.clear()
+    lnk_file = tmp_path / "Kovence Player.lnk"
+    lnk_file.write_bytes(b"L")
+    assert win_shell.set_windows_shortcut_app_id(lnk_file) is True
+    assert recorded == [(win_shell._PID_APP_USER_MODEL_ID, APP_USER_MODEL_ID)]
+    assert com_calls == ["init", "uninit"]
+    assert len(commits) == 2
+    assert len(releases) == 2
+
+
 def test_mainwindow_maximized_fullscreen_roundtrip(qapp, tmp_path: Path):
     from livedub.ui.main_window import MainWindow
 

@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import base64
 import logging
+import sys
 from pathlib import Path
 
 from PySide6.QtCore import QByteArray, QCoreApplication, QEvent, QObject, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QCloseEvent, QGuiApplication, QKeySequence, QShortcut
+from PySide6.QtGui import QAction, QCloseEvent, QGuiApplication, QKeySequence, QShortcut, QShowEvent
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -53,6 +54,7 @@ from ..player.dub_audio_player import DubAudioPlayer
 from ..player.ducking import DuckController
 from ..player.mpv_backend import MpvBackend
 from ..utils.threads import run_in_thread
+from ..utils.win_shell import set_windows_window_app_properties
 from .control_bar import ControlBar
 from .icons import load_app_icon
 from .dialogs import (
@@ -96,6 +98,8 @@ class MainWindow(QMainWindow):
             app_icon = load_app_icon()
         if not app_icon.isNull():
             self.setWindowIcon(app_icon)
+        self._win_props_hwnd: int = 0
+        self._ensure_windows_taskbar_properties()
         self.setMinimumSize(720, 480)
         self.resize(1120, 680)
 
@@ -1432,6 +1436,21 @@ class MainWindow(QMainWindow):
             self.resize(1120, 680)
         if self.cfg.window.always_on_top:
             self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+
+    def _ensure_windows_taskbar_properties(self) -> None:
+        if not sys.platform.startswith("win"):
+            return
+        try:
+            hwnd = int(self.winId())
+        except Exception:
+            return
+        if hwnd and hwnd != self._win_props_hwnd:
+            if set_windows_window_app_properties(hwnd):
+                self._win_props_hwnd = hwnd
+
+    def showEvent(self, event: QShowEvent) -> None:
+        self._ensure_windows_taskbar_properties()
+        super().showEvent(event)
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if self._current_source and self.cfg.player.resume_position:
