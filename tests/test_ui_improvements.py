@@ -121,7 +121,16 @@ def test_settings_dialog_dynamic_tts_and_translation(qapp, tmp_path: Path):
         tts=tts,
         dub_player=dub_player,
         audio_devices=[],
+        initial_tab=4,
     )
+    from livedub.ui.theme import apply_theme
+
+    apply_theme(qapp, "light", "en")
+    dlg.show()
+    qapp.processEvents()
+    assert dlg.cmb_mithi_voice.height() >= 28
+    assert dlg.cmb_voice.height() >= 28
+    assert dlg.cmb_default_tts.height() >= 28
 
     # --- Verify TTS Section when Mithi is NOT installed ---
     assert dlg.cmb_mithi_voice.isEnabled() is False
@@ -988,5 +997,194 @@ def test_play_button_disabled_when_no_video_loaded(qapp, tmp_path: Path, monkeyp
     assert win._current_source == ""
     assert win.control_bar.btn_play.isEnabled() is False
     assert win.control_bar._paused is True
+
+    win.close()
+
+
+def test_seek_relative_exact_single_tap_and_consecutive_virtual_target(qapp, tmp_path: Path):
+    from unittest.mock import patch
+    from livedub.ui.main_window import MainWindow
+
+    cfg = AppConfig()
+    cfg.dub.enabled = False
+    cfg.player.resume_position = False
+    paths = AppPaths(config_override=tmp_path / "cfg_seek_single.json")
+    win = MainWindow(cfg=cfg, paths=paths, no_dub_cli=True, initial_files=[])
+
+    # Idle: no media loaded -> seek_relative is ignored
+    with patch.object(win.mpv, "seek") as mock_seek:
+        win.seek_relative(5.0)
+        mock_seek.assert_not_called()
+
+    sample = tmp_path / "clip.mp4"
+    sample.write_bytes(b"\x00" * 16)
+    win._current_source = str(sample)
+    win._current_duration = 120.0
+    win.control_bar.set_duration(120.0)
+    win.mpv._time_pos = 10.0
+
+    with patch.object(win.mpv, "seek") as mock_seek:
+        win.seek_relative(5.0)
+        mock_seek.assert_called_once_with(15.0, relative=False, precision="exact")
+        assert win.control_bar._pos == 15.0
+
+        # Simulate a second tap after >= 150ms BEFORE libmpv updates mpv._time_pos (still 10.0)
+        win._last_seek_input_ts -= 0.25
+        win.seek_relative(5.0)
+        assert mock_seek.call_count == 2
+        assert mock_seek.call_args_list[-1].args == (20.0,)
+        assert mock_seek.call_args_list[-1].kwargs == {"relative": False, "precision": "exact"}
+        assert win.control_bar._pos == 20.0
+
+        # SeekBar drag / seek_to resets virtual target and seeks exact
+        win.seek_to(45.0)
+        assert mock_seek.call_args_list[-1].args == (45.0,)
+        assert mock_seek.call_args_list[-1].kwargs == {"relative": False, "precision": "exact"}
+
+    win.close()
+
+
+def test_seek_relative_held_arrow_coalescing_and_exact_settle(qapp, tmp_path: Path):
+    from unittest.mock import patch
+    from livedub.ui.main_window import MainWindow
+
+    cfg = AppConfig()
+    cfg.dub.enabled = False
+    cfg.player.resume_position = False
+    paths = AppPaths(config_override=tmp_path / "cfg_seek_hold.json")
+    win = MainWindow(cfg=cfg, paths=paths, no_dub_cli=True, initial_files=[])
+
+    sample = tmp_path / "long_clip.mp4"
+    sample.write_bytes(b"\x00" * 16)
+    win._current_source = str(sample)
+    win._current_duration = 300.0
+    win.control_bar.set_duration(300.0)
+    win.mpv._time_pos = 20.0
+
+    with patch.object(win.mpv, "seek") as mock_seek:
+        # 30 rapid repeats as when holding the Right arrow key
+        for _ in range(30):
+            win.seek_relative(5.0)
+
+        assert win._seek_scrubbing is True
+        assert win.control_bar._pos == 170.0
+        assert mock_seek.call_count <= 3, "Held key repeats must coalesce instead of issuing 30 seeks"
+
+        # When key is released and settle timer fires, one final exact seek lands at 170.0s
+        win._settle_pending_seek()
+        assert win._seek_scrubbing is False
+        assert mock_seek.call_args_list[-1].args == (170.0,)
+        assert mock_seek.call_args_list[-1].kwargs == {"relative": False, "precision": "exact"}
+
+    win.close()
+
+
+def test_lazy_dub_audio_player_defers_mpv_until_play(monkeypatch):
+    import mpv as real_mpv
+
+    created: list[dict] = []
+
+    class _FakeMpv:
+        def __init__(self, **kwargs):
+            created.append(kwargs)
+            self.volume = 100
+            self.mute = False
+            self.audio_device = "auto"
+            self.speed = 1.0
+            self.pause = False
+            self.loadfile_calls: list[tuple[str, str]] = []
+            self.terminated = False
+
+        def event_callback(self, _name):
+            return lambda fn: fn
+
+        def loadfile(self, path: str, mode: str) -> None:
+            self.loadfile_calls.append((path, mode))
+
+        def command(self, *_args) -> None:
+            pass
+
+        def terminate(self) -> None:
+            self.terminated = True
+
+    monkeypatch.setattr(real_mpv, "MPV", _FakeMpv)
+
+    player = DubAudioPlayer()
+    assert player._mpv is None
+    assert created == []
+
+    # Configuration and idle lifecycle methods must NOT eagerly spawn libmpv
+    player.set_volume(88)
+    player.set_mute(True)
+    player.set_device("pulse/test")
+    player.pause()
+    player.resume()
+    player.stop()
+    assert player._mpv is None
+    assert created == []
+
+    # First real play() creates and configures the headless instance lazily
+    player.play(42, Path("/tmp/dub_clip.mp3"), tempo=1.25, volume=92)
+    assert len(created) == 1
+    assert player._mpv is not None
+    assert player._mpv.volume == 92
+    assert player._mpv.mute is True
+    assert player._mpv.audio_device == "pulse/test"
+    assert player._mpv.speed == 1.25
+    assert player._mpv.loadfile_calls == [("/tmp/dub_clip.mp3", "replace")]
+
+    inst = player._mpv
+    player.shutdown()
+    assert player._mpv is None
+    assert inst.terminated is True
+
+
+def test_mainwindow_settings_dialog_cached_reuse_and_scoped_filter(qapp, tmp_path: Path, monkeypatch):
+    from unittest.mock import patch
+    from livedub.ui.main_window import MainWindow
+
+    cfg = AppConfig()
+    cfg.dub.enabled = False
+    paths = AppPaths(config_override=tmp_path / "cfg_settings_reuse.json")
+    win = MainWindow(cfg=cfg, paths=paths, no_dub_cli=True, initial_files=[])
+
+    # MainWindow should not install an app-wide event filter while in normal windowed mode
+    assert win._fullscreen_filter_installed is False
+
+    init_count = 0
+    orig_init = SettingsDialog.__init__
+
+    def _counting_init(self, *args, **kwargs):
+        nonlocal init_count
+        init_count += 1
+        return orig_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(SettingsDialog, "__init__", _counting_init)
+    monkeypatch.setattr(SettingsDialog, "exec", lambda self: 0)
+
+    with patch("livedub.ui.settings_dialog.run_in_thread"):
+        win.open_settings(tab=1)
+        dlg1 = win._settings_dlg
+        assert dlg1 is not None
+        assert init_count == 1
+        assert dlg1.tabs.currentIndex() == 1
+
+        # Dirty an unapplied widget as if user cancelled after making a temporary edit
+        dlg1.spn_player_vol.setValue(min(130, cfg.player.volume + 10))
+        assert dlg1._btn_apply.isEnabled() is True
+
+        # Re-opening reuses the exact same dialog instance and restores clean state
+        win.open_settings(tab=3)
+        assert win._settings_dlg is dlg1
+        assert init_count == 1
+        assert dlg1.tabs.currentIndex() == 3
+        assert dlg1.spn_player_vol.value() == cfg.player.volume
+        assert dlg1._btn_apply.isEnabled() is False
+
+        # Switching UI language forces a clean rebuild in the new language
+        win.cfg.ui.language = "bn"
+        win.open_settings(tab=0)
+        assert win._settings_dlg is not dlg1
+        assert init_count == 2
 
     win.close()

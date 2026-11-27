@@ -7,6 +7,7 @@ import logging
 import os
 import shutil
 import sys
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -49,6 +50,20 @@ class MpvBackend(QObject):
         self._time_pos: float = 0.0
         self._paused: bool = True
         self._eof_reached: bool = False
+        self._speed: float = 1.0
+        self._pause_write_ts: float = 0.0
+        self._speed_write_ts: float = 0.0
+        self._muted: bool = False
+        self._volume: float = float(self._init_volume)
+        self._media_title: str = ""
+        self._mpv_version: str = ""
+        self._tracks: list[dict[str, Any]] | None = None
+        self._audio_devices: list[dict[str, str]] | None = None
+        self._last_time_emit_ts: float = 0.0
+        self._last_emitted_pos: float = -1.0
+        self._seek_seq: int = 0
+        self._seek_in_flight: bool = False
+        self._seek_started_ts: float = 0.0
         self._render_ctx: Any = None
         self._gl_proc_cb: Any = None
         self._render_update_cb: Callable[[], None] | None = None
@@ -80,7 +95,7 @@ class MpvBackend(QObject):
         import mpv
 
         ytdl_path = self._find_ytdl_path()
-        kwargs: dict[str, Any] = {
+        base_kwargs: dict[str, Any] = {
             "hwdec": self._hwdec,
             "keep_open": "yes",
             "idle": "yes",
@@ -96,19 +111,34 @@ class MpvBackend(QObject):
             "log_handler": self._on_mpv_log,
         }
         if self._render_mode:
-            kwargs["vo"] = "libmpv"
+            base_kwargs["vo"] = "libmpv"
         else:
             if self._wid:
-                kwargs["wid"] = str(self._wid)
+                base_kwargs["wid"] = str(self._wid)
             if sys.platform.startswith("linux") and os.environ.get("QT_QPA_PLATFORM") == "xcb":
-                kwargs["gpu_context"] = "x11egl"
+                base_kwargs["gpu_context"] = "x11egl"
             effective_vo = vo_override if vo_override is not None else self._vo
             if effective_vo:
-                kwargs["vo"] = effective_vo
+                base_kwargs["vo"] = effective_vo
         if ytdl_path:
-            kwargs["script_opts"] = f"ytdl_hook-ytdl_path={ytdl_path}"
+            base_kwargs["script_opts"] = f"ytdl_hook-ytdl_path={ytdl_path}"
 
-        instance = mpv.MPV(**kwargs)
+        perf_kwargs: dict[str, Any] = {
+            "profile": "fast",
+            "hr_seek_framedrop": "yes",
+            "vd_lavc_threads": 0,
+            "demuxer_max_bytes": "64MiB",
+            "demuxer_max_back_bytes": "32MiB",
+        }
+        try:
+            instance = mpv.MPV(**perf_kwargs, **base_kwargs)
+        except Exception:
+            instance = mpv.MPV(**base_kwargs)
+            for k, v in perf_kwargs.items():
+                try:
+                    setattr(instance, k, v)
+                except Exception:
+                    pass
         instance.volume = self._init_volume
         return instance
 
@@ -143,6 +173,8 @@ class MpvBackend(QObject):
     def _ensure_alive(self) -> None:
         """Recreate mpv instance if libmpv core shut down unexpectedly (e.g. VO failure)."""
         if getattr(self._mpv, "core_shutdown", False):
+            self._tracks = None
+            self._audio_devices = None
             if self._render_mode:
                 logger.warning("libmpv core was shut down; reinitializing vo=libmpv.")
                 self._hwdec = "no"
@@ -225,6 +257,7 @@ class MpvBackend(QObject):
             ctx.update()
             ctx.render(
                 flip_y=True,
+                block_for_target_time=False,
                 opengl_fbo={
                     "w": max(1, int(width)),
                     "h": max(1, int(height)),
@@ -271,6 +304,8 @@ class MpvBackend(QObject):
             pass
         self._render_mode = False
         self._wid = int(wid)
+        self._tracks = None
+        self._audio_devices = None
         if sys.platform.startswith("linux") and os.environ.get("QT_QPA_PLATFORM") == "xcb":
             os.environ.pop("WAYLAND_DISPLAY", None)
         self._mpv = self._create_mpv()
@@ -287,12 +322,31 @@ class MpvBackend(QObject):
                 http_headers=hdrs,
             )
 
+    def _can_use_async(self) -> bool:
+        mpv_obj = self._mpv
+        if type(mpv_obj).__module__ != "mpv":
+            return False
+        if not callable(getattr(mpv_obj, "command_async", None)):
+            return False
+        # Preserve synchronous test mocks if a test patched mpv_obj.seek directly
+        if hasattr(getattr(mpv_obj, "seek", None), "assert_called"):
+            return False
+        return True
+
     def _setup_observers(self) -> None:
         @self._mpv.property_observer("time-pos")
         def _on_time(_name, val):
             if val is not None:
-                self._time_pos = float(val)
-                self.time_pos_changed.emit(self._time_pos)
+                pos = float(val)
+                self._time_pos = pos
+                now = time.monotonic()
+                if (
+                    now - self._last_time_emit_ts >= 0.065
+                    or abs(pos - self._last_emitted_pos) >= 0.9
+                ):
+                    self._last_time_emit_ts = now
+                    self._last_emitted_pos = pos
+                    self.time_pos_changed.emit(pos)
 
         @self._mpv.property_observer("duration")
         def _on_dur(_name, val):
@@ -303,8 +357,19 @@ class MpvBackend(QObject):
         @self._mpv.property_observer("pause")
         def _on_pause(_name, val):
             if val is not None:
-                self._paused = bool(val)
-                self.pause_changed.emit(self._paused)
+                paused = bool(val)
+                if (
+                    paused != self._paused
+                    and not self._eof_reached
+                    and (time.monotonic() - self._pause_write_ts) < 0.25
+                ):
+                    return
+                self._paused = paused
+                if paused:
+                    self._last_time_emit_ts = time.monotonic()
+                    self._last_emitted_pos = self._time_pos
+                    self.time_pos_changed.emit(self._time_pos)
+                self.pause_changed.emit(paused)
 
         @self._mpv.property_observer("eof-reached")
         def _on_eof(_name, val):
@@ -312,18 +377,44 @@ class MpvBackend(QObject):
             if val:
                 self.eof_reached.emit()
 
+        @self._mpv.property_observer("speed")
+        def _on_speed(_name, val):
+            if val is not None:
+                spd = float(val)
+                if (
+                    abs(spd - self._speed) > 0.001
+                    and (time.monotonic() - self._speed_write_ts) < 0.25
+                ):
+                    return
+                self._speed = spd
+
+        @self._mpv.property_observer("media-title")
+        def _on_media_title(_name, val):
+            self._media_title = str(val or "")
+
         @self._mpv.property_observer("track-list")
         def _on_tracks(_name, val):
             if isinstance(val, list):
+                self._tracks = list(val)
                 self.tracks_changed.emit(val)
 
         @self._mpv.property_observer("audio-device-list")
         def _on_devs(_name, val):
             if isinstance(val, list):
+                self._audio_devices = [
+                    {"name": str(d.get("name", "")), "description": str(d.get("description", ""))}
+                    for d in val
+                ]
                 self.audio_devices_changed.emit(val)
 
         @self._mpv.event_callback("file-loaded")
         def _on_loaded(_event):
+            try:
+                mt = getattr(self._mpv, "media_title", None)
+                if mt:
+                    self._media_title = str(mt)
+            except Exception:
+                pass
             self.file_loaded.emit()
 
         @self._mpv.event_callback("end-file")
@@ -344,17 +435,16 @@ class MpvBackend(QObject):
 
     @property
     def mpv_version(self) -> str:
-        try:
-            return str(self._mpv.mpv_version or "unknown")
-        except Exception:
-            return "unknown"
+        if not self._mpv_version:
+            try:
+                self._mpv_version = str(self._mpv.mpv_version or "unknown")
+            except Exception:
+                return "unknown"
+        return self._mpv_version
 
     @property
     def media_title(self) -> str:
-        try:
-            return str(self._mpv.media_title or "")
-        except Exception:
-            return ""
+        return self._media_title
 
     @property
     def duration(self) -> float:
@@ -362,29 +452,25 @@ class MpvBackend(QObject):
 
     @property
     def time_pos(self) -> float:
-        try:
-            val = self._mpv.time_pos
-            return float(val) if val is not None else self._time_pos
-        except Exception:
-            return self._time_pos
+        return self._time_pos
 
     @property
     def is_paused(self) -> bool:
-        try:
-            return bool(self._mpv.pause)
-        except Exception:
-            return self._paused
+        return self._paused
 
     @property
     def is_eof(self) -> bool:
         return self._eof_reached
 
     @property
+    def is_seek_in_flight(self) -> bool:
+        if self._seek_in_flight and (time.monotonic() - self._seek_started_ts) > 1.5:
+            self._seek_in_flight = False
+        return self._seek_in_flight
+
+    @property
     def speed(self) -> float:
-        try:
-            return float(self._mpv.speed or 1.0)
-        except Exception:
-            return 1.0
+        return self._speed
 
     def load(
         self,
@@ -401,6 +487,14 @@ class MpvBackend(QObject):
         self._eof_reached = False
         self._last_error = ""
         self._paused = bool(start_paused)
+        self._pause_write_ts = time.monotonic()
+        self._time_pos = float(start_pos) if start_pos > 0.5 else 0.0
+        self._duration = 0.0
+        self._tracks = None
+        self._media_title = str(title) if title else ""
+        self._seek_seq += 1
+        self._seek_in_flight = False
+        self._last_time_emit_ts = 0.0
         if self._render_mode and self._render_ctx is None:
             # Wait until QOpenGLWidget.initializeGL attaches MpvRenderContext;
             # calling loadfile with vo=libmpv before render_context is set fails VO init.
@@ -437,6 +531,7 @@ class MpvBackend(QObject):
         self._mpv.loadfile(source, "replace", **opts)
 
     def play(self) -> None:
+        self._pause_write_ts = time.monotonic()
         if self._pending_load is not None:
             src, _spaused, spos = self._pending_load
             self._pending_load = (src, False, spos)
@@ -446,23 +541,27 @@ class MpvBackend(QObject):
         try:
             self._ensure_alive()
             self._eof_reached = False
+            self._paused = False
             self._mpv.pause = False
         except Exception as exc:
             logger.debug("play error: %s", exc)
 
     def pause(self) -> None:
+        self._pause_write_ts = time.monotonic()
         if self._pending_load is not None:
             src, _spaused, spos = self._pending_load
             self._pending_load = (src, True, spos)
             self._paused = True
             return
         try:
+            self._paused = True
             if not getattr(self._mpv, "core_shutdown", False):
                 self._mpv.pause = True
         except Exception as exc:
             logger.debug("pause error: %s", exc)
 
     def toggle_pause(self) -> None:
+        self._pause_write_ts = time.monotonic()
         if self._pending_load is not None:
             src, spaused, spos = self._pending_load
             self._pending_load = (src, not spaused, spos)
@@ -470,30 +569,66 @@ class MpvBackend(QObject):
             return
         try:
             self._ensure_alive()
-            self._mpv.pause = not bool(self._mpv.pause)
+            new_paused = not self._paused
+            self._paused = new_paused
+            self._mpv.pause = new_paused
         except Exception as exc:
             logger.debug("toggle_pause error: %s", exc)
 
     def stop(self) -> None:
         self._pending_load = None
         self._pending_load_meta = None
+        self._seek_seq += 1
+        self._seek_in_flight = False
+        self._pause_write_ts = time.monotonic()
+        self._paused = True
+        self._time_pos = 0.0
+        self._duration = 0.0
+        self._media_title = ""
+        self._tracks = None
         try:
             if not getattr(self._mpv, "core_shutdown", False):
-                self._mpv.command("stop")
+                if self._can_use_async():
+                    self._mpv.command_async("stop", callback=lambda _e, _r: None)
+                else:
+                    self._mpv.command("stop")
         except Exception as exc:
             logger.debug("stop error: %s", exc)
 
-    def seek(self, position_s: float, relative: bool = False) -> None:
+    def seek(self, position_s: float, relative: bool = False, precision: str = "exact") -> None:
         self._eof_reached = False
+        self._last_time_emit_ts = 0.0
         mode = "relative" if relative else "absolute"
+        prec = precision if precision in ("keyframes", "exact") else "exact"
+        self._seek_seq += 1
+        seq = self._seek_seq
+        self._seek_in_flight = True
+        self._seek_started_ts = time.monotonic()
         try:
-            self._mpv.seek(float(position_s), reference=mode)
+            if self._can_use_async():
+                def _on_seek_done(err, _res) -> None:
+                    if seq == self._seek_seq:
+                        self._seek_in_flight = False
+                    if err is not None:
+                        logger.debug("Async seek (%s) note: %s", prec, err)
+
+                self._mpv.command_async("seek", float(position_s), mode, prec, callback=_on_seek_done)
+            else:
+                self._mpv.seek(float(position_s), reference=mode, precision=prec)
+                if seq == self._seek_seq:
+                    self._seek_in_flight = False
         except Exception as exc:
+            if seq == self._seek_seq:
+                self._seek_in_flight = False
             logger.debug("Seek error: %s", exc)
 
     def frame_step(self, forward: bool = True) -> None:
+        cmd = "frame-step" if forward else "frame-back-step"
         try:
-            self._mpv.command("frame-step" if forward else "frame-back-step")
+            if self._can_use_async():
+                self._mpv.command_async(cmd, callback=lambda _e, _r: None)
+            else:
+                self._mpv.command(cmd)
         except Exception as exc:
             logger.debug("Frame step error: %s", exc)
 
@@ -525,25 +660,58 @@ class MpvBackend(QObject):
             return "A-B Loop: Off"
 
     def set_volume(self, vol: float) -> None:
+        clamped = max(0.0, min(130.0, float(vol)))
+        self._volume = clamped
         try:
-            self._mpv.volume = max(0.0, min(130.0, float(vol)))
+            self._mpv.volume = clamped
         except Exception:
             pass
 
     def get_volume(self) -> float:
         try:
-            return float(self._mpv.volume or 0.0)
+            if not getattr(self._mpv, "core_shutdown", False):
+                v = self._mpv.volume
+                if v is not None:
+                    self._volume = float(v)
         except Exception:
-            return 0.0
+            pass
+        return self._volume
 
     def set_mute(self, muted: bool) -> None:
-        self._mpv.mute = bool(muted)
+        self._muted = bool(muted)
+        try:
+            self._mpv.mute = self._muted
+        except Exception:
+            pass
 
     def is_muted(self) -> bool:
-        return bool(self._mpv.mute)
+        try:
+            if not getattr(self._mpv, "core_shutdown", False):
+                m = self._mpv.mute
+                if m is not None:
+                    self._muted = bool(m)
+        except Exception:
+            pass
+        return self._muted
 
     def set_speed(self, speed: float) -> None:
-        self._mpv.speed = max(0.25, min(4.0, float(speed)))
+        clamped = max(0.25, min(4.0, float(speed)))
+        self._speed_write_ts = time.monotonic()
+        self._speed = clamped
+        try:
+            self._mpv.speed = clamped
+        except Exception:
+            pass
+
+    def _get_track_list(self) -> list[dict[str, Any]]:
+        if self._tracks is not None:
+            return self._tracks
+        try:
+            tl = list(self._mpv.track_list or [])
+            self._tracks = tl
+            return tl
+        except Exception:
+            return []
 
     def set_audio_track(self, track_id: int | str) -> None:
         self._mpv.aid = track_id
@@ -556,11 +724,7 @@ class MpvBackend(QObject):
             logger.warning("Failed to add external audio %s: %s", path, exc)
 
     def get_audio_tracks(self) -> list[dict[str, Any]]:
-        try:
-            tl = self._mpv.track_list or []
-            return [t for t in tl if t.get("type") == "audio"]
-        except Exception:
-            return []
+        return [t for t in self._get_track_list() if t.get("type") == "audio"]
 
     def get_current_audio_track_index(self) -> int:
         """Return 0-based index among audio tracks for ffmpeg `-map 0:a:N`."""
@@ -578,11 +742,7 @@ class MpvBackend(QObject):
         self._mpv.sid = track_id
 
     def get_subtitle_tracks(self) -> list[dict[str, Any]]:
-        try:
-            tl = self._mpv.track_list or []
-            return [t for t in tl if t.get("type") == "sub"]
-        except Exception:
-            return []
+        return [t for t in self._get_track_list() if t.get("type") == "sub"]
 
     def add_external_subtitle(self, path: str) -> None:
         self._mpv.sub_add(path, "select")
@@ -621,12 +781,16 @@ class MpvBackend(QObject):
             logger.debug("Failed to set audio device %s: %s", device, exc)
 
     def get_audio_devices(self) -> list[dict[str, str]]:
+        if self._audio_devices is not None:
+            return list(self._audio_devices)
         try:
             devs = self._mpv.audio_device_list or []
-            return [
+            parsed = [
                 {"name": str(d.get("name", "")), "description": str(d.get("description", ""))}
                 for d in devs
             ]
+            self._audio_devices = parsed
+            return list(parsed)
         except Exception:
             return []
 

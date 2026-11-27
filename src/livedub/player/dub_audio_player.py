@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 from pathlib import Path
+from typing import Any
 
 from PySide6.QtCore import QObject, Signal
 
@@ -18,13 +19,22 @@ class DubAudioPlayer(QObject):
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
-        import mpv
-
         self._lock = threading.Lock()
         self._current_seg_id: int | None = None
         self._is_idle: bool = True
+        self._mpv: Any = None
+        self._desired_volume: int = 100
+        self._desired_muted: bool = False
+        self._desired_device: str = "auto"
 
-        self._mpv = mpv.MPV(
+    def _ensure_mpv(self) -> Any:
+        with self._lock:
+            if self._mpv is not None:
+                return self._mpv
+
+        import mpv
+
+        inst = mpv.MPV(
             video=False,
             vid="no",
             idle="yes",
@@ -33,8 +43,15 @@ class DubAudioPlayer(QObject):
             audio_pitch_correction=True,
             volume_max=150,
         )
+        inst.volume = self._desired_volume
+        inst.mute = self._desired_muted
+        if self._desired_device and self._desired_device != "auto":
+            try:
+                inst.audio_device = self._desired_device
+            except Exception:
+                pass
 
-        @self._mpv.event_callback("end-file")
+        @inst.event_callback("end-file")
         def _on_end_file(event):
             # Only emit finished if a segment was active and wasn't replaced/stopped manually
             with self._lock:
@@ -43,6 +60,16 @@ class DubAudioPlayer(QObject):
                 self._is_idle = True
             if seg_id is not None:
                 self.finished.emit(seg_id)
+
+        with self._lock:
+            if self._mpv is None:
+                self._mpv = inst
+                return self._mpv
+        try:
+            inst.terminate()
+        except Exception:
+            pass
+        return self._mpv
 
     @property
     def is_idle(self) -> bool:
@@ -58,11 +85,13 @@ class DubAudioPlayer(QObject):
         with self._lock:
             self._current_seg_id = seg_id
             self._is_idle = False
+        self._desired_volume = max(0, min(150, int(volume)))
         try:
-            self._mpv.speed = max(0.5, min(2.5, float(tempo)))
-            self._mpv.volume = max(0, min(150, int(volume)))
-            self._mpv.pause = False
-            self._mpv.loadfile(str(path), "replace")
+            inst = self._ensure_mpv()
+            inst.speed = max(0.5, min(2.5, float(tempo)))
+            inst.volume = self._desired_volume
+            inst.pause = False
+            inst.loadfile(str(path), "replace")
         except Exception as exc:
             logger.warning("DubAudioPlayer.play error: %s", exc)
             with self._lock:
@@ -71,12 +100,16 @@ class DubAudioPlayer(QObject):
             self.finished.emit(seg_id)
 
     def pause(self) -> None:
+        if self._mpv is None:
+            return
         try:
             self._mpv.pause = True
         except Exception:
             pass
 
     def resume(self) -> None:
+        if self._mpv is None:
+            return
         try:
             self._mpv.pause = False
         except Exception:
@@ -86,32 +119,47 @@ class DubAudioPlayer(QObject):
         with self._lock:
             self._current_seg_id = None
             self._is_idle = True
+        if self._mpv is None:
+            return
         try:
             self._mpv.command("stop")
         except Exception:
             pass
 
     def set_volume(self, volume: int) -> None:
+        self._desired_volume = max(0, min(150, int(volume)))
+        if self._mpv is None:
+            return
         try:
-            self._mpv.volume = max(0, min(150, int(volume)))
+            self._mpv.volume = self._desired_volume
         except Exception:
             pass
 
     def set_mute(self, muted: bool) -> None:
+        self._desired_muted = bool(muted)
+        if self._mpv is None:
+            return
         try:
-            self._mpv.mute = bool(muted)
+            self._mpv.mute = self._desired_muted
         except Exception:
             pass
 
     def set_device(self, device: str) -> None:
+        self._desired_device = device or "auto"
+        if self._mpv is None:
+            return
         try:
-            self._mpv.audio_device = device or "auto"
+            self._mpv.audio_device = self._desired_device
         except Exception as exc:
             logger.debug("DubAudioPlayer.set_device error: %s", exc)
 
     def shutdown(self) -> None:
         self.stop()
-        try:
-            self._mpv.terminate()
-        except Exception:
-            pass
+        with self._lock:
+            inst = self._mpv
+            self._mpv = None
+        if inst is not None:
+            try:
+                inst.terminate()
+            except Exception:
+                pass

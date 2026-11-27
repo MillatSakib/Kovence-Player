@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 PKG_NAME="kovence-player"
-VERSION="1.0.2"
+VERSION="1.2.0"
 ARCH="amd64"
 BUILD_DIR="dist/deb_build/${PKG_NAME}_${VERSION}_${ARCH}"
 OUT_DEB="dist/${PKG_NAME}_${VERSION}_${ARCH}.deb"

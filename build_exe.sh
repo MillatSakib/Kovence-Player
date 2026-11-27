@@ -31,7 +31,7 @@ cd "$(dirname "$0")"
 
 PKG_NAME="kovence-player"
 APP_NAME="Kovence Player"
-VERSION="1.0.2"
+VERSION="1.2.0"
 ARCH="win64"
 
 PY_VER="3.12.10"

@@ -291,11 +291,23 @@ class ModelDownloadTask(QObject):
 class ModelManager(QObject):
     """Manages local Whisper models: status checks, downloads, deletion, custom folder."""
 
+    _STATUS_CACHE_TTL_S = 5.0
+
     def __init__(self, models_root: Path, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self.models_root = Path(models_root)
         self.models_root.mkdir(parents=True, exist_ok=True)
         self._tasks: dict[str, ModelDownloadTask] = {}
+        self._status_lock = threading.Lock()
+        self._status_cache: dict[tuple[str, str], tuple[float, str]] = {}
+
+    def invalidate_cache(self, model_id: str | None = None) -> None:
+        with self._status_lock:
+            if model_id is None:
+                self._status_cache.clear()
+            else:
+                for k in [k for k in self._status_cache if k[0] == model_id]:
+                    self._status_cache.pop(k, None)
 
     def get_model_dir(self, model_id: str, custom_dir: str = "") -> Path:
         if custom_dir and Path(custom_dir).exists():
@@ -308,6 +320,19 @@ class ModelManager(QObject):
         if task is not None:
             return "paused" if task.is_paused else "downloading"
 
+        cache_key = (model_id, str(custom_dir or ""))
+        now = time.monotonic()
+        with self._status_lock:
+            cached = self._status_cache.get(cache_key)
+            if cached is not None and (now - cached[0]) < self._STATUS_CACHE_TTL_S:
+                return cached[1]
+
+        status = self._compute_status(model_id, custom_dir)
+        with self._status_lock:
+            self._status_cache[cache_key] = (time.monotonic(), status)
+        return status
+
+    def _compute_status(self, model_id: str, custom_dir: str = "") -> str:
         mdir = self.get_model_dir(model_id, custom_dir)
         if not mdir.exists():
             return "not_installed"
@@ -349,6 +374,7 @@ class ModelManager(QObject):
         asr_device: str = "auto",
         asr_compute: str = "auto",
     ) -> ModelDownloadTask:
+        self.invalidate_cache(model_id)
         target_dir = self.models_root / model_id
         task = ModelDownloadTask(
             model_id=model_id,
@@ -359,7 +385,12 @@ class ModelManager(QObject):
             parent=self,
         )
         self._tasks[model_id] = task
-        task.finished.connect(lambda mid, _ok, _msg: self._tasks.pop(mid, None))
+
+        def _on_done(mid: str, _ok: bool, _msg: str) -> None:
+            self._tasks.pop(mid, None)
+            self.invalidate_cache(mid)
+
+        task.finished.connect(_on_done)
         task.start()
         return task
 
@@ -367,6 +398,7 @@ class ModelManager(QObject):
         return self._tasks.get(model_id)
 
     def delete_model(self, model_id: str, custom_dir: str = "") -> None:
+        self.invalidate_cache(model_id)
         task = self._tasks.pop(model_id, None)
         if task is not None:
             task.cancel()

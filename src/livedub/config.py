@@ -469,7 +469,7 @@ def load_config(path: Path) -> AppConfig:
         return validate_and_clamp(AppConfig())
 
 
-def atomic_write_json(path: Path, data: Any) -> None:
+def atomic_write_json(path: Path, data: Any, *, fsync: bool = False) -> None:
     """Write JSON atomically via a temporary file in the same directory + os.replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
@@ -477,7 +477,8 @@ def atomic_write_json(path: Path, data: Any) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2, ensure_ascii=False)
             f.flush()
-            os.fsync(f.fileno())
+            if fsync:
+                os.fsync(f.fileno())
         os.replace(tmp_name, path)
     except Exception:
         try:
@@ -487,10 +488,10 @@ def atomic_write_json(path: Path, data: Any) -> None:
         raise
 
 
-def save_config(cfg: AppConfig, path: Path) -> None:
+def save_config(cfg: AppConfig, path: Path, *, fsync: bool = False) -> None:
     """Validate and atomically save config to disk."""
     validate_and_clamp(cfg)
-    atomic_write_json(path, config_to_dict(cfg))
+    atomic_write_json(path, config_to_dict(cfg), fsync=fsync)
 
 
 def reset_section(cfg: AppConfig, section: str) -> None:

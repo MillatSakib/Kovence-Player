@@ -334,9 +334,19 @@ class ModelManagerWidget(QWidget):
             return
         self.cfg.model.dir = str(p)
         self.lbl_custom.setText(str(p))
+        inv = getattr(self.manager, "invalidate_cache", None)
+        if callable(inv):
+            inv()
         for r in self._rows:
             r.refresh_state()
         self.model_dir_changed.emit(str(p))
+
+    def refresh_for_config(self, cfg: AppConfig) -> None:
+        self.cfg = cfg
+        self.lbl_custom.setText(cfg.model.dir or "Using default model directory")
+        for r in self._rows:
+            r.cfg = cfg
+            r.refresh_state()
 
     def refresh_theme(self) -> None:
         for r in self._rows:

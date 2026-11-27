@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import logging
 import sys
+import time
 from pathlib import Path
 
 from PySide6.QtCore import QByteArray, QCoreApplication, QEvent, QObject, Qt, QTimer, Signal
@@ -66,8 +67,9 @@ from .dialogs import (
 )
 from .model_manager_dialog import ModelManagerDialog, _open_folder_in_os
 from .playlist_panel import PlaylistPanel
+from .seek_bar import format_time
 from .settings_dialog import SettingsDialog
-from .theme import PreventInputScrollFilter, apply_theme, is_dark_theme
+from .theme import apply_theme, is_dark_theme
 from .video_widget import VideoWidget
 
 logger = logging.getLogger(__name__)
@@ -202,6 +204,24 @@ class MainWindow(QMainWindow):
         self._pregenerated_captions: list[tuple[float, float, str, str]] = []
         self._using_pregenerated_opus: bool = False
         self._shortcuts_list: list[QShortcut] = []
+        self._settings_dlg: SettingsDialog | None = None
+        self._fullscreen_filter_installed: bool = False
+
+        # Virtual target playhead & coalesced scrubbing timers
+        self._pending_seek_target: float | None = None
+        self._last_seek_input_ts: float = 0.0
+        self._last_seek_dispatch_ts: float = 0.0
+        self._seek_scrubbing: bool = False
+        self._seek_osd_accum: float = 0.0
+        self._last_osd_sign: int = 0
+        self._seek_preview_timer = QTimer(self)
+        self._seek_preview_timer.setSingleShot(True)
+        self._seek_preview_timer.setInterval(90)
+        self._seek_preview_timer.timeout.connect(self._flush_seek_preview)
+        self._seek_settle_timer = QTimer(self)
+        self._seek_settle_timer.setSingleShot(True)
+        self._seek_settle_timer.setInterval(130)
+        self._seek_settle_timer.timeout.connect(self._settle_pending_seek)
 
         # Fullscreen auto-hide timer
         self._autohide_timer = QTimer(self)
@@ -213,13 +233,6 @@ class MainWindow(QMainWindow):
         self._bind_shortcuts()
         self._restore_geometry()
         self._refresh_theme_widgets()
-        app_inst = QCoreApplication.instance()
-        if app_inst:
-            app_inst.installEventFilter(self)
-            if not getattr(app_inst, "_input_scroll_filter_installed", False):
-                self._wheel_filter = PreventInputScrollFilter(self)
-                app_inst.installEventFilter(self._wheel_filter)
-                app_inst._input_scroll_filter_installed = True
 
         # Pre-load Whisper model in background at app start if dubbing is enabled (§6.2.3)
         if self.cfg.dub.enabled and self.model_manager.is_installed(self.cfg.model.id, self.cfg.model.dir):
@@ -504,10 +517,19 @@ class MainWindow(QMainWindow):
             return
         self.playlist_panel.add_items(expanded, play_first=True)
 
+    def _reset_seek_state(self) -> None:
+        self._seek_preview_timer.stop()
+        self._seek_settle_timer.stop()
+        self._seek_scrubbing = False
+        self._pending_seek_target = None
+        self._seek_osd_accum = 0.0
+        self._last_osd_sign = 0
+
     def _load_media(self, source: str) -> None:
         if self._current_source and self.cfg.player.resume_position:
             self.resume_store.set(self._current_source, self.mpv.time_pos)
 
+        self._reset_seek_state()
         self._load_generation += 1
         token = self._load_generation
         self._resolving_stream = False
@@ -726,6 +748,7 @@ class MainWindow(QMainWindow):
             self.open_sources([dlg.url()])
 
     def action_stop(self) -> None:
+        self._reset_seek_state()
         self._load_generation += 1
         self._resolving_stream = False
         if self._current_source and self.cfg.player.resume_position:
@@ -750,23 +773,116 @@ class MainWindow(QMainWindow):
         if prv:
             self._load_media(prv)
 
-    def seek_to(self, seconds: float) -> None:
-        target = max(0.0, min(self._current_duration or seconds, seconds))
-        self.mpv.seek(target, relative=False)
+    def _notify_dub_seek(self, target: float) -> None:
         if self.sync.is_active:
             inside = self.sync.handle_seek(
                 target,
                 self._current_source,
-                self._current_duration or 3600.0,
+                self._current_duration or self.mpv.duration or 3600.0,
                 self.mpv.get_current_audio_track_index(),
             )
             if not inside:
                 self.video_widget.loading_overlay.show_stage("dub.stage.extract")
 
+    def seek_to(self, seconds: float) -> None:
+        self._reset_seek_state()
+        dur = self._current_duration or self.mpv.duration
+        target = max(0.0, min(dur, seconds) if dur > 0 else seconds)
+        self.mpv.seek(target, relative=False, precision="exact")
+        self._last_seek_dispatch_ts = time.monotonic()
+        self.control_bar.set_position(target)
+        self._notify_dub_seek(target)
+
     def seek_relative(self, delta: float) -> None:
-        self.seek_to(self.mpv.time_pos + delta)
-        sign = "+" if delta > 0 else ""
-        self.video_widget.show_osd(f"⏩ {sign}{delta:.0f}s" if delta > 0 else f"⏪ {delta:.0f}s", 800)
+        if not self._current_source or self._resolving_stream:
+            return
+        delta = float(delta)
+        if delta == 0.0:
+            return
+
+        now = time.monotonic()
+        dt = now - self._last_seek_input_ts
+        self._last_seek_input_ts = now
+
+        if self._pending_seek_target is not None and (
+            self._seek_scrubbing
+            or self._seek_settle_timer.isActive()
+            or self.mpv.is_seek_in_flight
+            or dt < 0.75
+        ):
+            base = self._pending_seek_target
+        else:
+            base = self.mpv.time_pos
+
+        dur = self._current_duration or self.mpv.duration
+        target = max(0.0, base + delta)
+        if dur > 0:
+            target = min(dur, target)
+        self._pending_seek_target = target
+
+        self.control_bar.set_position(target)
+
+        direction = 1 if delta > 0 else -1
+        if dt >= 0.45 or direction != self._last_osd_sign:
+            self._seek_osd_accum = delta
+        else:
+            self._seek_osd_accum += delta
+        self._last_osd_sign = direction
+
+        icon = "⏩" if direction > 0 else "⏪"
+        if dt >= 0.15 and not self._seek_scrubbing and not self.mpv.is_seek_in_flight:
+            if abs(self._seek_osd_accum) > abs(delta) + 0.1:
+                sign = "+" if self._seek_osd_accum > 0 else ""
+                osd_txt = f"{icon} {sign}{self._seek_osd_accum:.0f}s  ({format_time(target)})"
+            else:
+                sign = "+" if delta > 0 else ""
+                osd_txt = f"{icon} {sign}{delta:.0f}s"
+            self.video_widget.show_osd(osd_txt, 800)
+
+            self._seek_preview_timer.stop()
+            self._seek_settle_timer.stop()
+            self.mpv.seek(target, relative=False, precision="exact")
+            self._last_seek_dispatch_ts = now
+            self._notify_dub_seek(target)
+            return
+
+        # Held key / rapid scrubbing: throttle keyframe previews and settle on exact seek
+        self._seek_scrubbing = True
+        sign = "+" if self._seek_osd_accum > 0 else ""
+        self.video_widget.show_osd(
+            f"{icon} {sign}{self._seek_osd_accum:.0f}s  ({format_time(target)})",
+            800,
+        )
+        if not self.mpv.is_seek_in_flight and (now - self._last_seek_dispatch_ts) >= 0.085:
+            self._seek_preview_timer.stop()
+            self.mpv.seek(target, relative=False, precision="keyframes")
+            self._last_seek_dispatch_ts = now
+        elif not self._seek_preview_timer.isActive():
+            self._seek_preview_timer.start()
+
+        self._seek_settle_timer.start()
+
+    def _flush_seek_preview(self) -> None:
+        if not self._seek_scrubbing or self._pending_seek_target is None:
+            return
+        if self.mpv.is_seek_in_flight:
+            self._seek_preview_timer.start()
+            return
+        self.mpv.seek(self._pending_seek_target, relative=False, precision="keyframes")
+        self._last_seek_dispatch_ts = time.monotonic()
+
+    def _settle_pending_seek(self) -> None:
+        self._seek_preview_timer.stop()
+        target = self._pending_seek_target
+        was_scrubbing = self._seek_scrubbing
+        self._seek_scrubbing = False
+        if target is None or not self._current_source:
+            self._pending_seek_target = None
+            return
+        if was_scrubbing or self.mpv.is_seek_in_flight:
+            self.mpv.seek(target, relative=False, precision="exact")
+            self._last_seek_dispatch_ts = time.monotonic()
+            self._notify_dub_seek(target)
 
     def set_volume(self, vol: int) -> None:
         vol = max(0, min(130, int(vol)))
@@ -1047,6 +1163,10 @@ class MainWindow(QMainWindow):
 
             self.menuBar().hide()
             self.status_bar.hide()
+            app_inst = QCoreApplication.instance()
+            if app_inst and not self._fullscreen_filter_installed:
+                app_inst.installEventFilter(self)
+                self._fullscreen_filter_installed = True
             self.showFullScreen()
             self.activateWindow()
             self.control_bar.show()
@@ -1059,6 +1179,10 @@ class MainWindow(QMainWindow):
         if self.isFullScreen():
             self._autohide_timer.stop()
             QToolTip.hideText()
+            app_inst = QCoreApplication.instance()
+            if app_inst and self._fullscreen_filter_installed:
+                app_inst.removeEventFilter(self)
+                self._fullscreen_filter_installed = False
             if getattr(self, "_pre_fullscreen_was_maximized", False):
                 self.setWindowState(
                     (self.windowState() & ~Qt.WindowState.WindowFullScreen)
@@ -1160,19 +1284,26 @@ class MainWindow(QMainWindow):
         dlg.exec()
 
     def open_settings(self, tab: int = 0) -> None:
-        dlg = SettingsDialog(
-            cfg=self.cfg,
-            paths=self.paths,
-            cache=self.cache,
-            model_manager=self.model_manager,
-            tts=self.tts,
-            dub_player=self.dub_player,
-            audio_devices=self.mpv.get_audio_devices(),
-            initial_tab=tab,
-            parent=self,
-        )
-        dlg.settings_applied.connect(self._apply_new_config)
-        dlg.settings_applied.connect(lambda _c: dlg.refresh_theme())
+        dlg = self._settings_dlg
+        if dlg is None or getattr(dlg, "_ui_lang_at_build", None) != self.cfg.ui.language:
+            if dlg is not None:
+                dlg.deleteLater()
+            dlg = SettingsDialog(
+                cfg=self.cfg,
+                paths=self.paths,
+                cache=self.cache,
+                model_manager=self.model_manager,
+                tts=self.tts,
+                dub_player=self.dub_player,
+                audio_devices=self.mpv.get_audio_devices(),
+                initial_tab=tab,
+                parent=self,
+            )
+            dlg.settings_applied.connect(self._apply_new_config)
+            dlg.settings_applied.connect(lambda _c, d=dlg: d.refresh_theme())
+            self._settings_dlg = dlg
+        else:
+            dlg.prepare_open(self.cfg, self.mpv.get_audio_devices(), initial_tab=tab)
         dlg.exec()
 
     def _apply_new_config(self, new_cfg: AppConfig) -> None:
@@ -1228,6 +1359,8 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ Event handlers
     def _on_time_pos(self, pos: float) -> None:
+        if self._seek_scrubbing or self._seek_settle_timer.isActive():
+            return
         self.control_bar.set_position(pos)
         if self._using_pregenerated_opus and self._pregenerated_captions:
             dst, src = "", ""
@@ -1453,6 +1586,11 @@ class MainWindow(QMainWindow):
         super().showEvent(event)
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        self._reset_seek_state()
+        app_inst = QCoreApplication.instance()
+        if app_inst and self._fullscreen_filter_installed:
+            app_inst.removeEventFilter(self)
+            self._fullscreen_filter_installed = False
         if self._current_source and self.cfg.player.resume_position:
             self.resume_store.set(self._current_source, self.mpv.time_pos)
         self.resume_store.flush()

@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QKeySequenceEdit,
@@ -24,6 +25,8 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
+    QSizePolicy,
     QSlider,
     QSpinBox,
     QTableWidget,
@@ -50,7 +53,7 @@ from ..player.dub_audio_player import DubAudioPlayer
 from ..utils.threads import run_in_thread
 from .model_manager_dialog import ModelManagerWidget, _open_folder_in_os
 from .shortcuts import SHORTCUT_LABELS, find_shortcut_conflicts
-from .theme import is_dark_theme
+from .theme import PreventInputScrollFilter, is_dark_theme
 
 
 def _parse_pct_int(s: str) -> int:
@@ -88,17 +91,21 @@ class SettingsDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Settings")
-        self.resize(830, 580)
+        self.resize(840, 640)
         self._hint_labels: list[QLabel] = []
 
         self._orig_cfg = cfg
         self._cfg = copy.deepcopy(cfg)
+        self._ui_lang_at_build = cfg.ui.language
+        self._last_theme_dark = is_dark_theme()
+        self._loading_ui = False
+        self._wheel_filter = PreventInputScrollFilter(self)
         self._paths = paths
         self._cache = cache
         self._model_manager = model_manager
         self._tts = tts
         self._dub_player = dub_player
-        self._audio_devices = audio_devices
+        self._audio_devices = list(audio_devices)
         self._all_voices: list[VoiceInfo] = []
 
         root = QVBoxLayout(self)
@@ -143,7 +150,14 @@ class SettingsDialog(QDialog):
         self._load_voices_async()
 
     def _wrap_tab(self, inner: QWidget, title: str) -> None:
-        self.tabs.addTab(inner, title)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(inner)
+        scroll.viewport().setAutoFillBackground(False)
+        inner.setAutoFillBackground(False)
+        self.tabs.addTab(scroll, title)
 
     # --- 1. General ---
     def _build_general_tab(self) -> None:
@@ -616,19 +630,30 @@ class SettingsDialog(QDialog):
         self.tbl_shortcuts.setColumnWidth(0, 260)
         self._shortcut_edits: dict[str, QKeySequenceEdit] = {}
 
-        for row, (act, _default) in enumerate(DEFAULT_SHORTCUTS.items()):
-            lbl_item = QTableWidgetItem(SHORTCUT_LABELS.get(act, act))
-            lbl_item.setFlags(lbl_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            self.tbl_shortcuts.setItem(row, 0, lbl_item)
-            edit = QKeySequenceEdit()
-            self._shortcut_edits[act] = edit
-            self.tbl_shortcuts.setCellWidget(row, 1, edit)
+        self.tbl_shortcuts.setUpdatesEnabled(False)
+        try:
+            for row, (act, _default) in enumerate(DEFAULT_SHORTCUTS.items()):
+                lbl_item = QTableWidgetItem(SHORTCUT_LABELS.get(act, act))
+                lbl_item.setFlags(lbl_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                self.tbl_shortcuts.setItem(row, 0, lbl_item)
+                edit = QKeySequenceEdit()
+                self._shortcut_edits[act] = edit
+                self.tbl_shortcuts.setCellWidget(row, 1, edit)
+        finally:
+            self.tbl_shortcuts.setUpdatesEnabled(True)
 
         layout.addWidget(self.tbl_shortcuts)
         self._wrap_tab(w, "Shortcuts")
 
     # --- Data binding ---
     def _load_values_to_ui(self) -> None:
+        self._loading_ui = True
+        try:
+            self._apply_cfg_to_widgets()
+        finally:
+            self._loading_ui = False
+
+    def _apply_cfg_to_widgets(self) -> None:
         c = self._cfg
         self.cmb_ui_lang.setCurrentIndex(max(0, self.cmb_ui_lang.findData(c.ui.language)))
         self.cmb_theme.setCurrentIndex(max(0, self.cmb_theme.findData(c.ui.theme)))
@@ -888,6 +913,8 @@ class SettingsDialog(QDialog):
         return self._current_ui_snapshot() != self._baseline_snapshot
 
     def _update_apply_state(self, *_args) -> None:
+        if self._loading_ui:
+            return
         self._btn_apply.setEnabled(self._is_dirty())
 
     def _mark_clean(self) -> None:
@@ -895,25 +922,62 @@ class SettingsDialog(QDialog):
         self._btn_apply.setEnabled(False)
 
     def _connect_dirty_signals(self) -> None:
-        for w in self.tabs.findChildren(QCheckBox):
-            w.toggled.connect(self._update_apply_state)
-        for w in self.tabs.findChildren(QComboBox):
-            w.currentIndexChanged.connect(self._update_apply_state)
-        for w in self.tabs.findChildren(QSpinBox):
-            w.valueChanged.connect(self._update_apply_state)
-        for w in self.tabs.findChildren(QDoubleSpinBox):
-            w.valueChanged.connect(self._update_apply_state)
-        for w in self.tabs.findChildren(QSlider):
-            w.valueChanged.connect(self._update_apply_state)
-        for w in self.tabs.findChildren(QLineEdit):
-            if w is self.ed_preview or w.objectName() == "qt_spinbox_lineedit":
-                continue
-            w.textChanged.connect(self._update_apply_state)
-        for w in self.tabs.findChildren(QPlainTextEdit):
-            w.textChanged.connect(self._update_apply_state)
-        for w in self.tabs.findChildren(QKeySequenceEdit):
-            w.keySequenceChanged.connect(self._update_apply_state)
+        for w in self.tabs.findChildren(QWidget):
+            if isinstance(w, QCheckBox):
+                w.toggled.connect(self._update_apply_state)
+            elif isinstance(w, QComboBox):
+                w.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+                w.installEventFilter(self._wheel_filter)
+                w.currentIndexChanged.connect(self._update_apply_state)
+            elif isinstance(w, (QSpinBox, QDoubleSpinBox)):
+                w.installEventFilter(self._wheel_filter)
+                le = w.lineEdit()
+                if le is not None:
+                    le.installEventFilter(self._wheel_filter)
+                w.valueChanged.connect(self._update_apply_state)
+            elif isinstance(w, QSlider):
+                w.installEventFilter(self._wheel_filter)
+                w.valueChanged.connect(self._update_apply_state)
+            elif isinstance(w, QLineEdit):
+                if w is self.ed_preview or w.objectName() == "qt_spinbox_lineedit":
+                    continue
+                w.textChanged.connect(self._update_apply_state)
+            elif isinstance(w, QPlainTextEdit):
+                w.textChanged.connect(self._update_apply_state)
+            elif isinstance(w, QKeySequenceEdit):
+                w.keySequenceChanged.connect(self._update_apply_state)
         self.model_mgr_widget.model_dir_changed.connect(self._update_apply_state)
+
+    def prepare_open(
+        self,
+        cfg: AppConfig,
+        audio_devices: list[dict[str, str]],
+        initial_tab: int = 0,
+    ) -> None:
+        self._orig_cfg = cfg
+        self._cfg = copy.deepcopy(cfg)
+
+        if audio_devices != self._audio_devices:
+            self._audio_devices = list(audio_devices)
+            self.cmb_audio_dev.blockSignals(True)
+            self.cmb_audio_dev.clear()
+            self.cmb_audio_dev.addItem("Auto (System Default)", "auto")
+            for d in self._audio_devices:
+                if d.get("name") and d["name"] != "auto":
+                    self.cmb_audio_dev.addItem(d.get("description") or d["name"], d["name"])
+            self.cmb_audio_dev.blockSignals(False)
+
+        self.model_mgr_widget.refresh_for_config(self._cfg)
+        if is_dark_theme() != self._last_theme_dark:
+            self.refresh_theme()
+        self._load_values_to_ui()
+        if self._all_voices:
+            self._populate_voice_combo()
+        else:
+            self._load_voices_async()
+        self._refresh_cache_size_label()
+        self._mark_clean()
+        self.tabs.setCurrentIndex(max(0, min(self.tabs.count() - 1, initial_tab)))
 
     def _load_voices_async(self) -> None:
         run_in_thread(
@@ -1013,6 +1077,7 @@ class SettingsDialog(QDialog):
         self._update_apply_state()
 
     def refresh_theme(self) -> None:
+        self._last_theme_dark = is_dark_theme()
         hint_css = f"color: {self._hint_color()}; font-size: 11px;"
         for lbl in self._hint_labels:
             lbl.setStyleSheet(hint_css)

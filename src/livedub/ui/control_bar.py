@@ -19,7 +19,7 @@ from ..constants import SPEED_PRESETS
 from .dub_status_chip import DubStatusChip
 from .icons import make_icon
 from .seek_bar import SeekBar, format_time
-from .theme import is_dark_theme
+from .theme import PreventInputScrollFilter, is_dark_theme
 
 
 class ClickableTimeLabel(QLabel):
@@ -68,12 +68,17 @@ class ControlBar(QWidget):
         self._fullscreen = False
         self._dub_enabled = False
         self._is_dark = is_dark_theme()
+        self._last_elapsed_str = "00:00"
+        self._last_total_str = "00:00"
+        self._last_dub_style_key: tuple[bool, bool] | None = None
+        self._wheel_filter = PreventInputScrollFilter(self)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 6, 16, 10)
         root.setSpacing(6)
 
         self.seek_bar = SeekBar(self)
+        self.seek_bar.installEventFilter(self._wheel_filter)
         self.seek_bar.seek_requested.connect(self.seek_requested.emit)
         root.addWidget(self.seek_bar)
 
@@ -129,6 +134,7 @@ class ControlBar(QWidget):
         self.btn_mute.clicked.connect(self.mute_toggled.emit)
 
         self.vol_slider = QSlider(Qt.Orientation.Horizontal)
+        self.vol_slider.installEventFilter(self._wheel_filter)
         self.vol_slider.setRange(0, 130)
         self.vol_slider.setValue(80)
         self.vol_slider.setFixedSize(96, 24)
@@ -260,8 +266,13 @@ class ControlBar(QWidget):
         self._refresh_play_icon()
 
     def set_dub_enabled(self, enabled: bool) -> None:
-        self._dub_enabled = bool(enabled)
-        if enabled:
+        enabled_b = bool(enabled)
+        self._dub_enabled = enabled_b
+        style_key = (enabled_b, self._is_dark)
+        if style_key == self._last_dub_style_key:
+            return
+        self._last_dub_style_key = style_key
+        if enabled_b:
             self.btn_dub_toggle.setText("Disable Dubbing")
             self.btn_dub_toggle.setToolTip("Disable dubbing to listen to original audio (D)")
             if self._is_dark:
@@ -331,12 +342,18 @@ class ControlBar(QWidget):
         self._refresh_time_labels()
 
     def _refresh_time_labels(self) -> None:
-        self.lbl_elapsed.setText(format_time(self._pos))
+        elapsed_str = format_time(self._pos)
+        if elapsed_str != self._last_elapsed_str:
+            self._last_elapsed_str = elapsed_str
+            self.lbl_elapsed.setText(elapsed_str)
         if self._show_remaining and self._duration > 0:
             rem = max(0.0, self._duration - self._pos)
-            self.lbl_total.setText(f"-{format_time(rem)}")
+            total_str = f"-{format_time(rem)}"
         else:
-            self.lbl_total.setText(format_time(self._duration))
+            total_str = format_time(self._duration)
+        if total_str != self._last_total_str:
+            self._last_total_str = total_str
+            self.lbl_total.setText(total_str)
 
     def _show_speed_menu(self) -> None:
         menu = QMenu(self)

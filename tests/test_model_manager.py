@@ -107,3 +107,31 @@ def test_checksum_failure_cleans_part(tmp_path: Path):
     assert "Checksum mismatch" in results[0][2]
     assert not (target_dir / "model.bin").exists()
     assert not (target_dir / "model.bin.part").exists()
+
+
+def test_model_manager_status_cache_and_invalidation(tmp_path: Path):
+    from livedub.dub.model_manager import ModelManager
+
+    mgr = ModelManager(tmp_path)
+    calls = 0
+    orig_compute = mgr._compute_status
+
+    def _spy(model_id: str, custom_dir: str = "") -> str:
+        nonlocal calls
+        calls += 1
+        return orig_compute(model_id, custom_dir)
+
+    mgr._compute_status = _spy  # type: ignore[method-assign]
+
+    assert mgr.get_status("whisper-small") == "not_installed"
+    assert mgr.get_status("whisper-small") == "not_installed"
+    assert mgr.is_installed("whisper-small") is False
+    assert calls == 1
+
+    mgr.invalidate_cache("whisper-small")
+    assert mgr.get_status("whisper-small") == "not_installed"
+    assert calls == 2
+
+    mgr.delete_model("whisper-small")
+    assert mgr.get_status("whisper-small") == "not_installed"
+    assert calls == 3

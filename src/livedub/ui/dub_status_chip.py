@@ -32,6 +32,9 @@ class DubStatusChip(QPushButton):
         self._tempo = 1.0
         self._lag_s = 0.0
         self._dark = True
+        self._last_style_key: tuple[str, bool, bool] | None = None
+        self._last_text: str = ""
+        self._last_tooltip_key: tuple | None = None
         self.setFixedHeight(30)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.set_state("off")
@@ -52,7 +55,10 @@ class DubStatusChip(QPushButton):
         self._tempo = tempo
         self._lag_s = lag_s
         if self._state == "ready":
-            self.setText(f"● {tr('dub.chip.ready', ahead=format_time(ahead_s))}")
+            txt = f"● {tr('dub.chip.ready', ahead=format_time(ahead_s))}"
+            if txt != self._last_text:
+                self._last_text = txt
+                self.setText(txt)
             self._apply_pill_style()
         self._refresh_tooltip()
 
@@ -60,12 +66,19 @@ class DubStatusChip(QPushButton):
         self._state = state
         self._apply_pill_style()
         if state == "ready":
-            self.setText(f"● {tr('dub.chip.ready', ahead=format_time(self._ahead_s))}")
+            txt = f"● {tr('dub.chip.ready', ahead=format_time(self._ahead_s))}"
         else:
-            self.setText(f"● {tr(f'dub.chip.{state}')}")
+            txt = f"● {tr(f'dub.chip.{state}')}"
+        if txt != self._last_text:
+            self._last_text = txt
+            self.setText(txt)
         self._refresh_tooltip()
 
     def _apply_pill_style(self) -> None:
+        style_key = (self._state, self._ahead_s >= 10.0 if self._state == "ready" else False, self._dark)
+        if style_key == self._last_style_key:
+            return
+        self._last_style_key = style_key
         if self._state == "ready":
             bg, fg, border = (
                 ("#14532d", "#bbf7d0", "#22c55e")
@@ -103,6 +116,10 @@ class DubStatusChip(QPushButton):
         )
 
     def _refresh_tooltip(self) -> None:
+        tip_key = (self._target_lang, self._voice, round(self._tempo, 2), round(self._lag_s, 1))
+        if tip_key == self._last_tooltip_key:
+            return
+        self._last_tooltip_key = tip_key
         lang_name = LANGUAGE_NAMES.get(self._target_lang, self._target_lang)
         self.setToolTip(
             f"Language: {lang_name}\n"

@@ -78,3 +78,29 @@ def test_no_sqlite_fd_leak_across_many_ops(tmp_path: Path):
                 pass
         assert len(db_fds) <= 3
     cm.close()
+
+
+def test_cache_size_uses_sqlite_index_without_dir_walk(tmp_path: Path, monkeypatch):
+    cm = CacheManager(tmp_path, max_gb=1.0)
+    db_only_size = cm.get_cache_size_bytes()
+    assert db_only_size == cm._db_path.stat().st_size
+
+    p1 = cm.tts_clip_path("clip1")
+    p2 = cm.tts_clip_path("clip2")
+    p1.write_bytes(b"x" * 600)
+    p2.write_bytes(b"y" * 900)
+    cm.put_tts_clip("clip1", p1, 1.0)
+    cm.put_tts_clip("clip2", p2, 1.0)
+
+    expected = cm._db_path.stat().st_size + 1500
+    # Guard against accidental O(N) directory scans in get_cache_size_bytes
+    monkeypatch.setattr(
+        Path,
+        "iterdir",
+        lambda self: (_ for _ in ()).throw(AssertionError("get_cache_size_bytes must not walk tts_dir")),
+    )
+    assert cm.get_cache_size_bytes() == expected
+
+    cm.clear_all()
+    assert cm.get_cache_size_bytes() == cm._db_path.stat().st_size
+    cm.close()

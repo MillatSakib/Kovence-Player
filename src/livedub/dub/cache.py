@@ -246,10 +246,10 @@ class CacheManager:
         total = 0
         if self._db_path.exists():
             total += self._db_path.stat().st_size
-        if self.tts_dir.exists():
-            for p in self.tts_dir.iterdir():
-                if p.is_file():
-                    total += p.stat().st_size
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT COALESCE(SUM(size_bytes), 0) FROM tts_index").fetchone()
+            if row and row[0]:
+                total += int(row[0])
         return total
 
     def evict_if_needed(self) -> None:

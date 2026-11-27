@@ -53,6 +53,7 @@ class GLVideoSurface(QOpenGLWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self._backend: MpvBackend | None = None
         self._bound_context: QOpenGLContext | None = None
+        self._redraw_queued: bool = False
         self.frameSwapped.connect(self._on_frame_swapped)
 
     def bind_mpv(self, backend: MpvBackend) -> None:
@@ -95,12 +96,15 @@ class GLVideoSurface(QOpenGLWidget):
             return int(addr) if addr else 0
 
         def _on_mpv_update() -> None:
+            if self._redraw_queued or self._backend is None:
+                return
+            self._redraw_queued = True
             try:
                 QMetaObject.invokeMethod(
                     self, "_schedule_redraw", Qt.ConnectionType.QueuedConnection
                 )
             except RuntimeError:
-                pass
+                self._redraw_queued = False
 
         ok = self._backend.attach_render_context(
             get_proc_address=_get_proc,
@@ -112,6 +116,7 @@ class GLVideoSurface(QOpenGLWidget):
 
     @Slot()
     def _schedule_redraw(self) -> None:
+        self._redraw_queued = False
         self.update()
 
     @Slot()
@@ -153,6 +158,7 @@ class GLVideoSurface(QOpenGLWidget):
     def shutdown(self) -> None:
         backend = self._backend
         self._backend = None
+        self._redraw_queued = False
         if backend is not None and self.isValid():
             try:
                 self.makeCurrent()
@@ -227,6 +233,8 @@ class VideoWidget(QWidget):
         self._toast_timer = QTimer(self)
         self._toast_timer.setSingleShot(True)
         self._toast_timer.timeout.connect(self.toast_label.hide)
+        self._last_caption_text: str | None = None
+        self._last_osd_text: str = ""
 
         # Minimal center OSD badge (for fullscreen volume / seek / speed / replay)
         self.osd_label = QLabel(self)
@@ -339,8 +347,7 @@ class VideoWidget(QWidget):
         if not text:
             return
         self.toast_label.setText(text)
-        self.toast_label.adjustSize()
-        self._position_overlays()
+        self._position_toast()
         self.toast_label.show()
         self.toast_label.raise_()
         self._toast_timer.start(duration_ms)
@@ -348,20 +355,27 @@ class VideoWidget(QWidget):
     def show_osd(self, text: str, duration_ms: int = 800) -> None:
         if not text:
             return
-        self.osd_label.setText(text)
-        self.osd_label.adjustSize()
-        self._position_overlays()
-        self.osd_label.show()
-        self.osd_label.raise_()
+        if text != self._last_osd_text or not self.osd_label.isVisible():
+            self._last_osd_text = text
+            self.osd_label.setText(text)
+            self._position_osd()
+            self.osd_label.show()
+            self.osd_label.raise_()
         self._osd_timer.start(duration_ms)
 
     def set_caption(self, dst_text: str, src_text: str = "") -> None:
         parts = [p for p in (dst_text.strip(), src_text.strip()) if p]
         if not parts:
-            self.caption_label.hide()
+            if self.caption_label.isVisible():
+                self.caption_label.hide()
+            self._last_caption_text = ""
             return
-        self.caption_label.setText("\n".join(parts))
-        self._position_overlays()
+        joined = "\n".join(parts)
+        if joined == self._last_caption_text and self.caption_label.isVisible():
+            return
+        self._last_caption_text = joined
+        self.caption_label.setText(joined)
+        self._position_caption()
         self.caption_label.show()
         self.caption_label.raise_()
 
@@ -370,16 +384,8 @@ class VideoWidget(QWidget):
         self.video_surface.setGeometry(self.rect())
         self._position_overlays()
 
-    def _position_overlays(self) -> None:
+    def _position_caption(self) -> None:
         w, h = self.width(), self.height()
-        self.idle_widget.setGeometry(0, 0, w, h)
-        # Loading overlay near bottom edge
-        ov_w = min(560, max(280, w - 40))
-        ov_h = 46
-        self.loading_overlay.setGeometry((w - ov_w) // 2, max(10, h - ov_h - 14), ov_w, ov_h)
-        self.loading_overlay.raise_()
-
-        # Caption above bottom (up to 85% of video width, minimal tight padding)
         if self.caption_label.text():
             cap_w = max(280, int(w * 0.85))
             fm = self.caption_label.fontMetrics()
@@ -394,18 +400,30 @@ class VideoWidget(QWidget):
             bottom_margin = 72 if self.loading_overlay.isVisible() else 22
             self.caption_label.move((w - target_w) // 2, max(10, h - target_h - bottom_margin))
 
-        # Toast at top-center
+    def _position_toast(self) -> None:
         if self.toast_label.text():
             self.toast_label.adjustSize()
             tw = self.toast_label.width()
-            self.toast_label.move((w - tw) // 2, 16)
+            self.toast_label.move((self.width() - tw) // 2, 16)
 
-        # Center minimal OSD badge
+    def _position_osd(self) -> None:
         if self.osd_label.text():
             self.osd_label.adjustSize()
             ow = self.osd_label.width()
             oh = self.osd_label.height()
-            self.osd_label.move((w - ow) // 2, (h - oh) // 2)
+            self.osd_label.move((self.width() - ow) // 2, (self.height() - oh) // 2)
+
+    def _position_overlays(self) -> None:
+        w, h = self.width(), self.height()
+        self.idle_widget.setGeometry(0, 0, w, h)
+        # Loading overlay near bottom edge
+        ov_w = min(560, max(280, w - 40))
+        ov_h = 46
+        self.loading_overlay.setGeometry((w - ov_w) // 2, max(10, h - ov_h - 14), ov_w, ov_h)
+        self.loading_overlay.raise_()
+        self._position_caption()
+        self._position_toast()
+        self._position_osd()
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         self.setFocus()

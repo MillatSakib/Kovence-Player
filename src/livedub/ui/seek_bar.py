@@ -34,6 +34,7 @@ class SeekBar(QSlider):
         self._dub_window_start: float = 0.0
         self._dub_ready_until: float = 0.0
         self._dub_active: bool = False
+        self._last_dub_range_key: tuple[bool, float, float] | None = None
         self._dragging: bool = False
         self._hovered: bool = False
         self._dark_override: bool | None = None
@@ -50,13 +51,19 @@ class SeekBar(QSlider):
         if self._dragging or self._duration <= 0.0:
             return
         val = int(max(0.0, min(1.0, pos / self._duration)) * 1000)
+        if val == self.value():
+            return
         self.blockSignals(True)
         self.setValue(val)
         self.blockSignals(False)
         self.update()
 
     def set_dub_ready_range(self, active: bool, start_s: float, ready_until_s: float) -> None:
-        self._dub_active = active
+        key = (bool(active), round(start_s, 2), round(ready_until_s, 2))
+        if key == self._last_dub_range_key:
+            return
+        self._last_dub_range_key = key
+        self._dub_active = bool(active)
         self._dub_window_start = start_s
         self._dub_ready_until = ready_until_s
         self.update()

@@ -178,9 +178,15 @@ QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QListWidget, QTableWidget, QPlai
     color: #e6edf5;
     border: 1px solid #2b3446;
     border-radius: 7px;
-    padding: 5px 9px;
+    padding: 4px 9px;
     selection-background-color: #2563eb;
     selection-color: #ffffff;
+}
+QLineEdit, QComboBox {
+    min-height: 22px;
+}
+QComboBox {
+    padding-right: 26px;
 }
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QPlainTextEdit:focus {
     border-color: #3b82f6;
@@ -492,9 +498,15 @@ QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QListWidget, QTableWidget, QPlai
     color: #0f172a;
     border: 1px solid #cbd5e1;
     border-radius: 7px;
-    padding: 5px 9px;
+    padding: 4px 9px;
     selection-background-color: #2563eb;
     selection-color: #ffffff;
+}
+QLineEdit, QComboBox {
+    min-height: 22px;
+}
+QComboBox {
+    padding-right: 26px;
 }
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QPlainTextEdit:focus {
     border-color: #2563eb;
@@ -750,16 +762,17 @@ class PreventInputScrollFilter(QObject):
     """
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
-        if event.type() == QEvent.Type.Wheel:
-            if isinstance(watched, QComboBox):
-                if watched.view() and watched.view().isVisible():
-                    return False
-                event.ignore()
-                return True
-            if isinstance(watched, (QAbstractSpinBox, QSlider)):
-                event.ignore()
-                return True
-            if isinstance(watched, QWidget) and isinstance(watched.parent(), (QAbstractSpinBox, QComboBox)):
-                event.ignore()
-                return True
-        return super().eventFilter(watched, event)
+        if event.type() != QEvent.Type.Wheel:
+            return False
+        if isinstance(watched, QComboBox):
+            if watched.view() and watched.view().isVisible():
+                return False
+            event.ignore()
+            return True
+        if isinstance(watched, (QAbstractSpinBox, QSlider)):
+            event.ignore()
+            return True
+        if isinstance(watched, QWidget) and isinstance(watched.parent(), (QAbstractSpinBox, QComboBox)):
+            event.ignore()
+            return True
+        return False

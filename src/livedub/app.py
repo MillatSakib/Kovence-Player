@@ -18,7 +18,7 @@ from .logging_setup import setup_logging
 from .paths import AppPaths, migrate_legacy_appdata
 from .ui.dialogs import show_missing_libmpv_dialog
 from .ui.icons import load_app_icon
-from .ui.theme import PreventInputScrollFilter, apply_theme
+from .ui.theme import apply_theme
 from .utils.net import apply_ssl_env_for_windows
 from .utils.win_shell import set_windows_app_user_model_id
 
@@ -85,9 +85,6 @@ def run_app(
         pass
 
     apply_theme(app, cfg.ui.theme, cfg.ui.language)
-    wheel_filter = PreventInputScrollFilter(app)
-    app.installEventFilter(wheel_filter)
-    app._input_scroll_filter_installed = True
 
     # Verify libmpv is loadable before constructing MainWindow
     try:
