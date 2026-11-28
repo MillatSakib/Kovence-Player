@@ -10,6 +10,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from collections import deque
+from dataclasses import dataclass
 from typing import Any
 
 from ..constants import DEFAULT_AI_SYSTEM_PROMPT, LANGUAGE_NAMES
@@ -211,10 +212,36 @@ class LibreTranslateProvider(Translator):
         return out
 
 
+@dataclass(frozen=True)
+class _AIEndpoint:
+    ai_provider: str
+    base_url: str
+    model: str
+    api_key: str
+
+    @property
+    def is_local(self) -> bool:
+        low = self.base_url.lower()
+        return "localhost" in low or "127.0.0.1" in low
+
+    @property
+    def has_credentials(self) -> bool:
+        return bool(
+            self.model.strip()
+            and self.base_url.strip()
+            and (self.api_key.strip() or self.is_local)
+        )
+
+    def cache_id(self, *, is_fallback: bool = False) -> str:
+        prefix = "ai_fallback" if is_fallback else "ai"
+        return f"{prefix}:{self.ai_provider}:{self.model}"
+
+
 class AITranslatorProvider(Translator):
     """
     OpenAI-compatible & Anthropic AI translator with natural spoken-Bangla prompting,
-    sliding 2-response context window, and automatic fallback to GoogleTranslatorProvider.
+    sliding 2-response context window, optional fallback AI model with periodic
+    primary recovery probing, and final automatic fallback to GoogleTranslatorProvider.
     """
 
     name = "ai"
@@ -235,24 +262,71 @@ class AITranslatorProvider(Translator):
         system_prompt: str = DEFAULT_AI_SYSTEM_PROMPT,
         timeout_s: int = 20,
         context_window_size: int = 2,
+        fallback_enabled: bool = False,
+        fallback_ai_provider: str = "ollama_cloud",
+        fallback_base_url: str = "https://ollama.com/v1",
+        fallback_model: str = "",
+        fallback_api_key: str = "",
+        recovery_check_s: int = 45,
     ) -> None:
-        self._ai_provider = ai_provider
-        self._base_url = base_url.strip().rstrip("/")
-        self._model = model.strip()
-        self._api_key = api_key.strip()
+        self._primary = _AIEndpoint(
+            ai_provider=ai_provider,
+            base_url=base_url.strip().rstrip("/"),
+            model=model.strip(),
+            api_key=api_key.strip(),
+        )
+        # Preserve legacy attribute aliases for compatibility
+        self._ai_provider = self._primary.ai_provider
+        self._base_url = self._primary.base_url
+        self._model = self._primary.model
+        self._api_key = self._primary.api_key
+
+        fb_ep = _AIEndpoint(
+            ai_provider=fallback_ai_provider or "ollama_cloud",
+            base_url=(fallback_base_url or "").strip().rstrip("/"),
+            model=(fallback_model or "").strip(),
+            api_key=(fallback_api_key or "").strip(),
+        )
+        self._fallback_ai: _AIEndpoint | None = (
+            fb_ep if (fallback_enabled and fb_ep.has_credentials) else None
+        )
+
         self._system_prompt = system_prompt.strip() or DEFAULT_AI_SYSTEM_PROMPT
         self._prompt_sig = hashlib.sha1(self._system_prompt.encode("utf-8")).hexdigest()[:10]
         self._timeout_s = max(5, int(timeout_s))
+        self._recovery_base_s = max(15.0, float(recovery_check_s))
         self._context_window_size = max(0, int(context_window_size))
         self._context_lock = threading.Lock()
         self._context_window: deque[list[str]] = deque(maxlen=self._context_window_size)
         self._session = create_session(self._timeout_s)
         self._fallback = GoogleTranslatorProvider(timeout_s=self._timeout_s)
         self._cooldown_until: float = 0.0
+        self._primary_failures: int = 0
+        self._fallback_cooldown_until: float = 0.0
+        self._last_active_cache_id: str = self._primary.cache_id(is_fallback=False)
 
     @property
     def provider_cache_id(self) -> str:
-        return f"ai:{self._ai_provider}:{self._model}"
+        return self._primary.cache_id(is_fallback=False)
+
+    @property
+    def active_provider_cache_id(self) -> str:
+        return self._last_active_cache_id
+
+    @property
+    def is_primary_cooled_down(self) -> bool:
+        return time.monotonic() < self._cooldown_until
+
+    @property
+    def fallback_cache_id(self) -> str | None:
+        if self._fallback_ai is None:
+            return None
+        return self._fallback_ai.cache_id(is_fallback=True)
+
+    def _with_context_sig(self, cache_id: str) -> str:
+        base = f"{cache_id}:{self._prompt_sig}"
+        ctx_sig = self.context_cache_key()
+        return f"{base}:ctx={ctx_sig}" if ctx_sig else base
 
     def clear_context(self) -> None:
         """Reset the sliding context window of previous translated responses."""
@@ -282,9 +356,17 @@ class AITranslatorProvider(Translator):
 
     def cache_provider_key(self) -> str:
         """Cache namespace incorporating provider, model, prompt hash, and context window."""
-        base = f"{self.provider_cache_id}:{self._prompt_sig}"
-        ctx_sig = self.context_cache_key()
-        return f"{base}:ctx={ctx_sig}" if ctx_sig else base
+        return self._with_context_sig(self.provider_cache_id)
+
+    def cache_write_provider_key(self) -> str:
+        """Cache namespace matching whichever tier (primary AI, fallback AI, or Google) ran last."""
+        return self._with_context_sig(self._last_active_cache_id)
+
+    def fallback_read_provider_key(self) -> str | None:
+        """Cache namespace for fallback AI lookups while primary AI is in cooldown."""
+        if self._fallback_ai is None:
+            return None
+        return self._with_context_sig(self._fallback_ai.cache_id(is_fallback=True))
 
     def _format_system_prompt(self, src: str, dst: str) -> tuple[str, str, str]:
         src_name = "auto-detected language" if (not src or src == "auto") else LANGUAGE_NAMES.get(src.split("-")[0].lower(), src)
@@ -408,17 +490,25 @@ class AITranslatorProvider(Translator):
         return f"{root.rstrip('/')}/api/chat"
 
     def _call_anthropic(
-        self, sys_prompt: str, user_prompt: str, cancel_token: CancellationToken | None = None
+        self,
+        sys_prompt: str,
+        user_prompt: str,
+        cancel_token: CancellationToken | None = None,
+        *,
+        endpoint: _AIEndpoint | None = None,
+        timeout_override: int | None = None,
     ) -> str:
-        base = self._base_url
+        ep = endpoint or self._primary
+        req_timeout = timeout_override or self._timeout_s
+        base = ep.base_url
         url = base if base.endswith("/messages") else f"{base}/messages"
         headers = {
-            "x-api-key": self._api_key,
+            "x-api-key": ep.api_key,
             "anthropic-version": "2023-06-01",
             "content-type": "application/json",
         }
         payload = {
-            "model": self._model,
+            "model": ep.model,
             "max_tokens": self.MAX_OUTPUT_TOKENS,
             "system": sys_prompt,
             "messages": [{"role": "user", "content": user_prompt}],
@@ -427,7 +517,7 @@ class AITranslatorProvider(Translator):
         for attempt in range(3):
             if cancel_token is not None:
                 cancel_token.raise_if_cancelled()
-            resp = self._session.post(url, headers=headers, json=payload, timeout=self._timeout_s)
+            resp = self._session.post(url, headers=headers, json=payload, timeout=req_timeout)
             if resp.status_code == 429 or (resp.status_code in (500, 502, 503, 504) and attempt == 0):
                 wait_s = 2.0 * (attempt + 1)
                 logger.warning("Anthropic API HTTP %d; backing off for %.1fs...", resp.status_code, wait_s)
@@ -440,14 +530,22 @@ class AITranslatorProvider(Translator):
         raise RuntimeError("Anthropic completions failed after retries (429 Too Many Requests)")
 
     def _call_openai_compat(
-        self, sys_prompt: str, user_prompt: str, cancel_token: CancellationToken | None = None
+        self,
+        sys_prompt: str,
+        user_prompt: str,
+        cancel_token: CancellationToken | None = None,
+        *,
+        endpoint: _AIEndpoint | None = None,
+        timeout_override: int | None = None,
     ) -> str:
-        base = self._base_url
+        ep = endpoint or self._primary
+        req_timeout = timeout_override or self._timeout_s
+        base = ep.base_url
         ollama_native_url = self._local_ollama_chat_url(base)
         url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
         headers = {"Content-Type": "application/json"}
-        if self._api_key:
-            headers["Authorization"] = f"Bearer {self._api_key}"
+        if ep.api_key:
+            headers["Authorization"] = f"Bearer {ep.api_key}"
 
         messages = [
             {"role": "system", "content": sys_prompt},
@@ -461,7 +559,7 @@ class AITranslatorProvider(Translator):
                 self._estimate_input_tokens(sys_prompt, user_prompt) + 2048,
             )
             native_payload: dict[str, Any] = {
-                "model": self._model,
+                "model": ep.model,
                 "messages": messages,
                 "stream": False,
                 "options": {
@@ -473,7 +571,7 @@ class AITranslatorProvider(Translator):
                 if cancel_token is not None:
                     cancel_token.raise_if_cancelled()
                 resp = self._session.post(
-                    ollama_native_url, headers=headers, json=native_payload, timeout=self._timeout_s
+                    ollama_native_url, headers=headers, json=native_payload, timeout=req_timeout
                 )
                 if resp.status_code == 404:
                     break  # Non-Ollama custom server on port 11434 -> fall back to /v1/chat/completions
@@ -492,7 +590,7 @@ class AITranslatorProvider(Translator):
                 raise RuntimeError(f"Empty response from Ollama /api/chat: {data}")
 
         payload: dict = {
-            "model": self._model,
+            "model": ep.model,
             "max_tokens": self.MAX_OUTPUT_TOKENS,
             "messages": messages,
             "temperature": 0.4,
@@ -500,7 +598,7 @@ class AITranslatorProvider(Translator):
         for attempt in range(3):
             if cancel_token is not None:
                 cancel_token.raise_if_cancelled()
-            resp = self._session.post(url, headers=headers, json=payload, timeout=self._timeout_s)
+            resp = self._session.post(url, headers=headers, json=payload, timeout=req_timeout)
             if resp.status_code == 429 or (resp.status_code in (500, 502, 503, 504) and attempt == 0):
                 wait_s = 2.0 * (attempt + 1)
                 logger.warning("AI API HTTP %d; backing off for %.1fs...", resp.status_code, wait_s)
@@ -532,6 +630,96 @@ class AITranslatorProvider(Translator):
             return fn(texts, src, dst, cancel_token=cancel_token)  # type: ignore[call-arg]
         return fn(texts, src, dst)
 
+    def _try_endpoint(
+        self,
+        ep: _AIEndpoint,
+        sys_prompt: str,
+        user_prompt: str,
+        expected_count: int,
+        cancel_token: CancellationToken | None,
+        *,
+        timeout_override: int | None = None,
+    ) -> tuple[list[str] | None, Exception | None, bool]:
+        """Attempt one AI endpoint, returning (translations, error, should_cooldown).
+
+        Transient JSON format slips (`ValueError`) retry once and fail over for
+        this batch without poisoning global cooldown (`should_cooldown=False`).
+        Network/HTTP/timeout errors set `should_cooldown=True`.
+        """
+        last_exc: Exception | None = None
+        should_cooldown = False
+        for ai_try in range(2):
+            if cancel_token is not None:
+                cancel_token.raise_if_cancelled()
+            try:
+                if ep.ai_provider == "anthropic":
+                    if ep is self._primary and timeout_override is None:
+                        raw = self._call_anthropic(sys_prompt, user_prompt, cancel_token=cancel_token)
+                    else:
+                        raw = self._call_anthropic(
+                            sys_prompt,
+                            user_prompt,
+                            cancel_token=cancel_token,
+                            endpoint=ep,
+                            timeout_override=timeout_override,
+                        )
+                else:
+                    if ep is self._primary and timeout_override is None:
+                        raw = self._call_openai_compat(sys_prompt, user_prompt, cancel_token=cancel_token)
+                    else:
+                        raw = self._call_openai_compat(
+                            sys_prompt,
+                            user_prompt,
+                            cancel_token=cancel_token,
+                            endpoint=ep,
+                            timeout_override=timeout_override,
+                        )
+                return self._parse_json_translations(raw, expected_count), None, False
+            except CancelledError:
+                raise
+            except ValueError as exc:
+                last_exc = exc
+                should_cooldown = False
+                if ai_try == 0:
+                    logger.debug("AI (%s) JSON format slip (%s); retrying once.", ep.model, exc)
+                    continue
+            except Exception as exc:
+                last_exc = exc
+                should_cooldown = True
+                break
+        return None, last_exc, should_cooldown
+
+    def _fill_missing_items(
+        self,
+        results: list[str],
+        texts: list[str],
+        src: str,
+        dst: str,
+        cancel_token: CancellationToken | None,
+    ) -> None:
+        missing = [
+            i for i, r in enumerate(results)
+            if not r and not _SOUND_TAG_ONLY_RE.match(texts[i].strip())
+        ]
+        if not missing:
+            return
+        try:
+            fb = self._invoke_fallback(
+                [texts[i] for i in missing], src, dst, cancel_token=cancel_token
+            )
+            for idx, tr in zip(missing, fb):
+                results[idx] = tr
+        except CancelledError:
+            raise
+        except Exception as fb_exc:
+            logger.warning(
+                "Fallback failed for %d partial AI slots (%s); keeping source text for missing slots.",
+                len(missing),
+                fb_exc,
+            )
+            for idx in missing:
+                results[idx] = texts[idx]
+
     def _translate_single_batch(
         self,
         texts: list[str],
@@ -541,75 +729,88 @@ class AITranslatorProvider(Translator):
     ) -> list[str]:
         if cancel_token is not None:
             cancel_token.raise_if_cancelled()
-        if time.monotonic() < self._cooldown_until:
-            fb_results = self._invoke_fallback(texts, src, dst, cancel_token=cancel_token)
-            self.push_context(fb_results)
-            return fb_results
 
         sys_prompt, src_name, dst_name = self._format_system_prompt(src, dst)
         prev_responses = self.get_context_window()
         user_prompt = self._build_user_prompt(texts, src_name, dst_name, prev_responses)
+        now = time.monotonic()
 
-        results: list[str] | None = None
-        last_ai_exc: Exception | None = None
-        # Retry once on transient LLM format/JSON slip (ValueError) before falling back
-        for ai_try in range(2):
-            if cancel_token is not None:
-                cancel_token.raise_if_cancelled()
-            try:
-                if self._ai_provider == "anthropic":
-                    raw = self._call_anthropic(sys_prompt, user_prompt, cancel_token=cancel_token)
-                else:
-                    raw = self._call_openai_compat(sys_prompt, user_prompt, cancel_token=cancel_token)
-                results = self._parse_json_translations(raw, len(texts))
+        # 1. Try Primary AI when credentials exist and primary is not in cooldown
+        if self._primary.has_credentials and now >= self._cooldown_until:
+            is_probe = self._primary_failures > 0 and self._fallback_ai is not None
+            probe_timeout = min(self._timeout_s, 10) if is_probe else None
+            results, last_primary_exc, primary_cooldown = self._try_endpoint(
+                self._primary,
+                sys_prompt,
+                user_prompt,
+                len(texts),
+                cancel_token,
+                timeout_override=probe_timeout,
+            )
+            if results is not None:
+                if self._primary_failures > 0:
+                    logger.info(
+                        "Primary AI (%s) recovered — switched back from fallback.",
+                        self._primary.model,
+                    )
+                self._primary_failures = 0
                 self._cooldown_until = 0.0
-                break
-            except CancelledError:
-                raise
-            except ValueError as exc:
-                last_ai_exc = exc
-                if ai_try == 0:
-                    logger.debug("AI JSON format slip (%s); retrying AI once.", exc)
-                    continue
-            except Exception as exc:
-                last_ai_exc = exc
-                # Cool down unreachable/timed-out AI endpoints briefly so subsequent
-                # chunks don't block 20s each before falling back.
-                self._cooldown_until = time.monotonic() + 45.0
-                break
+                self._last_active_cache_id = self._primary.cache_id(is_fallback=False)
+                self._fill_missing_items(results, texts, src, dst, cancel_token)
+                self.push_context(results)
+                return results
 
-        if results is None:
-            logger.warning("AI translation failed (%s); falling back to Google Translate.", last_ai_exc)
-            fb_results = self._invoke_fallback(texts, src, dst, cancel_token=cancel_token)
-            self.push_context(fb_results)
-            return fb_results
-
-        # Fill any missing slots from partial AI responses OUTSIDE the AI try block so
-        # a Google fallback 429 NEVER poisons AI cooldown or retries the whole AI batch.
-        missing = [
-            i for i, r in enumerate(results)
-            if not r and not _SOUND_TAG_ONLY_RE.match(texts[i].strip())
-        ]
-        if missing:
-            try:
-                fb = self._invoke_fallback(
-                    [texts[i] for i in missing], src, dst, cancel_token=cancel_token
-                )
-                for idx, tr in zip(missing, fb):
-                    results[idx] = tr
-            except CancelledError:
-                raise
-            except Exception as fb_exc:
+            if primary_cooldown:
+                self._primary_failures += 1
+                if self._fallback_ai is not None:
+                    cooldown_s = min(
+                        180.0, self._recovery_base_s * (2 ** min(self._primary_failures - 1, 2))
+                    )
+                else:
+                    cooldown_s = 45.0
+                self._cooldown_until = time.monotonic() + cooldown_s
                 logger.warning(
-                    "Fallback failed for %d partial AI slots (%s); keeping source text for missing slots.",
-                    len(missing),
-                    fb_exc,
+                    "Primary AI (%s) failed (%s); next primary check in %.0fs.",
+                    self._primary.model,
+                    last_primary_exc,
+                    cooldown_s,
                 )
-                for idx in missing:
-                    results[idx] = texts[idx]
+            else:
+                logger.warning(
+                    "Primary AI (%s) format issue (%s); falling back for this batch.",
+                    self._primary.model,
+                    last_primary_exc,
+                )
 
-        self.push_context(results)
-        return results
+        # 2. Try Optional Fallback AI Model (same prompt + sliding context window)
+        if self._fallback_ai is not None and time.monotonic() >= self._fallback_cooldown_until:
+            fb_results, fb_err, fb_cooldown = self._try_endpoint(
+                self._fallback_ai,
+                sys_prompt,
+                user_prompt,
+                len(texts),
+                cancel_token,
+            )
+            if fb_results is not None:
+                self._fallback_cooldown_until = 0.0
+                self._last_active_cache_id = self._fallback_ai.cache_id(is_fallback=True)
+                self._fill_missing_items(fb_results, texts, src, dst, cancel_token)
+                self.push_context(fb_results)
+                return fb_results
+
+            if fb_cooldown:
+                self._fallback_cooldown_until = time.monotonic() + 45.0
+            logger.warning(
+                "Fallback AI (%s) failed (%s); falling back to Google Translate.",
+                self._fallback_ai.model,
+                fb_err,
+            )
+
+        # 3. Final automatic fallback to Google Translate
+        fb_results = self._invoke_fallback(texts, src, dst, cancel_token=cancel_token)
+        self._last_active_cache_id = "google"
+        self.push_context(fb_results)
+        return fb_results
 
     def translate(
         self,
@@ -622,9 +823,10 @@ class AITranslatorProvider(Translator):
             return []
         if cancel_token is not None:
             cancel_token.raise_if_cancelled()
-        # Automatic fallback to Google Translate when API key is not configured
-        if not self._api_key and "localhost" not in self._base_url and "127.0.0.1" not in self._base_url:
+        # If neither primary nor fallback AI has credentials, jump straight to Google Translate
+        if not self._primary.has_credentials and self._fallback_ai is None:
             logger.info("AI API key is empty; falling back to Google Translate.")
+            self._last_active_cache_id = "google"
             return self._invoke_fallback(texts, src, dst, cancel_token=cancel_token)
 
         # Batch in chunks of CHUNK_SIZE full sentences so each request updates the sliding window
@@ -650,6 +852,12 @@ def build_translator(
     ai_model: str = "gemma4:31b-cloud",
     ai_api_key: str = "",
     ai_system_prompt: str = DEFAULT_AI_SYSTEM_PROMPT,
+    ai_fallback_enabled: bool = False,
+    ai_fallback_provider: str = "ollama_cloud",
+    ai_fallback_base_url: str = "https://ollama.com/v1",
+    ai_fallback_model: str = "",
+    ai_fallback_api_key: str = "",
+    ai_recovery_check_seconds: int = 45,
 ) -> Translator:
     if provider == "ai":
         return AITranslatorProvider(
@@ -659,6 +867,12 @@ def build_translator(
             api_key=ai_api_key,
             system_prompt=ai_system_prompt,
             timeout_s=timeout_s,
+            fallback_enabled=ai_fallback_enabled,
+            fallback_ai_provider=ai_fallback_provider,
+            fallback_base_url=ai_fallback_base_url,
+            fallback_model=ai_fallback_model,
+            fallback_api_key=ai_fallback_api_key,
+            recovery_check_s=ai_recovery_check_seconds,
         )
     if provider == "mymemory":
         return MyMemoryTranslatorProvider()
@@ -678,6 +892,10 @@ class CachedTranslator:
     @property
     def provider_name(self) -> str:
         return getattr(self._provider, "provider_cache_id", self._provider.name)
+
+    @property
+    def active_provider_name(self) -> str:
+        return getattr(self._provider, "active_provider_cache_id", self.provider_name)
 
     def translate_batch(
         self,
@@ -725,12 +943,26 @@ class CachedTranslator:
         missing_indices: list[int] = []
         missing_texts: list[str] = []
 
+        alt_read_prov = (
+            self._provider.fallback_read_provider_key()
+            if (
+                getattr(self._provider, "is_primary_cooled_down", False)
+                and hasattr(self._provider, "fallback_read_provider_key")
+            )
+            else None
+        )
+        hit_alt = False
+
         for i, txt in enumerate(texts):
             if not txt.strip():
                 results[i] = ""
                 continue
             if self._cache is not None:
                 cached = self._cache.get_translation(txt, src, dst, cache_provider)
+                if cached is None and alt_read_prov:
+                    cached = self._cache.get_translation(txt, src, dst, alt_read_prov)
+                    if cached is not None:
+                        hit_alt = True
                 if cached is not None:
                     results[i] = cached
                     continue
@@ -741,11 +973,22 @@ class CachedTranslator:
             translated = self._translate_with_retries(
                 missing_texts, src, dst, cancel_token=cancel_token
             )
+            active_id = self.active_provider_name
+            if active_id == self.provider_name:
+                write_provider = cache_provider
+            elif cache_provider.startswith(self.provider_name):
+                write_provider = active_id + cache_provider[len(self.provider_name) :]
+            else:
+                write_provider = active_id
             for idx, orig, tr_txt in zip(missing_indices, missing_texts, translated):
                 results[idx] = tr_txt
                 if self._cache is not None and tr_txt:
-                    self._cache.put_translation(orig, src, dst, cache_provider, tr_txt)
+                    self._cache.put_translation(orig, src, dst, write_provider, tr_txt)
         elif hasattr(self._provider, "push_context"):
+            if hit_alt and getattr(self._provider, "fallback_cache_id", None):
+                self._provider._last_active_cache_id = self._provider.fallback_cache_id  # type: ignore[attr-defined]
+            else:
+                self._provider._last_active_cache_id = self.provider_name  # type: ignore[attr-defined]
             cached_non_empty = [r for r in results if r and r.strip()]
             if cached_non_empty:
                 self._provider.push_context(cached_non_empty)  # type: ignore[attr-defined]

@@ -1689,7 +1689,13 @@ class MainWindow(QMainWindow):
             "mymemory": "MyMemory",
             "libretranslate": "LibreTranslate",
         }
-        if provider_id.startswith("ai:"):
+        if provider_id.startswith("ai_fallback:"):
+            parts = provider_id.split(":", 2)
+            model = parts[2] if len(parts) > 2 else "Fallback AI"
+            label = f"Fallback ({model})"
+            self._translate_badge.setText(f"Translation: {label}")
+            self._apply_badge_style(self._translate_badge, "mithi")
+        elif provider_id.startswith("ai:"):
             # e.g. "ai:openai:gpt-4o-mini" → "AI (gpt-4o-mini)"
             parts = provider_id.split(":", 2)
             model = parts[2] if len(parts) > 2 else "AI"

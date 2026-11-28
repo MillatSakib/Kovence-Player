@@ -1905,6 +1905,69 @@ def test_mainwindow_fast_close_and_async_audio_devices_update(qapp, tmp_path: Pa
         dlg.close()
 
 
+def test_settings_translate_fallback_controls_and_badge(qapp, tmp_path: Path):
+    from unittest.mock import patch
+    from livedub.ui.main_window import MainWindow
+
+    cfg = AppConfig()
+    paths = AppPaths(config_override=tmp_path / "cfg_tr_fallback.json")
+    win = MainWindow(cfg=cfg, paths=paths, no_dub_cli=True)
+    try:
+        # Status badge reflects primary vs fallback vs Google cleanly
+        win._on_translation_provider_changed("ai:ollama_cloud:gemma4:31b-cloud")
+        assert "AI (gemma4:31b-cloud)" in win._translate_badge.text()
+
+        win._on_translation_provider_changed("ai_fallback:groq:llama-3.3-70b-versatile")
+        assert "Fallback (llama-3.3-70b-versatile)" in win._translate_badge.text()
+
+        win._on_translation_provider_changed("google")
+        assert "Google Translate" in win._translate_badge.text()
+
+        with patch("livedub.ui.settings_dialog.run_in_thread"):
+            dlg = SettingsDialog(
+                cfg=cfg,
+                paths=paths,
+                cache=win.cache,
+                model_manager=win.model_manager,
+                tts=win.tts,
+                dub_player=win.dub_player,
+                audio_devices=[],
+                initial_tab=6,
+            )
+        try:
+            assert dlg.chk_ai_fallback_enabled.isChecked() is False
+            assert dlg.ed_ai_fallback_model.isEnabled() is False
+            assert dlg.spn_ai_recovery_s.value() == 45
+            assert dlg._btn_apply.isEnabled() is False
+
+            applied: list[AppConfig] = []
+            dlg.settings_applied.connect(applied.append)
+
+            dlg.chk_ai_fallback_enabled.setChecked(True)
+            assert dlg.ed_ai_fallback_model.isEnabled() is True
+            idx_groq = dlg.cmb_ai_fallback_preset.findData("groq")
+            dlg.cmb_ai_fallback_preset.setCurrentIndex(idx_groq)
+            dlg.ed_ai_fallback_api_key.setText("groq-fb-secret")
+            dlg.spn_ai_recovery_s.setValue(60)
+            assert dlg._btn_apply.isEnabled() is True
+
+            dlg._on_apply()
+            assert len(applied) == 1
+            tcfg = applied[0].translate
+            assert tcfg.ai_fallback_enabled is True
+            assert tcfg.ai_fallback_provider == "groq"
+            assert "groq.com" in tcfg.ai_fallback_base_url
+            assert tcfg.ai_fallback_model == "llama-3.3-70b-versatile"
+            assert tcfg.ai_fallback_api_key == "groq-fb-secret"
+            assert tcfg.ai_recovery_check_seconds == 60
+            assert dlg._btn_apply.isEnabled() is False
+        finally:
+            dlg.close()
+    finally:
+        win.close()
+
+
+
 
 
 

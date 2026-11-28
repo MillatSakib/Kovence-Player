@@ -561,6 +561,43 @@ class SettingsDialog(QDialog):
         self.spn_tr_retries = QSpinBox()
         self.spn_tr_retries.setRange(0, 10)
 
+        # Optional Fallback AI Group
+        grp_fallback = QGroupBox("Fallback AI Model (Optional)")
+        fb_form = QFormLayout(grp_fallback)
+        self.chk_ai_fallback_enabled = QCheckBox("Use fallback AI model when primary AI fails")
+        self.chk_ai_fallback_enabled.toggled.connect(lambda _: self._update_fallback_ui_state())
+
+        self.cmb_ai_fallback_preset = QComboBox()
+        for pid, pname, _url, _model in AI_PROVIDER_PRESETS:
+            self.cmb_ai_fallback_preset.addItem(pname, pid)
+        self.cmb_ai_fallback_preset.currentIndexChanged.connect(self._on_ai_fallback_preset_changed)
+
+        self.ed_ai_fallback_base_url = QLineEdit()
+        self.ed_ai_fallback_base_url.setPlaceholderText("https://ollama.com/v1")
+        self.ed_ai_fallback_model = QLineEdit()
+        self.ed_ai_fallback_model.setPlaceholderText("Leave empty to skip fallback AI and go to Google Translate")
+        self.ed_ai_fallback_api_key = QLineEdit()
+        self.ed_ai_fallback_api_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ed_ai_fallback_api_key.setPlaceholderText("Enter fallback API key (optional for local Ollama)")
+
+        self.spn_ai_recovery_s = QSpinBox()
+        self.spn_ai_recovery_s.setRange(15, 300)
+        self.spn_ai_recovery_s.setSingleStep(15)
+        self.spn_ai_recovery_s.setSuffix(" s")
+
+        self.lbl_ai_fallback_note = self._make_hint_label(
+            "When primary AI fails, dubbing switches to this model first and only falls back to Google Translate "
+            "if this model also fails. Periodically probes the primary model to auto-switch back once healthy."
+        )
+
+        fb_form.addRow("", self.chk_ai_fallback_enabled)
+        fb_form.addRow("Fallback AI Provider:", self.cmb_ai_fallback_preset)
+        fb_form.addRow("Fallback Base URL:", self.ed_ai_fallback_base_url)
+        fb_form.addRow("Fallback Model:", self.ed_ai_fallback_model)
+        fb_form.addRow("Fallback API Key:", self.ed_ai_fallback_api_key)
+        fb_form.addRow("Primary Recovery Check:", self.spn_ai_recovery_s)
+        fb_form.addRow("", self.lbl_ai_fallback_note)
+
         form.addRow("Default Translation Mechanism:", self.cmb_tr_provider)
         form.addRow("AI Provider:", self.cmb_ai_preset)
         form.addRow("Base URL:", self.ed_ai_base_url)
@@ -568,19 +605,40 @@ class SettingsDialog(QDialog):
         form.addRow("API Key:", self.ed_ai_key)
         form.addRow("System Prompt:", self.ed_ai_prompt)
         form.addRow("", self.lbl_ai_note)
+        form.addRow(grp_fallback)
         form.addRow("LibreTranslate URL:", self.ed_lt_url)
         form.addRow("LibreTranslate API Key:", self.ed_lt_key)
         form.addRow("Timeout:", self.spn_tr_timeout)
         form.addRow("Retries:", self.spn_tr_retries)
         self._wrap_tab(w, "Translation")
 
-    def _on_ai_preset_changed(self) -> None:
-        pid = self.cmb_ai_preset.currentData()
+    @staticmethod
+    def _fill_ai_preset_fields(preset_combo: QComboBox, url_edit: QLineEdit, model_edit: QLineEdit) -> None:
+        pid = preset_combo.currentData()
         for p_id, _pname, url, model in AI_PROVIDER_PRESETS:
             if p_id == pid:
-                self.ed_ai_base_url.setText(url)
-                self.ed_ai_model.setText(model)
+                url_edit.setText(url)
+                model_edit.setText(model)
                 break
+
+    def _on_ai_preset_changed(self) -> None:
+        self._fill_ai_preset_fields(self.cmb_ai_preset, self.ed_ai_base_url, self.ed_ai_model)
+
+    def _on_ai_fallback_preset_changed(self) -> None:
+        self._fill_ai_preset_fields(
+            self.cmb_ai_fallback_preset, self.ed_ai_fallback_base_url, self.ed_ai_fallback_model
+        )
+
+    def _update_fallback_ui_state(self) -> None:
+        enabled = self.chk_ai_fallback_enabled.isChecked()
+        for w in (
+            self.cmb_ai_fallback_preset,
+            self.ed_ai_fallback_base_url,
+            self.ed_ai_fallback_model,
+            self.ed_ai_fallback_api_key,
+            self.spn_ai_recovery_s,
+        ):
+            w.setEnabled(enabled)
 
     def _update_translation_options_state(self) -> None:
         has_ai_key = bool(self.ed_ai_key.text().strip())
@@ -742,11 +800,22 @@ class SettingsDialog(QDialog):
         self.ed_ai_model.setText(c.translate.ai_model)
         self.ed_ai_key.setText(c.translate.ai_api_key)
         self.ed_ai_prompt.setPlainText(c.translate.ai_system_prompt)
+        self.chk_ai_fallback_enabled.setChecked(c.translate.ai_fallback_enabled)
+        self.cmb_ai_fallback_preset.blockSignals(True)
+        self.cmb_ai_fallback_preset.setCurrentIndex(
+            max(0, self.cmb_ai_fallback_preset.findData(c.translate.ai_fallback_provider))
+        )
+        self.cmb_ai_fallback_preset.blockSignals(False)
+        self.ed_ai_fallback_base_url.setText(c.translate.ai_fallback_base_url)
+        self.ed_ai_fallback_model.setText(c.translate.ai_fallback_model)
+        self.ed_ai_fallback_api_key.setText(c.translate.ai_fallback_api_key)
+        self.spn_ai_recovery_s.setValue(c.translate.ai_recovery_check_seconds)
         self.ed_lt_url.setText(c.translate.libretranslate_url)
         self.ed_lt_key.setText(c.translate.libretranslate_key)
         self.spn_tr_timeout.setValue(c.translate.timeout_s)
         self.spn_tr_retries.setValue(c.translate.retries)
 
+        self._update_fallback_ui_state()
         self._update_translation_options_state()
         target_prov = c.translate.provider
         if target_prov == "ai" and not c.translate.ai_api_key.strip():
@@ -833,6 +902,12 @@ class SettingsDialog(QDialog):
         c.translate.ai_model = self.ed_ai_model.text().strip()
         c.translate.ai_api_key = self.ed_ai_key.text().strip()
         c.translate.ai_system_prompt = self.ed_ai_prompt.toPlainText().strip() or DEFAULT_AI_SYSTEM_PROMPT
+        c.translate.ai_fallback_enabled = self.chk_ai_fallback_enabled.isChecked()
+        c.translate.ai_fallback_provider = self.cmb_ai_fallback_preset.currentData() or "ollama_cloud"
+        c.translate.ai_fallback_base_url = self.ed_ai_fallback_base_url.text().strip()
+        c.translate.ai_fallback_model = self.ed_ai_fallback_model.text().strip()
+        c.translate.ai_fallback_api_key = self.ed_ai_fallback_api_key.text().strip()
+        c.translate.ai_recovery_check_seconds = self.spn_ai_recovery_s.value()
         c.translate.libretranslate_url = self.ed_lt_url.text().strip()
         c.translate.libretranslate_key = self.ed_lt_key.text().strip()
         c.translate.timeout_s = self.spn_tr_timeout.value()
@@ -923,6 +998,12 @@ class SettingsDialog(QDialog):
             self.ed_ai_model.text().strip(),
             self.ed_ai_key.text().strip(),
             self.ed_ai_prompt.toPlainText().strip() or DEFAULT_AI_SYSTEM_PROMPT,
+            self.chk_ai_fallback_enabled.isChecked(),
+            self.cmb_ai_fallback_preset.currentData() or "ollama_cloud",
+            self.ed_ai_fallback_base_url.text().strip(),
+            self.ed_ai_fallback_model.text().strip(),
+            self.ed_ai_fallback_api_key.text().strip(),
+            self.spn_ai_recovery_s.value(),
             self.ed_lt_url.text().strip(),
             self.ed_lt_key.text().strip(),
             self.spn_tr_timeout.value(),

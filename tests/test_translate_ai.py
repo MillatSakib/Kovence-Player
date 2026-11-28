@@ -1175,5 +1175,123 @@ def test_edge_tts_shutdown_and_timeline_bisect_performance(tmp_path):
     assert len(tl.registry.get_ready_from(1990.0)) == 3
 
 
+def test_ai_fallback_model_chain_recovery_and_google_last_resort(tmp_path: Path, monkeypatch):
+    from livedub.dub import translate as tr_mod
+
+    fake_now = [100.0]
+    monkeypatch.setattr(tr_mod.time, "monotonic", lambda: fake_now[0])
+
+    # 1. Optional fallback disabled -> primary failure goes directly to Google Translate
+    no_fb = AITranslatorProvider(
+        ai_provider="openai",
+        base_url="https://primary.invalid/v1",
+        model="gpt-4o-mini",
+        api_key="p-key",
+        fallback_enabled=False,
+        fallback_model="llama-3.3-70b-versatile",
+        fallback_api_key="f-key",
+    )
+    with (
+        patch.object(no_fb._session, "post", side_effect=RuntimeError("primary down")),
+        patch.object(no_fb._fallback, "translate", return_value=["গুগল অনুবাদ।"]) as mock_google,
+    ):
+        out = no_fb.translate(["Line 1"], "en", "bn")
+        assert out == ["গুগল অনুবাদ।"]
+        assert no_fb.active_provider_cache_id == "google"
+        mock_google.assert_called_once()
+
+    # 2. Fallback enabled -> primary fail switches to fallback AI, shares context, probes primary periodically & recovers
+    fake_now[0] = 200.0
+    prov = AITranslatorProvider(
+        ai_provider="ollama_cloud",
+        base_url="https://primary.example/v1",
+        model="primary-model",
+        api_key="p-key",
+        fallback_enabled=True,
+        fallback_ai_provider="groq",
+        fallback_base_url="https://fallback.example/v1",
+        fallback_model="fallback-model",
+        fallback_api_key="f-key",
+        recovery_check_s=30,
+    )
+    primary_ok = [False]
+    fallback_ok = [True]
+    calls: list[tuple[str, str]] = []
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        model_name = json["model"]
+        user_msg = json["messages"][1]["content"]
+        calls.append((model_name, user_msg))
+        if model_name == "primary-model":
+            if not primary_ok[0]:
+                raise RuntimeError("primary 503")
+            return _make_openai_resp(["প্রাইমারি ফিরে এসেছে।"])
+        if not fallback_ok[0]:
+            raise RuntimeError("fallback 429")
+        return _make_openai_resp(["ফলব্যাক অনুবাদ।"])
+
+    cache = CacheManager(tmp_path, max_gb=0.5)
+    try:
+        ct = CachedTranslator(prov, cache, retries=0)
+        with (
+            patch.object(prov._session, "post", side_effect=fake_post),
+            patch.object(prov._fallback, "translate", return_value=["গুগল শেষ ভরসা।"]) as mock_last_google,
+        ):
+            # Batch 1 (t=200s): primary fails -> switches smoothly to fallback AI without calling Google
+            r1 = ct.translate_batch(["Primary fails now."], "en", "bn")
+            assert r1 == ["ফলব্যাক অনুবাদ।"]
+            assert ct.active_provider_name == "ai_fallback:groq:fallback-model"
+            assert [m for m, _ in calls] == ["primary-model", "fallback-model"]
+            mock_last_google.assert_not_called()
+            # Must NOT pollute primary's cache key with fallback translation
+            assert cache.get_translation("Primary fails now.", "en", "bn", prov.cache_provider_key()) is None
+
+            # Batch 2 (t=210s, inside 30s cooldown): skips dead primary immediately -> uses fallback AI directly
+            calls.clear()
+            fake_now[0] = 210.0
+            r2 = ct.translate_batch(["Fast fallback path."], "en", "bn")
+            assert r2 == ["ফলব্যাক অনুবাদ।"]
+            assert [m for m, _ in calls] == ["fallback-model"]
+
+            # Batch 3 (t=235s >= cooldown): probes primary; still down -> fallback serves seamlessly & backs off to 60s
+            calls.clear()
+            fake_now[0] = 235.0
+            r3 = ct.translate_batch(["Probe while down."], "en", "bn")
+            assert r3 == ["ফলব্যাক অনুবাদ।"]
+            assert [m for m, _ in calls] == ["primary-model", "fallback-model"]
+            assert prov._cooldown_until == 235.0 + 60.0
+
+            # Batch 4 (t=260s < 295s): primary back up, still waiting backed-off check -> fallback works
+            calls.clear()
+            fake_now[0] = 260.0
+            primary_ok[0] = True
+            r4 = ct.translate_batch(["Wait until check."], "en", "bn")
+            assert [m for m, _ in calls] == ["fallback-model"]
+
+            # Batch 5 (t=296s >= 295s): periodic check sees primary recovered -> switches cleanly back to primary!
+            calls.clear()
+            fake_now[0] = 296.0
+            r5 = ct.translate_batch(["Primary recovered."], "en", "bn")
+            assert r5 == ["প্রাইমারি ফিরে এসেছে।"]
+            assert [m for m, _ in calls] == ["primary-model"]
+            assert prov._primary_failures == 0
+            assert ct.active_provider_name == "ai:ollama_cloud:primary-model"
+            # Sliding context from earlier fallback translation is preserved seamlessly for recovered primary!
+            assert "ফলব্যাক অনুবাদ।" in calls[0][1]
+
+            # Batch 6: when BOTH primary and fallback fail, falls back last to Google Translate
+            primary_ok[0] = False
+            fallback_ok[0] = False
+            calls.clear()
+            r6 = ct.translate_batch(["Both AI models fail."], "en", "bn")
+            assert r6 == ["গুগল শেষ ভরসা।"]
+            assert ct.active_provider_name == "google"
+            assert [m for m, _ in calls] == ["primary-model", "fallback-model"]
+            mock_last_google.assert_called_once()
+    finally:
+        cache.close()
+
+
+
 
 

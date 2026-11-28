@@ -908,6 +908,12 @@ class DubPipeline(QObject):
             tr.ai_model,
             tr.ai_api_key,
             tr.ai_system_prompt,
+            tr.ai_fallback_enabled,
+            tr.ai_fallback_provider,
+            tr.ai_fallback_base_url,
+            tr.ai_fallback_model,
+            tr.ai_fallback_api_key,
+            tr.ai_recovery_check_seconds,
         )
 
     def _get_or_update_range_translator(self, range_ctx: _RangeTranslateContext) -> Translator:
@@ -927,6 +933,12 @@ class DubPipeline(QObject):
             ai_model=tr.ai_model,
             ai_api_key=tr.ai_api_key,
             ai_system_prompt=tr.ai_system_prompt,
+            ai_fallback_enabled=tr.ai_fallback_enabled,
+            ai_fallback_provider=tr.ai_fallback_provider,
+            ai_fallback_base_url=tr.ai_fallback_base_url,
+            ai_fallback_model=tr.ai_fallback_model,
+            ai_fallback_api_key=tr.ai_fallback_api_key,
+            ai_recovery_check_seconds=tr.ai_recovery_check_seconds,
         )
         # Preserve sliding context across live settings tweaks within the same range
         if (
@@ -991,7 +1003,7 @@ class DubPipeline(QObject):
                 if self._degraded:
                     self._degraded = False
                     self.network_degraded.emit(False, "")
-                self.translation_provider_changed.emit(translator.provider_name)
+                self.translation_provider_changed.emit(translator.active_provider_name)
             except CancelledError:
                 return
             except Exception as exc:

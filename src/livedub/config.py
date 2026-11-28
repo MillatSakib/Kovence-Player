@@ -173,6 +173,12 @@ class TranslateConfig:
     ai_model: str = "gemma4:31b-cloud"
     ai_api_key: str = ""
     ai_system_prompt: str = DEFAULT_AI_SYSTEM_PROMPT
+    ai_fallback_enabled: bool = False
+    ai_fallback_provider: str = "ollama_cloud"
+    ai_fallback_base_url: str = "https://ollama.com/v1"
+    ai_fallback_model: str = ""
+    ai_fallback_api_key: str = ""
+    ai_recovery_check_seconds: int = 45
 
 
 @dataclass
@@ -332,6 +338,16 @@ def validate_and_clamp(cfg: AppConfig) -> AppConfig:
         or tr_c.ai_system_prompt.strip() in LEGACY_AI_SYSTEM_PROMPTS
     ):
         tr_c.ai_system_prompt = DEFAULT_AI_SYSTEM_PROMPT
+    tr_c.ai_fallback_enabled = _as_bool(tr_c.ai_fallback_enabled, False)
+    if not isinstance(tr_c.ai_fallback_provider, str) or not tr_c.ai_fallback_provider:
+        tr_c.ai_fallback_provider = "ollama_cloud"
+    if not isinstance(tr_c.ai_fallback_base_url, str):
+        tr_c.ai_fallback_base_url = "https://ollama.com/v1"
+    if not isinstance(tr_c.ai_fallback_model, str):
+        tr_c.ai_fallback_model = ""
+    if not isinstance(tr_c.ai_fallback_api_key, str):
+        tr_c.ai_fallback_api_key = ""
+    tr_c.ai_recovery_check_seconds = _as_int(tr_c.ai_recovery_check_seconds, 45, 15, 300)
 
     c = cfg.cache
     if not isinstance(c.dir, str):

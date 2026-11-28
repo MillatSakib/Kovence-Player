@@ -182,3 +182,28 @@ def test_legacy_speed_defaults_auto_upgrade_while_custom_preserved():
     assert custom.dub.max_video_speed == 1.25
 
 
+def test_translate_fallback_defaults_and_clamping():
+    default_cfg = AppConfig()
+    assert default_cfg.translate.ai_fallback_enabled is False
+    assert default_cfg.translate.ai_fallback_model == ""
+    assert default_cfg.translate.ai_recovery_check_seconds == 45
+
+    clamped = config_from_dict(
+        {
+            "translate": {
+                "ai_fallback_enabled": True,
+                "ai_fallback_provider": "groq",
+                "ai_fallback_base_url": "https://api.groq.com/openai/v1",
+                "ai_fallback_model": "llama-3.3-70b-versatile",
+                "ai_fallback_api_key": "fb-key",
+                "ai_recovery_check_seconds": 3,
+            }
+        }
+    )
+    assert clamped.translate.ai_fallback_enabled is True
+    assert clamped.translate.ai_fallback_provider == "groq"
+    assert clamped.translate.ai_fallback_model == "llama-3.3-70b-versatile"
+    assert clamped.translate.ai_recovery_check_seconds == 15
+
+
+

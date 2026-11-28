@@ -153,9 +153,16 @@ class DiagnosticsDialog(QDialog):
                     ai_model=self._cfg.translate.ai_model,
                     ai_api_key=self._cfg.translate.ai_api_key,
                     ai_system_prompt=self._cfg.translate.ai_system_prompt,
+                    ai_fallback_enabled=self._cfg.translate.ai_fallback_enabled,
+                    ai_fallback_provider=self._cfg.translate.ai_fallback_provider,
+                    ai_fallback_base_url=self._cfg.translate.ai_fallback_base_url,
+                    ai_fallback_model=self._cfg.translate.ai_fallback_model,
+                    ai_fallback_api_key=self._cfg.translate.ai_fallback_api_key,
+                    ai_recovery_check_seconds=self._cfg.translate.ai_recovery_check_seconds,
                 )
                 res = tr_impl.translate(["Hello"], "en", "bn")
-                lines.append(f"Translator ({self._cfg.translate.provider}): OK -> {res[0]}")
+                active_id = getattr(tr_impl, "active_provider_cache_id", self._cfg.translate.provider)
+                lines.append(f"Translator ({active_id}): OK -> {res[0]}")
             except Exception as exc:
                 lines.append(f"Translator ({self._cfg.translate.provider}): FAIL ({exc})")
             try:
