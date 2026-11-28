@@ -23,6 +23,10 @@ def _apply_pre_qt_platform_fixes() -> None:
             os.environ["QT_QPA_PLATFORM"] = "wayland;xcb"
         if os.environ.get("QT_QPA_PLATFORM") == "xcb":
             os.environ.pop("WAYLAND_DISPLAY", None)
+        rules = os.environ.get("QT_LOGGING_RULES", "").strip()
+        extra_rule = "qt.qpa.wayland.textinput.warning=false"
+        if extra_rule not in rules:
+            os.environ["QT_LOGGING_RULES"] = f"{rules};{extra_rule}" if rules else extra_rule
 
     # Windows: detach taskbar identity from python.exe/pythonw.exe BEFORE Qt/HWND init,
     # and add <app>/bin to DLL search path and PATH before importing mpv (§2, §13)
@@ -47,6 +51,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-dub", action="store_true", help="Start with live dubbing disabled")
     parser.add_argument("--debug", action="store_true", help="Enable DEBUG logging")
     parser.add_argument("--config", type=str, default=None, help="Path to custom config.json")
+    parser.add_argument(
+        "--new-window",
+        action="store_true",
+        help="Open in a separate window instead of reusing the running player instance",
+    )
     args = parser.parse_args(argv)
 
     from .app import run_app
@@ -56,6 +65,7 @@ def main(argv: list[str] | None = None) -> int:
         no_dub=args.no_dub,
         debug=args.debug,
         config_path=args.config,
+        new_window=args.new_window,
     )
 
 

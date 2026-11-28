@@ -10,6 +10,7 @@ import shutil
 import ssl
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -78,7 +79,15 @@ class StreamManager:
     """Manages YouTube/web stream extraction, probing, and sidecar persistence."""
 
     _playback_cache: dict[tuple[str, int], tuple[float, PlaybackStream]] = {}
+    _cache_lock = threading.Lock()
     _CACHE_TTL_S = 180.0
+
+    @classmethod
+    def invalidate_cache(cls, url: str) -> None:
+        """Remove cached resolved stream URLs for `url` (e.g. after expired 403/410)."""
+        with cls._cache_lock:
+            for key in [k for k in cls._playback_cache if k[0] == url]:
+                cls._playback_cache.pop(key, None)
 
     @staticmethod
     def is_stream_url(url: str) -> bool:
@@ -462,7 +471,8 @@ class StreamManager:
             )
 
         cache_key = (url, int(max_height))
-        cached = cls._playback_cache.get(cache_key)
+        with cls._cache_lock:
+            cached = cls._playback_cache.get(cache_key)
         if cached is not None:
             ts, stream = cached
             if (time.monotonic() - ts) < cls._CACHE_TTL_S:
@@ -472,7 +482,8 @@ class StreamManager:
                     is_m3u8="m3u8" in stream.video_url.lower(),
                 ):
                     return stream
-            cls._playback_cache.pop(cache_key, None)
+            with cls._cache_lock:
+                cls._playback_cache.pop(cache_key, None)
 
         try:
             import yt_dlp
@@ -506,7 +517,8 @@ class StreamManager:
                     continue
                 picked = cls._pick_playable_stream(info, url, max_height=max_height)
                 if picked is not None:
-                    cls._playback_cache[cache_key] = (time.monotonic(), picked)
+                    with cls._cache_lock:
+                        cls._playback_cache[cache_key] = (time.monotonic(), picked)
                     logger.info(
                         "Resolved %s via client=%s (%s)",
                         cls.get_stream_id(url),
@@ -536,7 +548,9 @@ class StreamManager:
 
         # Fast-path: reuse already-resolved PlaybackStream from video open (0ms overhead)
         now = time.monotonic()
-        for (cu, _mh), (ts, pstream) in list(cls._playback_cache.items()):
+        with cls._cache_lock:
+            cache_items = list(cls._playback_cache.items())
+        for (cu, _mh), (ts, pstream) in cache_items:
             if cu == url and (now - ts) < cls._CACHE_TTL_S:
                 candidate = pstream.audio_stream_url or pstream.audio_url or pstream.video_url
                 if candidate and "://" in candidate:

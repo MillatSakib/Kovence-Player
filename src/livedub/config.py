@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import math
 import os
 import tempfile
 from dataclasses import asdict, dataclass, field
@@ -110,10 +111,14 @@ class DubConfig:
     buffer_seconds: int = 90
     startup_window_seconds: int = 20
     resume_lookahead_seconds: int = 8
-    max_audio_speed: float = 1.30
+    max_audio_speed: float = 1.40
+    min_audio_speed: float = 0.95
+    inter_sentence_gap_seconds: float = 0.22
+    max_bridge_gap_seconds: float = 6.0
     overflow_strategy: str = "pause_video"
     sync_tolerance_seconds: float = 2.0
-    min_video_speed: float = 0.70
+    min_video_speed: float = 0.80
+    max_video_speed: float = 1.50
     volume: int = 100
     original_volume_during_speech: int = 0
     original_volume_otherwise: int = 0
@@ -207,6 +212,12 @@ class WindowConfig:
     remember_geometry: bool = True
     geometry: str = ""
     state: str = ""
+    screen_name: str = ""
+    screen_serial: str = ""
+    screen_model: str = ""
+    screen_geometry: list[int] = field(default_factory=list)
+    window_rect: list[int] = field(default_factory=list)
+    maximized: bool = False
     playlist_visible: bool = False
     always_on_top: bool = False
 
@@ -238,12 +249,20 @@ def validate_and_clamp(cfg: AppConfig) -> AppConfig:
     d.buffer_seconds = _as_int(d.buffer_seconds, 90, 20, 300)
     d.startup_window_seconds = _as_int(d.startup_window_seconds, 20, 5, 60)
     d.resume_lookahead_seconds = _as_int(d.resume_lookahead_seconds, 8, 2, 60)
-    d.max_audio_speed = round(_as_float(d.max_audio_speed, 1.30, 1.00, 2.00), 2)
+    d.max_audio_speed = round(_as_float(d.max_audio_speed, 1.40, 1.00, 2.00), 2)
+    d.min_audio_speed = round(_as_float(d.min_audio_speed, 0.95, 0.50, 1.00), 2)
+    if d.min_audio_speed > d.max_audio_speed:
+        d.min_audio_speed = d.max_audio_speed
+    d.inter_sentence_gap_seconds = round(_as_float(d.inter_sentence_gap_seconds, 0.22, 0.05, 0.80), 2)
+    d.max_bridge_gap_seconds = round(_as_float(d.max_bridge_gap_seconds, 6.0, 0.0, 20.0), 1)
     d.overflow_strategy = _as_choice(
         d.overflow_strategy, "pause_video", ("pause_video", "slow_video", "none")
     )
     d.sync_tolerance_seconds = round(_as_float(d.sync_tolerance_seconds, 2.0, 0.5, 10.0), 2)
-    d.min_video_speed = round(_as_float(d.min_video_speed, 0.70, 0.25, 0.95), 2)
+    d.min_video_speed = round(_as_float(d.min_video_speed, 0.80, 0.25, 1.00), 2)
+    d.max_video_speed = round(_as_float(d.max_video_speed, 1.50, 1.00, 2.50), 2)
+    if d.min_video_speed > d.max_video_speed:
+        d.min_video_speed = d.max_video_speed
     d.volume = _as_int(d.volume, 100, 0, 150)
     d.original_volume_during_speech = _as_int(d.original_volume_during_speech, 0, 0, 100)
     d.original_volume_otherwise = _as_int(d.original_volume_otherwise, 0, 0, 100)
@@ -347,6 +366,27 @@ def validate_and_clamp(cfg: AppConfig) -> AppConfig:
 
     w = cfg.window
     w.remember_geometry = _as_bool(w.remember_geometry, True)
+    if not isinstance(w.screen_name, str):
+        w.screen_name = ""
+    if not isinstance(w.screen_serial, str):
+        w.screen_serial = ""
+    if not isinstance(w.screen_model, str):
+        w.screen_model = ""
+    w.screen_geometry = (
+        [int(v) for v in w.screen_geometry]
+        if isinstance(w.screen_geometry, list)
+        and len(w.screen_geometry) == 4
+        and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in w.screen_geometry)
+        else []
+    )
+    w.window_rect = (
+        [int(v) for v in w.window_rect]
+        if isinstance(w.window_rect, list)
+        and len(w.window_rect) == 4
+        and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in w.window_rect)
+        else []
+    )
+    w.maximized = _as_bool(w.maximized, False)
     w.playlist_visible = _as_bool(w.playlist_visible, False)
     w.always_on_top = _as_bool(w.always_on_top, False)
 
@@ -371,6 +411,17 @@ def migrate_config(raw: dict[str, Any]) -> dict[str, Any]:
     if version < 1:
         # v0 -> v1: normalize legacy flat keys if any
         data["schema_version"] = 1
+
+    # Upgrade legacy speed bounds saved before configurable video fast-forward (0.95-1.40 audio, 0.80-1.50 video)
+    dub_raw = data.get("dub")
+    if isinstance(dub_raw, dict) and "max_video_speed" not in dub_raw:
+        if dub_raw.get("min_audio_speed") == 0.78:
+            dub_raw["min_audio_speed"] = 0.95
+        if dub_raw.get("max_audio_speed") == 1.30:
+            dub_raw["max_audio_speed"] = 1.40
+        if dub_raw.get("min_video_speed") == 0.70:
+            dub_raw["min_video_speed"] = 0.80
+        dub_raw["max_video_speed"] = 1.50
 
     data["schema_version"] = CURRENT_SCHEMA_VERSION
     return data
@@ -457,7 +508,10 @@ def load_config(path: Path) -> AppConfig:
     """Load config from disk, returning validated defaults on missing/corrupt file."""
     if not path.exists():
         cfg = validate_and_clamp(AppConfig())
-        save_config(cfg, path)
+        try:
+            save_config(cfg, path)
+        except OSError as exc:
+            logger.warning("Could not write initial config to %s (%s)", path, exc)
         return cfg
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
@@ -466,6 +520,12 @@ def load_config(path: Path) -> AppConfig:
         return config_from_dict(raw)
     except Exception as exc:
         logger.warning("Failed to load config from %s (%s); using defaults.", path, exc)
+        try:
+            corrupt_path = path.with_suffix(".json.corrupt")
+            if not corrupt_path.exists():
+                path.replace(corrupt_path)
+        except OSError:
+            pass
         return validate_and_clamp(AppConfig())
 
 
@@ -528,7 +588,15 @@ class ResumeStore:
         try:
             raw = json.loads(self._path.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
-                self._data = {str(k): float(v) for k, v in raw.items()}
+                cleaned: dict[str, float] = {}
+                for k, v in raw.items():
+                    try:
+                        fv = float(v)
+                        if math.isfinite(fv) and fv >= 0.0:
+                            cleaned[str(k)] = fv
+                    except (TypeError, ValueError):
+                        continue
+                self._data = cleaned
         except Exception as exc:
             logger.warning("Failed to read resume positions: %s", exc)
 
@@ -536,12 +604,18 @@ class ResumeStore:
         return self._data.get(media_key, 0.0)
 
     def set(self, media_key: str, position_s: float) -> None:
-        if position_s < 2.0:
+        try:
+            pos = float(position_s)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(pos):
+            return
+        if pos < 2.0:
             self._data.pop(media_key, None)
         else:
             # Move to end for simple LRU
             self._data.pop(media_key, None)
-            self._data[media_key] = round(position_s, 2)
+            self._data[media_key] = round(pos, 2)
             while len(self._data) > self._max_entries:
                 oldest = next(iter(self._data))
                 self._data.pop(oldest, None)

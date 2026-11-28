@@ -9,6 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
+from ..utils.cancel import CancellationToken
 from .sentences import RawSegment, Word, filter_hallucinations
 
 logger = logging.getLogger(__name__)
@@ -149,13 +150,27 @@ class ASREngine:
         beam_size: int = 1,
         vad_filter: bool = True,
         abort_if_language: str | None = None,
+        cancel_token: CancellationToken | None = None,
     ) -> ASRResult:
         """Transcribe 16 kHz mono float32 PCM and return words shifted by `time_offset`."""
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
         with self._lock:
+            if cancel_token is not None:
+                cancel_token.raise_if_cancelled()
             if self._model is None:
                 raise RuntimeError("Whisper model is not loaded")
 
             if pcm.size == 0:
+                return ASRResult(words=[], language=language or "en", language_probability=0.0, raw_segments=[])
+
+            if not np.all(np.isfinite(pcm)):
+                pcm = np.nan_to_num(pcm, nan=0.0, posinf=0.0, neginf=0.0)
+            if pcm.dtype != np.float32:
+                pcm = pcm.astype(np.float32, copy=False)
+            # Silero VAD & Whisper expect at least ~100ms (1600 samples at 16 kHz);
+            # return empty cleanly on tiny end-of-file remnants so VAD never raises.
+            if pcm.size < 1600:
                 return ASRResult(words=[], language=language or "en", language_probability=0.0, raw_segments=[])
 
             lang_arg = None if (not language or language == "auto") else language
@@ -184,6 +199,8 @@ class ASREngine:
 
             raw_segments: list[RawSegment] = []
             for seg in segments_iter:
+                if cancel_token is not None:
+                    cancel_token.raise_if_cancelled()
                 seg_words: list[Word] = []
                 if getattr(seg, "words", None):
                     for w in seg.words:

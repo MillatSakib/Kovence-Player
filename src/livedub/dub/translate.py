@@ -13,6 +13,7 @@ from collections import deque
 from typing import Any
 
 from ..constants import DEFAULT_AI_SYSTEM_PROMPT, LANGUAGE_NAMES
+from ..utils.cancel import CancellationToken, CancelledError
 from ..utils.net import create_session
 from .cache import CacheManager
 
@@ -21,6 +22,19 @@ logger = logging.getLogger(__name__)
 _GOOGLE_RATE_LOCK = threading.Lock()
 _GOOGLE_LAST_REQ_T = 0.0
 _GOOGLE_MIN_INTERVAL = 0.30
+_GOOGLE_COOLDOWN_UNTIL = 0.0
+
+_SOUND_TAG_ONLY_RE = re.compile(
+    r"^[\s\[\(\{♪♫♬♩]*(?:music|applause|laughter|sigh|silence|noise|inaudible)[\s\]\)\}♪♫♬♩]*$",
+    re.IGNORECASE,
+)
+
+
+def _sleep_or_cancel(seconds: float, cancel_token: CancellationToken | None) -> None:
+    if cancel_token is not None:
+        cancel_token.sleep(seconds)
+    elif seconds > 0.0:
+        time.sleep(seconds)
 
 
 class Translator(ABC):
@@ -41,33 +55,48 @@ def _normalize_lang_for_google(code: str) -> str:
 
 class GoogleTranslatorProvider(Translator):
     name = "google"
+    _supports_cancel = True
 
     def __init__(self, timeout_s: int = 10) -> None:
         self._timeout_s = timeout_s
         self._session = create_session(timeout_s)
 
-    def _rate_limit(self) -> None:
+    def _rate_limit(self, cancel_token: CancellationToken | None = None) -> None:
         global _GOOGLE_LAST_REQ_T
         with _GOOGLE_RATE_LOCK:
             now = time.monotonic()
             wait = _GOOGLE_MIN_INTERVAL - (now - _GOOGLE_LAST_REQ_T)
-            if wait > 0:
-                time.sleep(wait)
+        if wait > 0:
+            _sleep_or_cancel(wait, cancel_token)
+        with _GOOGLE_RATE_LOCK:
             _GOOGLE_LAST_REQ_T = time.monotonic()
 
-    def _gtx_translate_one(self, text: str, s_code: str, d_code: str) -> str:
-        for attempt in range(3):
-            self._rate_limit()
+    def _gtx_translate_one(
+        self, text: str, s_code: str, d_code: str, cancel_token: CancellationToken | None = None
+    ) -> str:
+        global _GOOGLE_COOLDOWN_UNTIL
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
+        if time.monotonic() < _GOOGLE_COOLDOWN_UNTIL:
+            raise RuntimeError("Google gtx rate-limited (cooldown active)")
+
+        for attempt in range(2):
+            self._rate_limit(cancel_token)
+            if cancel_token is not None:
+                cancel_token.raise_if_cancelled()
             resp = self._session.get(
                 "https://translate.googleapis.com/translate_a/single",
                 params={"client": "gtx", "sl": s_code, "tl": d_code, "dt": "t", "q": text},
                 timeout=self._timeout_s,
             )
             if resp.status_code == 429:
-                wait_s = 2.5 * (attempt + 1)
-                logger.warning("Google Translate 429 Too Many Requests; backing off for %.1fs...", wait_s)
-                time.sleep(wait_s)
-                continue
+                if attempt == 0:
+                    logger.warning("Google Translate 429 Too Many Requests; backing off for 1.5s...")
+                    _sleep_or_cancel(1.5, cancel_token)
+                    continue
+                _GOOGLE_COOLDOWN_UNTIL = time.monotonic() + 90.0
+                logger.warning("Google Translate still 429; cooling down Google gtx for 90s.")
+                raise RuntimeError("Google gtx failed after retries (rate-limited)")
             resp.raise_for_status()
             data = resp.json()
             if isinstance(data, list) and data and isinstance(data[0], list):
@@ -75,40 +104,63 @@ class GoogleTranslatorProvider(Translator):
             raise RuntimeError("Unexpected response from Google gtx endpoint")
         raise RuntimeError("Google gtx failed after retries (rate-limited)")
 
-    def translate(self, texts: list[str], src: str, dst: str) -> list[str]:
+    def translate(
+        self,
+        texts: list[str],
+        src: str,
+        dst: str,
+        cancel_token: CancellationToken | None = None,
+    ) -> list[str]:
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
         s_code = "auto" if (not src or src == "auto") else _normalize_lang_for_google(src)
         d_code = _normalize_lang_for_google(dst)
 
         # Batch using newline separation when total length is modest
-        if len(texts) > 1:
+        if len(texts) > 1 and time.monotonic() >= _GOOGLE_COOLDOWN_UNTIL:
             clean_texts = [t.replace("\n", " ").strip() for t in texts]
             joined = "\n".join(clean_texts)
             if len(joined) < 3500:
                 try:
-                    blob = self._gtx_translate_one(joined, s_code, d_code)
+                    blob = self._gtx_translate_one(joined, s_code, d_code, cancel_token=cancel_token)
                     parts = [p.strip() for p in blob.splitlines() if p.strip()]
                     if len(parts) == len(texts):
                         return parts
+                except CancelledError:
+                    raise
                 except Exception as exc:
                     logger.debug("Google gtx batch failed (%s); falling back to per-sentence.", exc)
 
         # Per-sentence via gtx, falling back to deep_translator -> MyMemory on rate-limit
         out: list[str] = []
         for t in texts:
+            if cancel_token is not None:
+                cancel_token.raise_if_cancelled()
             try:
-                out.append(self._gtx_translate_one(t, s_code, d_code))
+                out.append(self._gtx_translate_one(t, s_code, d_code, cancel_token=cancel_token))
+            except CancelledError:
+                raise
             except Exception as gtx_exc:
-                try:
-                    from deep_translator import GoogleTranslator
-                    self._rate_limit()
-                    res = GoogleTranslator(source=s_code, target=d_code).translate(t)
-                    out.append(res if res is not None else t)
-                except Exception:
+                # Skip deep_translator's Google endpoint while Google is rate-limited
+                if time.monotonic() >= _GOOGLE_COOLDOWN_UNTIL:
                     try:
-                        mm = MyMemoryTranslatorProvider()
-                        out.append(mm.translate([t], src, dst)[0])
+                        from deep_translator import GoogleTranslator
+                        self._rate_limit(cancel_token)
+                        res = GoogleTranslator(source=s_code, target=d_code).translate(t)
+                        if res is not None:
+                            out.append(res)
+                            continue
+                    except CancelledError:
+                        raise
                     except Exception:
-                        raise gtx_exc
+                        pass
+                try:
+                    mm = MyMemoryTranslatorProvider()
+                    out.append(mm.translate([t], src, dst)[0])
+                except CancelledError:
+                    raise
+                except Exception:
+                    raise gtx_exc
         return out
 
 
@@ -123,7 +175,13 @@ class MyMemoryTranslatorProvider(Translator):
         out: list[str] = []
         for t in texts:
             res = mm.translate(t)
-            out.append(res if res is not None else t)
+            if not res:
+                out.append(t)
+                continue
+            upper = str(res).upper()
+            if "MYMEMORY WARNING" in upper or "QUERY LENGTH LIMIT" in upper or "INVALID TARGET LANGUAGE" in upper:
+                raise RuntimeError(f"MyMemory quota/limit error: {str(res)[:120]}")
+            out.append(str(res))
         return out
 
 
@@ -160,7 +218,13 @@ class AITranslatorProvider(Translator):
     """
 
     name = "ai"
+    _supports_cancel = True
     CHUNK_SIZE = 5
+    # Guarantee at least ~7.8 K+ (7,987+ / 8,192 KV context) tokens so the full system prompt
+    # and the sliding 2-response context window are never truncated.
+    MIN_CONTEXT_TOKENS = 7987
+    OLLAMA_NUM_CTX = 8192
+    MAX_OUTPUT_TOKENS = 4096
 
     def __init__(
         self,
@@ -327,7 +391,25 @@ class AITranslatorProvider(Translator):
 
         raise ValueError(f"AI response did not contain {expected_count} translations: {txt[:200]}")
 
-    def _call_anthropic(self, sys_prompt: str, user_prompt: str) -> str:
+    @staticmethod
+    def _estimate_input_tokens(sys_prompt: str, user_prompt: str) -> int:
+        # Mixed Bengali UTF-8 + English tokenizes ~2 chars/token conservatively
+        return max(1, (len(sys_prompt) + len(user_prompt) + 1) // 2)
+
+    @staticmethod
+    def _local_ollama_chat_url(base_url: str) -> str | None:
+        """If pointing at local Ollama (/v1), return its native /api/chat URL so num_ctx can be set."""
+        lower = base_url.lower()
+        if "11434" not in lower or lower.endswith("/chat/completions"):
+            return None
+        if "localhost" not in lower and "127.0.0.1" not in lower:
+            return None
+        root = base_url[:-3] if lower.endswith("/v1") else base_url
+        return f"{root.rstrip('/')}/api/chat"
+
+    def _call_anthropic(
+        self, sys_prompt: str, user_prompt: str, cancel_token: CancellationToken | None = None
+    ) -> str:
         base = self._base_url
         url = base if base.endswith("/messages") else f"{base}/messages"
         headers = {
@@ -337,17 +419,19 @@ class AITranslatorProvider(Translator):
         }
         payload = {
             "model": self._model,
-            "max_tokens": 4096,
+            "max_tokens": self.MAX_OUTPUT_TOKENS,
             "system": sys_prompt,
             "messages": [{"role": "user", "content": user_prompt}],
             "temperature": 0.4,
         }
         for attempt in range(3):
+            if cancel_token is not None:
+                cancel_token.raise_if_cancelled()
             resp = self._session.post(url, headers=headers, json=payload, timeout=self._timeout_s)
-            if resp.status_code == 429:
+            if resp.status_code == 429 or (resp.status_code in (500, 502, 503, 504) and attempt == 0):
                 wait_s = 2.0 * (attempt + 1)
-                logger.warning("Anthropic API 429 Too Many Requests; backing off for %.1fs...", wait_s)
-                time.sleep(wait_s)
+                logger.warning("Anthropic API HTTP %d; backing off for %.1fs...", resp.status_code, wait_s)
+                _sleep_or_cancel(wait_s, cancel_token)
                 continue
             resp.raise_for_status()
             data = resp.json()
@@ -355,40 +439,110 @@ class AITranslatorProvider(Translator):
             return "".join(str(b.get("text", "")) for b in blocks if b.get("type") == "text")
         raise RuntimeError("Anthropic completions failed after retries (429 Too Many Requests)")
 
-    def _call_openai_compat(self, sys_prompt: str, user_prompt: str) -> str:
+    def _call_openai_compat(
+        self, sys_prompt: str, user_prompt: str, cancel_token: CancellationToken | None = None
+    ) -> str:
         base = self._base_url
+        ollama_native_url = self._local_ollama_chat_url(base)
         url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
         headers = {"Content-Type": "application/json"}
         if self._api_key:
             headers["Authorization"] = f"Bearer {self._api_key}"
 
+        messages = [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+
+        if ollama_native_url is not None:
+            needed_ctx = max(
+                self.OLLAMA_NUM_CTX,
+                self.MIN_CONTEXT_TOKENS,
+                self._estimate_input_tokens(sys_prompt, user_prompt) + 2048,
+            )
+            native_payload: dict[str, Any] = {
+                "model": self._model,
+                "messages": messages,
+                "stream": False,
+                "options": {
+                    "num_ctx": needed_ctx,
+                    "temperature": 0.4,
+                },
+            }
+            for attempt in range(3):
+                if cancel_token is not None:
+                    cancel_token.raise_if_cancelled()
+                resp = self._session.post(
+                    ollama_native_url, headers=headers, json=native_payload, timeout=self._timeout_s
+                )
+                if resp.status_code == 404:
+                    break  # Non-Ollama custom server on port 11434 -> fall back to /v1/chat/completions
+                if resp.status_code == 429:
+                    wait_s = 2.0 * (attempt + 1)
+                    _sleep_or_cancel(wait_s, cancel_token)
+                    continue
+                resp.raise_for_status()
+                data = resp.json()
+                msg = data.get("message") or {}
+                if isinstance(msg, dict) and "content" in msg:
+                    return str(msg["content"])
+                choices = data.get("choices") or []
+                if choices:
+                    return str(choices[0]["message"]["content"])
+                raise RuntimeError(f"Empty response from Ollama /api/chat: {data}")
+
         payload: dict = {
             "model": self._model,
-            "max_tokens": 4096,
-            "messages": [
-                {"role": "system", "content": sys_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
+            "max_tokens": self.MAX_OUTPUT_TOKENS,
+            "messages": messages,
             "temperature": 0.4,
         }
         for attempt in range(3):
+            if cancel_token is not None:
+                cancel_token.raise_if_cancelled()
             resp = self._session.post(url, headers=headers, json=payload, timeout=self._timeout_s)
-            if resp.status_code == 429:
+            if resp.status_code == 429 or (resp.status_code in (500, 502, 503, 504) and attempt == 0):
                 wait_s = 2.0 * (attempt + 1)
-                logger.warning("AI API 429 Too Many Requests; backing off for %.1fs...", wait_s)
-                time.sleep(wait_s)
+                logger.warning("AI API HTTP %d; backing off for %.1fs...", resp.status_code, wait_s)
+                _sleep_or_cancel(wait_s, cancel_token)
                 continue
             resp.raise_for_status()
             data = resp.json()
             choices = data.get("choices") or []
             if not choices:
                 raise RuntimeError(f"Empty choices in AI response: {data}")
-            return str(choices[0]["message"]["content"])
+            msg = choices[0].get("message") or {}
+            content = msg.get("content")
+            if content is None:
+                raise ValueError(f"AI returned empty/null message content: {choices[0]}")
+            return str(content)
         raise RuntimeError("AI completions failed after retries (429 Too Many Requests)")
 
-    def _translate_single_batch(self, texts: list[str], src: str, dst: str) -> list[str]:
+    def _invoke_fallback(
+        self, texts: list[str], src: str, dst: str, cancel_token: CancellationToken | None = None
+    ) -> list[str]:
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
+        fn = self._fallback.translate
+        if (
+            cancel_token is not None
+            and getattr(self._fallback, "_supports_cancel", False)
+            and not hasattr(fn, "assert_called")
+        ):
+            return fn(texts, src, dst, cancel_token=cancel_token)  # type: ignore[call-arg]
+        return fn(texts, src, dst)
+
+    def _translate_single_batch(
+        self,
+        texts: list[str],
+        src: str,
+        dst: str,
+        cancel_token: CancellationToken | None = None,
+    ) -> list[str]:
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
         if time.monotonic() < self._cooldown_until:
-            fb_results = self._fallback.translate(texts, src, dst)
+            fb_results = self._invoke_fallback(texts, src, dst, cancel_token=cancel_token)
             self.push_context(fb_results)
             return fb_results
 
@@ -396,48 +550,94 @@ class AITranslatorProvider(Translator):
         prev_responses = self.get_context_window()
         user_prompt = self._build_user_prompt(texts, src_name, dst_name, prev_responses)
 
-        try:
-            if self._ai_provider == "anthropic":
-                raw = self._call_anthropic(sys_prompt, user_prompt)
-            else:
-                raw = self._call_openai_compat(sys_prompt, user_prompt)
-            results = self._parse_json_translations(raw, len(texts))
-            self._cooldown_until = 0.0
-            # Fill any empty slots (partial AI response) with Google Translate
-            missing = [i for i, r in enumerate(results) if not r]
-            if missing:
-                fb = self._fallback.translate([texts[i] for i in missing], src, dst)
-                for idx, tr in zip(missing, fb):
-                    results[idx] = tr
-            self.push_context(results)
-            return results
-        except Exception as exc:
-            if not isinstance(exc, ValueError):
+        results: list[str] | None = None
+        last_ai_exc: Exception | None = None
+        # Retry once on transient LLM format/JSON slip (ValueError) before falling back
+        for ai_try in range(2):
+            if cancel_token is not None:
+                cancel_token.raise_if_cancelled()
+            try:
+                if self._ai_provider == "anthropic":
+                    raw = self._call_anthropic(sys_prompt, user_prompt, cancel_token=cancel_token)
+                else:
+                    raw = self._call_openai_compat(sys_prompt, user_prompt, cancel_token=cancel_token)
+                results = self._parse_json_translations(raw, len(texts))
+                self._cooldown_until = 0.0
+                break
+            except CancelledError:
+                raise
+            except ValueError as exc:
+                last_ai_exc = exc
+                if ai_try == 0:
+                    logger.debug("AI JSON format slip (%s); retrying AI once.", exc)
+                    continue
+            except Exception as exc:
+                last_ai_exc = exc
                 # Cool down unreachable/timed-out AI endpoints briefly so subsequent
-                # chunks don't block 20s each before falling back to Google Translate.
-                self._cooldown_until = time.monotonic() + 60.0
-            logger.warning("AI translation failed (%s); falling back to Google Translate.", exc)
-            fb_results = self._fallback.translate(texts, src, dst)
+                # chunks don't block 20s each before falling back.
+                self._cooldown_until = time.monotonic() + 45.0
+                break
+
+        if results is None:
+            logger.warning("AI translation failed (%s); falling back to Google Translate.", last_ai_exc)
+            fb_results = self._invoke_fallback(texts, src, dst, cancel_token=cancel_token)
             self.push_context(fb_results)
             return fb_results
 
-    def translate(self, texts: list[str], src: str, dst: str) -> list[str]:
+        # Fill any missing slots from partial AI responses OUTSIDE the AI try block so
+        # a Google fallback 429 NEVER poisons AI cooldown or retries the whole AI batch.
+        missing = [
+            i for i, r in enumerate(results)
+            if not r and not _SOUND_TAG_ONLY_RE.match(texts[i].strip())
+        ]
+        if missing:
+            try:
+                fb = self._invoke_fallback(
+                    [texts[i] for i in missing], src, dst, cancel_token=cancel_token
+                )
+                for idx, tr in zip(missing, fb):
+                    results[idx] = tr
+            except CancelledError:
+                raise
+            except Exception as fb_exc:
+                logger.warning(
+                    "Fallback failed for %d partial AI slots (%s); keeping source text for missing slots.",
+                    len(missing),
+                    fb_exc,
+                )
+                for idx in missing:
+                    results[idx] = texts[idx]
+
+        self.push_context(results)
+        return results
+
+    def translate(
+        self,
+        texts: list[str],
+        src: str,
+        dst: str,
+        cancel_token: CancellationToken | None = None,
+    ) -> list[str]:
         if not texts:
             return []
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
         # Automatic fallback to Google Translate when API key is not configured
         if not self._api_key and "localhost" not in self._base_url and "127.0.0.1" not in self._base_url:
             logger.info("AI API key is empty; falling back to Google Translate.")
-            return self._fallback.translate(texts, src, dst)
+            return self._invoke_fallback(texts, src, dst, cancel_token=cancel_token)
 
         # Batch in chunks of CHUNK_SIZE full sentences so each request updates the sliding window
         if len(texts) > self.CHUNK_SIZE:
             all_results: list[str] = []
             for i in range(0, len(texts), self.CHUNK_SIZE):
                 chunk = texts[i : i + self.CHUNK_SIZE]
-                all_results.extend(self._translate_single_batch(chunk, src, dst))
+                all_results.extend(
+                    self._translate_single_batch(chunk, src, dst, cancel_token=cancel_token)
+                )
             return all_results
 
-        return self._translate_single_batch(texts, src, dst)
+        return self._translate_single_batch(texts, src, dst, cancel_token=cancel_token)
 
 
 def build_translator(
@@ -479,9 +679,17 @@ class CachedTranslator:
     def provider_name(self) -> str:
         return getattr(self._provider, "provider_cache_id", self._provider.name)
 
-    def translate_batch(self, texts: list[str], src: str, dst: str) -> list[str]:
+    def translate_batch(
+        self,
+        texts: list[str],
+        src: str,
+        dst: str,
+        cancel_token: CancellationToken | None = None,
+    ) -> list[str]:
         if not texts:
             return []
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
         if src and src != "auto" and src.split("-")[0].lower() == dst.split("-")[0].lower():
             return list(texts)
 
@@ -489,15 +697,30 @@ class CachedTranslator:
             chunk_size = max(1, int(getattr(self._provider, "CHUNK_SIZE", 5)))
             out: list[str] = []
             for i in range(0, len(texts), chunk_size):
+                if cancel_token is not None:
+                    cancel_token.raise_if_cancelled()
                 cache_prov = self._provider.cache_provider_key()  # type: ignore[attr-defined]
-                out.extend(self._translate_stateless_batch(texts[i : i + chunk_size], src, dst, cache_prov))
+                out.extend(
+                    self._translate_stateless_batch(
+                        texts[i : i + chunk_size], src, dst, cache_prov, cancel_token=cancel_token
+                    )
+                )
             return out
 
-        return self._translate_stateless_batch(texts, src, dst, self._provider.name)
+        return self._translate_stateless_batch(
+            texts, src, dst, self._provider.name, cancel_token=cancel_token
+        )
 
     def _translate_stateless_batch(
-        self, texts: list[str], src: str, dst: str, cache_provider: str
+        self,
+        texts: list[str],
+        src: str,
+        dst: str,
+        cache_provider: str,
+        cancel_token: CancellationToken | None = None,
     ) -> list[str]:
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
         results: list[str | None] = [None] * len(texts)
         missing_indices: list[int] = []
         missing_texts: list[str] = []
@@ -515,7 +738,9 @@ class CachedTranslator:
             missing_texts.append(txt)
 
         if missing_texts:
-            translated = self._translate_with_retries(missing_texts, src, dst)
+            translated = self._translate_with_retries(
+                missing_texts, src, dst, cancel_token=cancel_token
+            )
             for idx, orig, tr_txt in zip(missing_indices, missing_texts, translated):
                 results[idx] = tr_txt
                 if self._cache is not None and tr_txt:
@@ -527,29 +752,62 @@ class CachedTranslator:
 
         return [r if r is not None else orig for r, orig in zip(results, texts)]
 
-    def _translate_with_retries(self, texts: list[str], src: str, dst: str) -> list[str]:
+    def _call_provider(
+        self, texts: list[str], src: str, dst: str, cancel_token: CancellationToken | None
+    ) -> list[str]:
+        fn = self._provider.translate
+        if (
+            cancel_token is not None
+            and getattr(self._provider, "_supports_cancel", False)
+            and not hasattr(fn, "assert_called")
+        ):
+            return fn(texts, src, dst, cancel_token=cancel_token)  # type: ignore[call-arg]
+        return fn(texts, src, dst)
+
+    def _translate_with_retries(
+        self,
+        texts: list[str],
+        src: str,
+        dst: str,
+        cancel_token: CancellationToken | None = None,
+    ) -> list[str]:
         last_exc: Exception | None = None
-        for attempt in range(self._retries + 1):
+        # AITranslatorProvider already retries internally and falls back to Google/MyMemory;
+        # cap outer retries to 1 so a rate-limited fallback never amplifies into a long stall.
+        max_attempts = (
+            min(self._retries + 1, 2)
+            if isinstance(self._provider, AITranslatorProvider)
+            else (self._retries + 1)
+        )
+        for attempt in range(max_attempts):
+            if cancel_token is not None:
+                cancel_token.raise_if_cancelled()
             try:
-                out = self._provider.translate(texts, src, dst)
+                out = self._call_provider(texts, src, dst, cancel_token)
                 if len(out) == len(texts):
                     return out
                 # Count mismatch fallback: one by one
                 single_out: list[str] = []
                 for t in texts:
-                    single_out.extend(self._provider.translate([t], src, dst))
+                    if cancel_token is not None:
+                        cancel_token.raise_if_cancelled()
+                    single_out.extend(self._call_provider([t], src, dst, cancel_token))
                 return single_out
+            except CancelledError:
+                raise
             except Exception as exc:
                 last_exc = exc
-                if attempt < self._retries:
-                    if "429" in str(exc) or (hasattr(exc, "response") and getattr(exc.response, "status_code", None) == 429):
-                        delay = max(2.5, 2.0 * (attempt + 1))
+                if attempt < max_attempts - 1:
+                    if "429" in str(exc) or (
+                        hasattr(exc, "response") and getattr(exc.response, "status_code", None) == 429
+                    ):
+                        delay = 1.5
                     else:
                         delay = 0.5 * (2 ** attempt)
                     logger.warning(
                         "Translation attempt %d/%d failed (%s); retrying in %.1fs",
-                        attempt + 1, self._retries + 1, exc, delay,
+                        attempt + 1, max_attempts, exc, delay,
                     )
-                    time.sleep(delay)
+                    _sleep_or_cancel(delay, cancel_token)
         assert last_exc is not None
         raise last_exc

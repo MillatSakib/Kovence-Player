@@ -2,14 +2,63 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 import sys
+import tempfile
 from typing import Literal
 
 from PySide6.QtCore import QEvent, QObject, Qt
 from PySide6.QtGui import QColor, QFont, QGuiApplication, QPalette
 from PySide6.QtWidgets import QAbstractSpinBox, QApplication, QComboBox, QSlider, QWidget
 
-DARK_QSS = """
+_CHECK_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">'
+    '<path d="M3.4 8.3 L6.5 11.4 L12.6 4.7" fill="none" stroke="#ffffff" '
+    'stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>'
+    "</svg>"
+)
+
+
+def _chevron_svg(color: str) -> str:
+    return (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">'
+        f'<path d="M4.2 6 L8 9.8 L11.8 6" fill="none" stroke="{color}" '
+        'stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>'
+        "</svg>"
+    )
+
+
+def _ensure_qss_asset(filename: str, svg_xml: str) -> str:
+    """Write a crisp vector SVG asset to a user-writable temp folder and return its QSS POSIX URL."""
+    for base in (Path(tempfile.gettempdir()), Path.home()):
+        asset_dir = base / "kovence_ui_assets"
+        try:
+            asset_dir.mkdir(parents=True, exist_ok=True)
+            target = asset_dir / filename
+            if not target.exists() or target.read_text(encoding="utf-8") != svg_xml:
+                target.write_text(svg_xml, encoding="utf-8")
+            return target.resolve().as_posix()
+        except OSError:
+            continue
+    return ""
+
+
+def _inject_qss_assets(template: str, *, is_dark: bool) -> str:
+    check_url = _ensure_qss_asset("checkbox_check_white.svg", _CHECK_SVG)
+    arrow_url = _ensure_qss_asset(
+        "combo_down_dark.svg" if is_dark else "combo_down_light.svg",
+        _chevron_svg("#94a3b8" if is_dark else "#475569"),
+    )
+    check_rule = f'    image: url("{check_url}");\n' if check_url else ""
+    arrow_rule = (
+        f'QComboBox::down-arrow {{\n    image: url("{arrow_url}");\n    width: 12px;\n    height: 12px;\n}}'
+        if arrow_url
+        else ""
+    )
+    return template.replace("    __CHECK_IMAGE__\n", check_rule).replace("__COMBO_ARROW__", arrow_rule)
+
+
+_DARK_QSS_TEMPLATE = """
 QMainWindow, QDialog {
     background-color: #0e1117;
     color: #e6edf5;
@@ -31,7 +80,7 @@ QMenuBar::item {
     margin: 1px 2px;
 }
 QMenuBar::item:selected {
-    background-color: #2563eb;
+    background-color: #ea580c;
     color: #ffffff;
 }
 QMenu {
@@ -46,7 +95,7 @@ QMenu::item {
     border-radius: 5px;
 }
 QMenu::item:selected {
-    background-color: #2563eb;
+    background-color: #ea580c;
     color: #ffffff;
 }
 QMenu::separator {
@@ -136,11 +185,11 @@ QToolButton#UtilToggleBtn:hover {
     border-color: rgba(148, 163, 184, 0.35);
 }
 QToolButton#UtilToggleBtn:checked {
-    background-color: rgba(37, 99, 235, 0.28);
-    border-color: #3b82f6;
+    background-color: rgba(249, 115, 22, 0.24);
+    border-color: #f97316;
 }
 QToolButton#UtilToggleBtn:checked:hover {
-    background-color: rgba(37, 99, 235, 0.40);
+    background-color: rgba(249, 115, 22, 0.36);
 }
 
 QPushButton#SpeedBtn {
@@ -179,7 +228,7 @@ QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QListWidget, QTableWidget, QPlai
     border: 1px solid #2b3446;
     border-radius: 7px;
     padding: 4px 9px;
-    selection-background-color: #2563eb;
+    selection-background-color: #ea580c;
     selection-color: #ffffff;
 }
 QLineEdit, QComboBox {
@@ -189,7 +238,7 @@ QComboBox {
     padding-right: 26px;
 }
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QPlainTextEdit:focus {
-    border-color: #3b82f6;
+    border-color: #f97316;
 }
 QSpinBox, QDoubleSpinBox {
     min-height: 22px;
@@ -202,12 +251,13 @@ QComboBox::drop-down {
     border: none;
     width: 22px;
 }
+__COMBO_ARROW__
 QListWidget::item {
     padding: 6px 8px;
     border-radius: 5px;
 }
 QListWidget::item:selected {
-    background-color: #2563eb;
+    background-color: #ea580c;
     color: #ffffff;
 }
 QListWidget::item:hover:!selected {
@@ -236,9 +286,23 @@ QCheckBox::indicator {
     border: 1px solid #475569;
     background-color: #141923;
 }
+QCheckBox::indicator:hover {
+    border-color: #f97316;
+}
 QCheckBox::indicator:checked {
-    background-color: #2563eb;
-    border-color: #3b82f6;
+    background-color: #ea580c;
+    border-color: #f97316;
+    __CHECK_IMAGE__
+}
+QCheckBox::indicator:checked:hover {
+    background-color: #f97316;
+    border-color: #fb923c;
+    __CHECK_IMAGE__
+}
+QCheckBox::indicator:checked:disabled {
+    background-color: #9a3412;
+    border-color: #9a3412;
+    __CHECK_IMAGE__
 }
 
 QTabWidget::pane {
@@ -260,7 +324,7 @@ QTabBar::tab:hover:!selected {
     color: #e2e8f0;
 }
 QTabBar::tab:selected {
-    background-color: #2563eb;
+    background-color: #ea580c;
     color: #ffffff;
     font-weight: 600;
 }
@@ -287,12 +351,12 @@ QSlider::groove:horizontal {
     border-radius: 2px;
 }
 QSlider::sub-page:horizontal {
-    background: #3b82f6;
+    background: #f97316;
     border-radius: 2px;
 }
 QSlider::handle:horizontal {
     background: #f8fafc;
-    border: 2px solid #3b82f6;
+    border: 2px solid #f97316;
     width: 12px;
     height: 12px;
     margin: -5px 0;
@@ -300,7 +364,21 @@ QSlider::handle:horizontal {
 }
 QSlider::handle:horizontal:hover {
     background: #ffffff;
-    border-color: #60a5fa;
+    border-color: #fb923c;
+}
+QProgressBar {
+    background-color: #1f2636;
+    border: 1px solid #2b3446;
+    border-radius: 5px;
+    text-align: center;
+    color: #f8fafc;
+    min-height: 14px;
+    font-size: 11px;
+    font-weight: 600;
+}
+QProgressBar::chunk {
+    background-color: #f97316;
+    border-radius: 4px;
 }
 
 QScrollBar:vertical {
@@ -330,7 +408,7 @@ QToolTip {
 }
 """
 
-LIGHT_QSS = """
+_LIGHT_QSS_TEMPLATE = """
 QMainWindow, QDialog {
     background-color: #f3f5f9;
     color: #0f172a;
@@ -352,7 +430,7 @@ QMenuBar::item {
     margin: 1px 2px;
 }
 QMenuBar::item:selected {
-    background-color: #2563eb;
+    background-color: #ea580c;
     color: #ffffff;
 }
 QMenu {
@@ -367,7 +445,7 @@ QMenu::item {
     border-radius: 5px;
 }
 QMenu::item:selected {
-    background-color: #2563eb;
+    background-color: #ea580c;
     color: #ffffff;
 }
 QMenu::separator {
@@ -396,8 +474,8 @@ QPushButton, QToolButton {
     font-weight: 500;
 }
 QPushButton:hover, QToolButton:hover {
-    background-color: #eef2ff;
-    border-color: #94a3b8;
+    background-color: #fff7ed;
+    border-color: #fdba74;
     color: #0f172a;
 }
 QPushButton:pressed, QToolButton:pressed {
@@ -456,11 +534,11 @@ QToolButton#UtilToggleBtn:hover {
     border-color: rgba(100, 116, 139, 0.45);
 }
 QToolButton#UtilToggleBtn:checked {
-    background-color: rgba(37, 99, 235, 0.16);
-    border-color: #2563eb;
+    background-color: rgba(234, 88, 12, 0.14);
+    border-color: #ea580c;
 }
 QToolButton#UtilToggleBtn:checked:hover {
-    background-color: rgba(37, 99, 235, 0.25);
+    background-color: rgba(234, 88, 12, 0.22);
 }
 
 QPushButton#SpeedBtn {
@@ -499,7 +577,7 @@ QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QListWidget, QTableWidget, QPlai
     border: 1px solid #cbd5e1;
     border-radius: 7px;
     padding: 4px 9px;
-    selection-background-color: #2563eb;
+    selection-background-color: #ea580c;
     selection-color: #ffffff;
 }
 QLineEdit, QComboBox {
@@ -509,7 +587,7 @@ QComboBox {
     padding-right: 26px;
 }
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QPlainTextEdit:focus {
-    border-color: #2563eb;
+    border-color: #ea580c;
 }
 QSpinBox, QDoubleSpinBox {
     min-height: 22px;
@@ -522,16 +600,17 @@ QComboBox::drop-down {
     border: none;
     width: 22px;
 }
+__COMBO_ARROW__
 QListWidget::item {
     padding: 6px 8px;
     border-radius: 5px;
 }
 QListWidget::item:selected {
-    background-color: #2563eb;
+    background-color: #ea580c;
     color: #ffffff;
 }
 QListWidget::item:hover:!selected {
-    background-color: #eef2ff;
+    background-color: #fff7ed;
 }
 QGroupBox {
     border: 1px solid #d5dde8;
@@ -556,9 +635,23 @@ QCheckBox::indicator {
     border: 1px solid #94a3b8;
     background-color: #ffffff;
 }
+QCheckBox::indicator:hover {
+    border-color: #ea580c;
+}
 QCheckBox::indicator:checked {
-    background-color: #2563eb;
-    border-color: #1d4ed8;
+    background-color: #ea580c;
+    border-color: #c2410c;
+    __CHECK_IMAGE__
+}
+QCheckBox::indicator:checked:hover {
+    background-color: #f97316;
+    border-color: #ea580c;
+    __CHECK_IMAGE__
+}
+QCheckBox::indicator:checked:disabled {
+    background-color: #fdba74;
+    border-color: #fb923c;
+    __CHECK_IMAGE__
 }
 
 QTabWidget::pane {
@@ -580,7 +673,7 @@ QTabBar::tab:hover:!selected {
     color: #0f172a;
 }
 QTabBar::tab:selected {
-    background-color: #2563eb;
+    background-color: #ea580c;
     color: #ffffff;
     font-weight: 600;
 }
@@ -607,19 +700,33 @@ QSlider::groove:horizontal {
     border-radius: 2px;
 }
 QSlider::sub-page:horizontal {
-    background: #2563eb;
+    background: #ea580c;
     border-radius: 2px;
 }
 QSlider::handle:horizontal {
     background: #ffffff;
-    border: 2px solid #2563eb;
+    border: 2px solid #ea580c;
     width: 12px;
     height: 12px;
     margin: -5px 0;
     border-radius: 7px;
 }
 QSlider::handle:horizontal:hover {
-    border-color: #1d4ed8;
+    border-color: #c2410c;
+}
+QProgressBar {
+    background-color: #e2e8f0;
+    border: 1px solid #cbd5e1;
+    border-radius: 5px;
+    text-align: center;
+    color: #0f172a;
+    min-height: 14px;
+    font-size: 11px;
+    font-weight: 600;
+}
+QProgressBar::chunk {
+    background-color: #ea580c;
+    border-radius: 4px;
 }
 
 QScrollBar:vertical {
@@ -648,6 +755,15 @@ QToolTip {
     padding: 4px 8px;
 }
 """
+
+
+def get_theme_qss(is_dark: bool) -> str:
+    """Return theme QSS with materialized vector SVG checkmark & dropdown arrow paths."""
+    return _inject_qss_assets(_DARK_QSS_TEMPLATE if is_dark else _LIGHT_QSS_TEMPLATE, is_dark=is_dark)
+
+
+DARK_QSS = get_theme_qss(True)
+LIGHT_QSS = get_theme_qss(False)
 
 
 def _detect_windows_dark_mode() -> bool | None:
@@ -716,7 +832,7 @@ def _build_palette(is_dark: bool) -> QPalette:
         pal.setColor(QPalette.ColorRole.Text, QColor("#e6edf5"))
         pal.setColor(QPalette.ColorRole.Button, QColor("#1e2432"))
         pal.setColor(QPalette.ColorRole.ButtonText, QColor("#e2e8f0"))
-        pal.setColor(QPalette.ColorRole.Highlight, QColor("#2563eb"))
+        pal.setColor(QPalette.ColorRole.Highlight, QColor("#ea580c"))
         pal.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
         pal.setColor(QPalette.ColorRole.ToolTipBase, QColor("#1e2432"))
         pal.setColor(QPalette.ColorRole.ToolTipText, QColor("#f8fafc"))
@@ -728,7 +844,7 @@ def _build_palette(is_dark: bool) -> QPalette:
         pal.setColor(QPalette.ColorRole.Text, QColor("#0f172a"))
         pal.setColor(QPalette.ColorRole.Button, QColor("#ffffff"))
         pal.setColor(QPalette.ColorRole.ButtonText, QColor("#1e293b"))
-        pal.setColor(QPalette.ColorRole.Highlight, QColor("#2563eb"))
+        pal.setColor(QPalette.ColorRole.Highlight, QColor("#ea580c"))
         pal.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
         pal.setColor(QPalette.ColorRole.ToolTipBase, QColor("#0f172a"))
         pal.setColor(QPalette.ColorRole.ToolTipText, QColor("#f8fafc"))
@@ -743,7 +859,7 @@ def apply_theme(app: QApplication, theme: str, ui_lang: str) -> None:
     app.setStyle("Fusion")
     app.setPalette(_build_palette(is_dark))
     app.setProperty("_kovence_is_dark", is_dark)
-    app.setStyleSheet(DARK_QSS if is_dark else LIGHT_QSS)
+    app.setStyleSheet(get_theme_qss(is_dark))
 
     if ui_lang == "bn":
         family = "Nirmala UI" if sys.platform.startswith("win") else "Noto Sans Bengali"

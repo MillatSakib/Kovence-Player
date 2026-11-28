@@ -34,13 +34,13 @@ def _chip_stylesheet(role: str) -> str:
     dark_styles = {
         "installed": ("#14532d", "#bbf7d0", "#22c55e"),
         "corrupted": ("#7f1d1d", "#fee2e2", "#ef4444"),
-        "downloading": ("#1e3a8a", "#dbeafe", "#3b82f6"),
+        "downloading": ("#431407", "#fed7aa", "#f97316"),
         "not_installed": ("#1e2533", "#cbd5e1", "#334155"),
     }
     light_styles = {
         "installed": ("#dcfce7", "#166534", "#86efac"),
         "corrupted": ("#fee2e2", "#991b1b", "#fca5a5"),
-        "downloading": ("#dbeafe", "#1e40af", "#93c5fd"),
+        "downloading": ("#ffedd5", "#9a3412", "#fdba74"),
         "not_installed": ("#e2e8f0", "#334155", "#cbd5e1"),
     }
     bg, fg, border = (dark_styles if dark else light_styles).get(
@@ -53,13 +53,16 @@ def _chip_stylesheet(role: str) -> str:
 
 
 def _open_folder_in_os(path: Path) -> None:
-    path.mkdir(parents=True, exist_ok=True)
-    if sys.platform.startswith("win"):
-        os.startfile(str(path))  # type: ignore[attr-defined]
-    elif sys.platform == "darwin":
-        subprocess.Popen(["open", str(path)])
-    else:
-        subprocess.Popen(["xdg-open", str(path)])
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        if sys.platform.startswith("win"):
+            os.startfile(str(path))  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(path)])
+        else:
+            subprocess.Popen(["xdg-open", str(path)])
+    except Exception:
+        pass
 
 
 class ModelRowWidget(QFrame):
@@ -134,16 +137,29 @@ class ModelRowWidget(QFrame):
 
         self._connected_task: ModelDownloadTask | None = None
         self._pause_icon_mode = "pause"
+        self._last_theme_dark: bool | None = None
+        self._last_chip_style_key: tuple[str, bool] | None = None
         self.refresh_theme()
         self.refresh_state()
 
+    def _apply_chip_style(self, role: str) -> None:
+        dark = is_dark_theme()
+        key = (role, dark)
+        if key == self._last_chip_style_key:
+            return
+        self._last_chip_style_key = key
+        self.status_chip.setStyleSheet(_chip_stylesheet(role))
+
     def refresh_theme(self) -> None:
         dark = is_dark_theme()
+        self._apply_chip_style(self._chip_role)
+        if dark == self._last_theme_dark:
+            return
+        self._last_theme_dark = dark
         fg = "#e2e8f0" if dark else "#1e293b"
         dis = "#64748b" if dark else "#94a3b8"
         danger = "#fca5a5" if dark else "#dc2626"
-        self.status_chip.setStyleSheet(_chip_stylesheet(self._chip_role))
-        self.btn_download.setIcon(make_icon("download", "#2563eb" if not dark else "#60a5fa", 15, dis))
+        self.btn_download.setIcon(make_icon("download", "#ea580c" if not dark else "#fb923c", 15, dis))
         self.btn_pause.setIcon(make_icon(self._pause_icon_mode, fg, 15, dis))
         self.btn_cancel.setIcon(make_icon("close", fg, 15, dis))
         self.btn_delete.setIcon(make_icon("trash", danger, 15, dis))
@@ -155,7 +171,7 @@ class ModelRowWidget(QFrame):
         if st == "installed":
             self._chip_role = "installed"
             self.status_chip.setText("Installed ✓")
-            self.status_chip.setStyleSheet(_chip_stylesheet("installed"))
+            self._apply_chip_style("installed")
             self.btn_download.hide()
             self.btn_pause.hide()
             self.btn_cancel.hide()
@@ -164,12 +180,14 @@ class ModelRowWidget(QFrame):
             self.detail_label.hide()
         elif st in ("downloading", "paused"):
             self._chip_role = "downloading"
-            self.status_chip.setStyleSheet(_chip_stylesheet("downloading"))
+            self._apply_chip_style("downloading")
             self.btn_download.hide()
             self.btn_pause.show()
-            self._pause_icon_mode = "play" if st == "paused" else "pause"
-            fg = "#e2e8f0" if is_dark_theme() else "#1e293b"
-            self.btn_pause.setIcon(make_icon(self._pause_icon_mode, fg, 15))
+            next_mode = "play" if st == "paused" else "pause"
+            if next_mode != self._pause_icon_mode:
+                self._pause_icon_mode = next_mode
+                fg = "#e2e8f0" if is_dark_theme() else "#1e293b"
+                self.btn_pause.setIcon(make_icon(self._pause_icon_mode, fg, 15))
             self.btn_pause.setText("Resume" if st == "paused" else "Pause")
             self.btn_cancel.show()
             self.btn_delete.hide()
@@ -178,7 +196,7 @@ class ModelRowWidget(QFrame):
         elif st == "corrupted":
             self._chip_role = "corrupted"
             self.status_chip.setText("Corrupted")
-            self.status_chip.setStyleSheet(_chip_stylesheet("corrupted"))
+            self._apply_chip_style("corrupted")
             self.btn_download.setText("Re-download")
             self.btn_download.show()
             self.btn_pause.hide()
@@ -189,7 +207,7 @@ class ModelRowWidget(QFrame):
         else:
             self._chip_role = "not_installed"
             self.status_chip.setText("Not installed")
-            self.status_chip.setStyleSheet(_chip_stylesheet("not_installed"))
+            self._apply_chip_style("not_installed")
             self.btn_download.setText("Download")
             self.btn_download.show()
             self.btn_pause.hide()
@@ -380,7 +398,7 @@ class ModelManagerDialog(QDialog):
                 )
             else:
                 lbl.setStyleSheet(
-                    "background: #eff6ff; color: #1e3a8a; border: 1px solid #bfdbfe; "
+                    "background: #fff7ed; color: #9a3412; border: 1px solid #fdba74; "
                     "padding: 9px 12px; border-radius: 7px; font-weight: 500;"
                 )
             layout.addWidget(lbl)

@@ -149,9 +149,35 @@ _ICON_SVGS: dict[str, str] = {
         '<line x1="18" y1="6" x2="6" y2="18"/>'
         "</svg>"
     ),
+    "seek_forward": (
+        '<svg viewBox="0 0 24 24" fill="none">'
+        '<path d="M3.6 6.7C3.6 5.85 4.54 5.34 5.25 5.8L12.15 10.35C12.78 10.76 12.78 11.68 12.15 12.1L5.25 16.65C4.54 17.11 3.6 16.6 3.6 15.75V6.7Z" transform="translate(0 0.78)" fill="{color}"/>'
+        '<path d="M12.4 6.7C12.4 5.85 13.34 5.34 14.05 5.8L20.95 10.35C21.58 10.76 21.58 11.68 20.95 12.1L14.05 16.65C13.34 17.11 12.4 16.6 12.4 15.75V6.7Z" transform="translate(0 0.78)" fill="{color}"/>'
+        "</svg>"
+    ),
+    "seek_backward": (
+        '<svg viewBox="0 0 24 24" fill="none">'
+        '<path d="M20.4 6.7C20.4 5.85 19.46 5.34 18.75 5.8L11.85 10.35C11.22 10.76 11.22 11.68 11.85 12.1L18.75 16.65C19.46 17.11 20.4 16.6 20.4 15.75V6.7Z" transform="translate(0 0.78)" fill="{color}"/>'
+        '<path d="M11.6 6.7C11.6 5.85 10.66 5.34 9.95 5.8L3.05 10.35C2.42 10.76 2.42 11.68 3.05 12.1L9.95 16.65C10.66 17.11 11.6 16.6 11.6 15.75V6.7Z" transform="translate(0 0.78)" fill="{color}"/>'
+        "</svg>"
+    ),
+    "replay": (
+        '<svg viewBox="0 0 24 24" fill="none" stroke="{color}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">'
+        '<path d="M3.5 12A8.5 8.5 0 1 0 6 6L3.5 8.5"/>'
+        '<polyline points="3.5 3.5 3.5 8.5 8.5 8.5"/>'
+        "</svg>"
+    ),
+    "speed": (
+        '<svg viewBox="0 0 24 24" fill="none" stroke="{color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">'
+        '<path d="M4.2 16.8A9 9 0 1 1 19.8 16.8"/>'
+        '<path d="M12 13.5L16.2 9.3"/>'
+        '<circle cx="12" cy="14" r="1.6" fill="{color}" stroke="none"/>'
+        "</svg>"
+    ),
 }
 
 _CACHE: dict[tuple[str, str, int, str], QIcon] = {}
+_PIXMAP_CACHE: dict[tuple[str, str, int, float], QPixmap] = {}
 _APP_ICON_CACHE: QIcon | None = None
 _APP_ICON_SIZES: tuple[int, ...] = (16, 20, 24, 32, 40, 48, 64, 128, 256)
 
@@ -195,6 +221,26 @@ def make_icon(
         icon.addPixmap(_render_pixmap(disabled_svg, size, dpr), QIcon.Mode.Disabled, QIcon.State.Off)
     _CACHE[key] = icon
     return icon
+
+
+def make_pixmap(
+    name: str,
+    color: str = "#ffffff",
+    size: int = 20,
+    dpr: float = 2.0,
+) -> QPixmap:
+    """Return a cached high-DPI QPixmap rendered cleanly from vector SVG."""
+    quant_dpr = round(max(1.0, float(dpr)) * 2.0) / 2.0
+    key = (name, color, int(size), quant_dpr)
+    cached = _PIXMAP_CACHE.get(key)
+    if cached is not None:
+        return cached
+    template = _ICON_SVGS.get(name)
+    if template is None:
+        return QPixmap()
+    pm = _render_pixmap(template.format(color=color), int(size), quant_dpr)
+    _PIXMAP_CACHE[key] = pm
+    return pm
 
 
 def load_app_icon() -> QIcon:

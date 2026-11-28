@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import queue
 import tempfile
@@ -23,7 +24,8 @@ from .audio_export import dub_audio_sidecar_path, export_dub_opus
 from .audio_extract import compute_file_fingerprint, extract_audio_slice
 from .cache import CacheManager, make_asr_key
 from .ledger import CoverageLedger
-from .sentences import Sentence, Word, compute_window_commit, group_into_sentences
+from .planner import compute_target_slot_seconds
+from .sentences import CLAUSE_PUNCT, Sentence, Word, compute_window_commit, group_into_sentences
 from .timeline import DubSegment, DubTimeline
 from .translate import CachedTranslator, Translator, build_translator
 from .tts import AutoTTSProvider, EdgeTTSProvider, OfflineTTSUnavailableError
@@ -78,7 +80,9 @@ class DubPipeline(QObject):
         self._generation: int = 0
         self._cancel_token = CancellationToken(0)
         self._asr_thread: threading.Thread | None = None
-        self._post_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="DubPost")
+        self._post_executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix="DubPost")
+        self._export_lock = threading.Lock()
+        self._exported_gen: int = -1
 
         self._file_path: str = ""
         self._file_fingerprint: str = ""
@@ -118,6 +122,18 @@ class DubPipeline(QObject):
                 rctx.cv.notify_all()
         self._active_range_ctxs.clear()
 
+    def is_position_covered(self, pos: float) -> bool:
+        """Return True if `pos` is already covered in the rendered coverage ledger."""
+        with self._lock:
+            dur = self._duration
+        if dur <= 0.0:
+            return False
+        p = max(0.0, float(pos))
+        end = min(dur, p + 0.5)
+        if end <= p:
+            return self._coverage.is_covered(max(0.0, p - 0.5), p)
+        return self._coverage.is_covered(p, end)
+
     def start(
         self,
         file_path: str,
@@ -144,17 +160,17 @@ class DubPipeline(QObject):
             self._startup_emitted = False
 
             if keep_existing_before is not None:
-                self._timeline.clear_from(keep_existing_before)
+                covered_end = self._coverage.covered_end_from(start_pos)
+                self._timeline.clear_from(start_pos, covered_until=covered_end)
             else:
                 self._timeline.reset(window_start=start_pos)
                 self._detected_src_lang = None
                 self._lang_votes.clear()
                 self._coverage.clear()
-                sidecar = self._dub_sidecar_path(file_path)
-                cached = self._load_dub_sidecar(sidecar, self._cfg.dub.target_language)
-                if cached:
-                    for s in cached:
-                        self._coverage.add_interval(float(s["src_start"]), float(s["src_end"]))
+                self._exported_gen = -1
+
+        with self._playhead_cv:
+            self._playhead_cv.notify_all()
 
         self._asr_thread = threading.Thread(
             target=self._asr_worker,
@@ -172,6 +188,13 @@ class DubPipeline(QObject):
             self._wake_range_contexts_locked()
         with self._playhead_cv:
             self._playhead_cv.notify_all()
+
+    def shutdown(self) -> None:
+        self.stop()
+        try:
+            self._post_executor.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
 
     def _is_stale(self, gen: int, token: CancellationToken) -> bool:
         return token.is_cancelled or gen != self.generation
@@ -194,7 +217,13 @@ class DubPipeline(QObject):
         return None
 
     @staticmethod
-    def _load_dub_sidecar(sidecar: Path | None, target_lang: str) -> list[dict] | None:
+    def _load_dub_sidecar(
+        sidecar: Path | None,
+        target_lang: str,
+        *,
+        duration: float = 0.0,
+        require_complete: bool = False,
+    ) -> list[dict] | None:
         if sidecar is None or not sidecar.exists():
             return None
         try:
@@ -203,9 +232,68 @@ class DubPipeline(QObject):
                 return None
             if data.get("target_language") != target_lang:
                 return None
-            segs = data.get("segments")
-            if isinstance(segs, list) and segs:
-                return segs
+            raw_segs = data.get("segments")
+            if not (isinstance(raw_segs, list) and raw_segs):
+                return None
+            segs: list[dict] = []
+            for item in raw_segs:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    s_start = float(item["src_start"])
+                    s_end = float(item["src_end"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if not (math.isfinite(s_start) and math.isfinite(s_end)) or s_end <= s_start or s_start < 0.0:
+                    continue
+                segs.append(item)
+            if not segs:
+                return None
+            if require_complete:
+                if "complete" in data:
+                    if data.get("complete") is not True:
+                        logger.info(
+                            "Ignoring partial .dub sidecar %s (%d segments, complete=%r)",
+                            sidecar,
+                            len(segs),
+                            data.get("complete"),
+                        )
+                        return None
+                else:
+                    # Legacy v3 .dub saved before the `complete` flag existed:
+                    # ensure segments reasonably span the full video rather than an interrupted snippet.
+                    eff_dur = float(duration or data.get("duration") or 0.0)
+                    if eff_dur > 60.0:
+                        min_s = min(float(s.get("src_start", 0.0)) for s in segs)
+                        max_e = max(float(s.get("src_end", 0.0)) for s in segs)
+                        if min_s > 45.0 or max_e < (eff_dur - 45.0):
+                            logger.info(
+                                "Ignoring incomplete legacy .dub sidecar %s (covers %.1f..%.1fs of %.1fs)",
+                                sidecar,
+                                min_s,
+                                max_e,
+                                eff_dur,
+                            )
+                            return None
+            # Merge legacy comma-split sidecar rows so TTS always receives complete sentences
+            coalesced: list[dict] = []
+            for item in segs:
+                if coalesced:
+                    prev = coalesced[-1]
+                    prev_src = str(prev.get("src_text", "")).rstrip()
+                    gap_s = float(item["src_start"]) - float(prev["src_end"])
+                    if prev_src and prev_src[-1] in CLAUSE_PUNCT and gap_s <= 2.5:
+                        prev_dst = str(prev.get("dst_text", "")).strip()
+                        cur_dst = str(item.get("dst_text", "")).strip()
+                        coalesced[-1] = {
+                            "src_start": float(prev["src_start"]),
+                            "src_end": float(item["src_end"]),
+                            "src_text": f"{prev_src} {str(item.get('src_text', '')).strip()}".strip(),
+                            "dst_text": f"{prev_dst} {cur_dst}".strip() if (prev_dst or cur_dst) else "",
+                        }
+                        continue
+                coalesced.append(item)
+            return coalesced
         except Exception as exc:
             logger.warning("Failed to read .dub sidecar %s: %s", sidecar, exc)
         return None
@@ -217,6 +305,8 @@ class DubPipeline(QObject):
         src_lang: str,
         duration: float,
         segments: list[DubSegment],
+        *,
+        complete: bool = False,
     ) -> bool:
         if sidecar is None or not segments:
             return False
@@ -224,6 +314,7 @@ class DubPipeline(QObject):
             ordered = sorted(segments, key=lambda s: s.src_start)
             payload = {
                 "version": 3,
+                "complete": bool(complete),
                 "target_language": target_lang,
                 "source_language": src_lang,
                 "duration": round(duration, 3),
@@ -238,12 +329,19 @@ class DubPipeline(QObject):
                     if s.src_text.strip()
                 ],
             }
+            tmp_path: Path | None = None
             fd, tmp_name = tempfile.mkstemp(prefix=f".{sidecar.name}.", suffix=".tmp", dir=str(sidecar.parent))
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(payload, f, ensure_ascii=False, indent=2)
-                f.flush()
-            os.replace(tmp_name, sidecar)
-            return True
+            tmp_path = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(payload, f, ensure_ascii=False, indent=2)
+                    f.flush()
+                os.replace(tmp_name, sidecar)
+                tmp_path = None
+                return True
+            finally:
+                if tmp_path is not None:
+                    tmp_path.unlink(missing_ok=True)
         except Exception as exc:
             logger.warning("Failed to save .dub sidecar %s: %s", sidecar, exc)
             return False
@@ -282,13 +380,33 @@ class DubPipeline(QObject):
                 )
             )
         self._timeline.add_segments(all_segs)
+        # All ASR segments for the video are known upfront from the complete sidecar;
+        # advance ASR frontier so barrier_position() tracks per-segment TTS completion accurately.
+        self._timeline.mark_asr_window_done(self._duration, is_last=False)
 
         # Order synthesis: segments from start_pos onward first, then 0..start_pos
         forward = [s for s in all_segs if s.src_end > start_pos]
         earlier = [s for s in all_segs if s.src_end <= start_pos]
         startup_end = start_pos + float(self._cfg.dub.startup_window_seconds)
         startup_group = [s for s in forward if s.src_start <= startup_end] or forward[:3]
-        rest_group = [s for s in forward if s not in startup_group] + earlier
+        rest_forward = [s for s in forward if s not in startup_group]
+
+        def _build_target_slots(ordered_segs: list[DubSegment]) -> dict[int, float]:
+            gap = self._cfg.dub.inter_sentence_gap_seconds
+            bridge = self._cfg.dub.max_bridge_gap_seconds
+            out: dict[int, float] = {}
+            for idx, item in enumerate(ordered_segs):
+                nxt_s = ordered_segs[idx + 1].src_start if idx + 1 < len(ordered_segs) else None
+                out[item.id] = compute_target_slot_seconds(
+                    item.src_start,
+                    item.src_end,
+                    nxt_s,
+                    inter_sentence_gap=gap,
+                    max_bridge_gap=bridge,
+                )
+            return out
+
+        slot_map = _build_target_slots(all_segs)
 
         def _synth_one(seg: DubSegment) -> None:
             if self._is_stale(gen, token):
@@ -296,8 +414,10 @@ class DubPipeline(QObject):
             txt = seg.dst_text or ""
             if not txt.strip():
                 seg.status = "failed"
+                self._coverage.add_interval(seg.src_start, seg.src_end)
                 self._timeline.notify_segment_updated(seg)
                 return
+            target_dur_s = slot_map.get(seg.id)
             try:
                 clip_path, dur = self._auto_tts.synthesize_cached(
                     self._cache,
@@ -309,6 +429,11 @@ class DubPipeline(QObject):
                     engine=self._cfg.tts.engine,
                     lang_code=self._cfg.dub.target_language,
                     mithi_voice=self._cfg.tts.mithi_voice,
+                    cancel_token=token,
+                    target_duration_s=target_dur_s,
+                    min_audio_speed=self._cfg.dub.min_audio_speed,
+                    max_audio_speed=self._cfg.dub.max_audio_speed,
+                    max_video_speed=self._cfg.dub.max_video_speed,
                 )
                 if self._is_stale(gen, token):
                     return
@@ -316,16 +441,20 @@ class DubPipeline(QObject):
                 seg.clip_duration = dur
                 seg.status = "ready"
                 self.tts_engine_changed.emit(self._auto_tts.last_engine_used)
+            except CancelledError:
+                return
             except OfflineTTSUnavailableError as exc:
                 # Offline TTS (Mithi) selected but unavailable — warn once then fall back to Edge TTS
                 if not self._offline_warned:
                     self._offline_warned = True
                     self.offline_tts_warning.emit(str(exc), self._cfg.tts.engine == "mithi")
                 try:
+                    eff_rate = self._estimate_edge_rate(txt, target_dur_s)
                     clip_path, dur = self._auto_tts.edge.synthesize_cached(
                         self._cache, txt,
-                        self._cfg.tts.voice, self._cfg.tts.rate,
+                        self._cfg.tts.voice, eff_rate,
                         self._cfg.tts.pitch, self._cfg.tts.volume,
+                        cancel_token=token,
                     )
                     if not self._is_stale(gen, token):
                         seg.clip_path = clip_path
@@ -333,12 +462,16 @@ class DubPipeline(QObject):
                         seg.status = "ready"
                         self._auto_tts.last_engine_used = "edge"
                         self.tts_engine_changed.emit("edge")
+                except CancelledError:
+                    return
                 except Exception as edge_exc:
                     logger.warning("Edge TTS fallback also failed for sidecar seg %d (%s)", seg.id, edge_exc)
                     seg.status = "failed"
             except Exception as exc:
                 logger.warning("TTS failed for sidecar seg %d (%s)", seg.id, exc)
                 seg.status = "failed"
+            if seg.status == "ready":
+                self._coverage.add_interval(seg.src_start, seg.src_end)
             self._timeline.notify_segment_updated(seg)
 
         with ThreadPoolExecutor(max_workers=self._effective_tts_concurrency()) as pool:
@@ -347,35 +480,72 @@ class DubPipeline(QObject):
             if not self._is_stale(gen, token) and not self._startup_emitted:
                 self._startup_emitted = True
                 self.startup_ready.emit(gen)
-            if rest_group and not self._is_stale(gen, token):
-                list(pool.map(_synth_one, rest_group))
+            if rest_forward and not self._is_stale(gen, token):
+                list(pool.map(_synth_one, rest_forward))
+            if not self._is_stale(gen, token):
+                self._coverage.add_interval(start_pos, self._duration)
+                self._timeline.mark_forward_done()
+            if earlier and not self._is_stale(gen, token):
+                list(pool.map(_synth_one, earlier))
 
         if not self._is_stale(gen, token):
+            self._coverage.add_interval(0.0, self._duration)
             self._timeline.mark_asr_window_done(self._duration, True)
             self._maybe_export_dub_audio(gen, token)
 
-    def _maybe_export_dub_audio(self, gen: int, token: CancellationToken) -> None:
-        if self._is_stale(gen, token) or self._degraded:
-            return
-        opus_path = dub_audio_sidecar_path(self._file_path)
-        if opus_path is None:
-            return
-        all_segs = self._timeline.registry.get_all_ready() or self._timeline.get_all()
-        if all_segs and export_dub_opus(
-            self._duration,
-            all_segs,
-            opus_path,
+    def _estimate_edge_rate(self, txt: str, target_dur_s: float | None) -> str:
+        """Estimate EdgeTTS fallback rate using configured voice/video speed limits."""
+        rate_fn = getattr(self._auto_tts, "estimate_adaptive_rate", None)
+        if not callable(rate_fn):
+            return self._cfg.tts.rate
+        return rate_fn(
+            txt,
+            target_dur_s,
+            self._cfg.tts.rate,
+            self._cfg.tts.voice,
+            min_audio_speed=self._cfg.dub.min_audio_speed,
             max_audio_speed=self._cfg.dub.max_audio_speed,
-        ):
-            if not self._is_stale(gen, token):
-                self.dub_audio_saved.emit(str(opus_path))
+            max_video_speed=self._cfg.dub.max_video_speed,
+        )
+
+    def _maybe_export_dub_audio(self, gen: int, token: CancellationToken) -> None:
+        with self._export_lock:
+            if self._is_stale(gen, token) or self._degraded or self._exported_gen == gen:
+                return
+            if not self._timeline.is_finished and not self._coverage.is_fully_covered(self._duration):
+                return
+            opus_path = dub_audio_sidecar_path(self._file_path)
+            if opus_path is None:
+                return
+            all_segs = self._timeline.registry.get_all_ready() or self._timeline.get_all()
+            if not all_segs:
+                return
+            self._exported_gen = gen
+            if export_dub_opus(
+                self._duration,
+                all_segs,
+                opus_path,
+                max_audio_speed=self._cfg.dub.max_audio_speed,
+                min_audio_speed=self._cfg.dub.min_audio_speed,
+                inter_sentence_gap=self._cfg.dub.inter_sentence_gap_seconds,
+                max_bridge_gap=self._cfg.dub.max_bridge_gap_seconds,
+            ):
+                if not self._is_stale(gen, token):
+                    self.dub_audio_saved.emit(str(opus_path))
+            else:
+                self._exported_gen = -1
 
     def _asr_worker(self, gen: int, token: CancellationToken, start_pos: float) -> None:
         try:
             sidecar = self._dub_sidecar_path(self._file_path)
-            cached_script = self._load_dub_sidecar(sidecar, self._cfg.dub.target_language)
+            cached_script = self._load_dub_sidecar(
+                sidecar,
+                self._cfg.dub.target_language,
+                duration=self._duration,
+                require_complete=True,
+            )
             if cached_script is not None:
-                logger.info("Loaded existing .dub script: %s (%d segments)", sidecar, len(cached_script))
+                logger.info("Loaded complete .dub script: %s (%d segments)", sidecar, len(cached_script))
                 self._run_from_sidecar(gen, token, cached_script, start_pos)
                 return
 
@@ -400,8 +570,10 @@ class DubPipeline(QObject):
                 # Started from middle: after reaching end, wrap around for 0..start_pos
                 ranges.append((0.0, cursor))
 
-            for range_start, range_end in ranges:
+            for range_idx, (range_start, range_end) in enumerate(ranges):
+                is_forward_range = range_idx == 0
                 range_ctx = _RangeTranslateContext()
+                range_futures = []
                 with self._lock:
                     if self._is_stale(gen, token):
                         return
@@ -427,8 +599,14 @@ class DubPipeline(QObject):
                         else min(35.0, float(self._cfg.dub.buffer_seconds))
                     )
                     end_t = min(cursor + win_len, range_end)
-                    if not first_window and self._coverage.is_covered(cursor, end_t):
+                    if self._coverage.is_covered(cursor, end_t):
+                        if is_forward_range:
+                            self._timeline.mark_asr_window_done(end_t, is_last=False)
+                        if first_window and not self._startup_emitted:
+                            self._startup_emitted = True
+                            self.startup_ready.emit(gen)
                         cursor = end_t
+                        first_window = False
                         continue
                     src_lang_cfg = self._cfg.dub.source_language
                     effective_src = (
@@ -459,71 +637,145 @@ class DubPipeline(QObject):
                             for s in cached["sentences"]
                         ]
                         next_start = float(cached["next_start"])
-                        is_last = end_t >= range_end - 0.25
+                        is_last = bool(cached.get("is_last", next_start >= range_end - 0.25))
                         det_lang = cached.get("detected_lang", effective_src)
                         det_prob = float(cached.get("detected_prob", 1.0))
                     else:
-                        self.stage_changed.emit("dub.stage.extract")
-                        pcm = extract_audio_slice(
-                            self._file_path,
-                            cursor,
-                            end_t - cursor,
-                            audio_track_index=self._audio_track,
-                            cancel_token=token,
-                        )
-                        if self._is_stale(gen, token):
-                            return
+                        attempt_end = end_t
+                        max_extend_s = max(90.0, win_len * 3.0)
+                        extend_step_s = 15.0
+                        try:
+                            while True:
+                                self.stage_changed.emit("dub.stage.extract")
+                                pcm = extract_audio_slice(
+                                    self._file_path,
+                                    cursor,
+                                    attempt_end - cursor,
+                                    audio_track_index=self._audio_track,
+                                    cancel_token=token,
+                                )
+                                if self._is_stale(gen, token):
+                                    return
 
-                        self.stage_changed.emit("dub.stage.asr")
-                        target_base = self._cfg.dub.target_language.split("-")[0].lower()
-                        abort_lang = (
-                            target_base
-                            if (self._cfg.dub.skip_when_same_language and src_lang_cfg == "auto" and not self._detected_src_lang)
-                            else None
-                        )
-                        asr_res = ASREngine.instance().transcribe(
-                            pcm,
-                            time_offset=cursor,
-                            language=None if effective_src == "auto" else effective_src,
-                            beam_size=self._cfg.asr.beam_size,
-                            vad_filter=self._cfg.asr.vad_filter,
-                            abort_if_language=abort_lang,
-                        )
-                        if self._is_stale(gen, token):
-                            return
+                                self.stage_changed.emit("dub.stage.asr")
+                                target_base = self._cfg.dub.target_language.split("-")[0].lower()
+                                abort_lang = (
+                                    target_base
+                                    if (self._cfg.dub.skip_when_same_language and src_lang_cfg == "auto" and not self._detected_src_lang)
+                                    else None
+                                )
+                                asr_res = ASREngine.instance().transcribe(
+                                    pcm,
+                                    time_offset=cursor,
+                                    language=None if effective_src == "auto" else effective_src,
+                                    beam_size=self._cfg.asr.beam_size,
+                                    vad_filter=self._cfg.asr.vad_filter,
+                                    abort_if_language=abort_lang,
+                                    cancel_token=token,
+                                )
+                                if self._is_stale(gen, token):
+                                    return
 
-                        det_lang = asr_res.language
-                        det_prob = asr_res.language_probability
-                        skipped_same = bool(
-                            abort_lang
-                            and det_lang
-                            and det_lang.split("-")[0].lower() == abort_lang
-                            and det_prob >= 0.6
-                        )
-                        if skipped_same:
-                            sents = []
-                            next_start = end_t
-                            is_last = end_t >= range_end - 0.25
-                        else:
-                            sents = group_into_sentences(
-                                asr_res.words,
-                                max_sentence_seconds=self._cfg.dub.max_sentence_seconds,
-                            )
-                            sents, next_start, is_last = compute_window_commit(
-                                sents, cursor, end_t, range_end
-                            )
-                            self._cache.put_asr_window(
-                                asr_key,
-                                {
-                                    "sentences": [
-                                        {"text": s.text, "start": s.start, "end": s.end, "term": s.ends_with_terminator}
-                                        for s in sents
-                                    ],
-                                    "next_start": next_start,
-                                    "detected_lang": det_lang,
-                                    "detected_prob": det_prob,
-                                },
-                            )
+                                det_lang = asr_res.language
+                                det_prob = asr_res.language_probability
+                                skipped_same = bool(
+                                    abort_lang
+                                    and det_lang
+                                    and det_lang.split("-")[0].lower() == abort_lang
+                                    and det_prob >= 0.6
+                                )
+                                if skipped_same:
+                                    sents = []
+                                    next_start = attempt_end
+                                    is_last = attempt_end >= range_end - 0.25
+                                    break
+
+                                raw_sents = group_into_sentences(
+                                    asr_res.words,
+                                    max_sentence_seconds=self._cfg.dub.max_sentence_seconds,
+                                )
+                                commit_sents, next_start, is_last = compute_window_commit(
+                                    raw_sents,
+                                    cursor,
+                                    attempt_end,
+                                    range_end,
+                                    allow_incomplete=False,
+                                )
+                                has_unterminated = any(not s.ends_with_terminator for s in raw_sents)
+                                needs_full_stop = (
+                                    not is_last
+                                    and bool(raw_sents)
+                                    and has_unterminated
+                                    and (not commit_sents or next_start <= cursor + 1.0)
+                                )
+                                can_extend = (
+                                    attempt_end < range_end - 0.25
+                                    and (attempt_end - cursor) < max_extend_s - 0.5
+                                )
+                                if needs_full_stop and can_extend:
+                                    new_end = min(range_end, attempt_end + extend_step_s, cursor + max_extend_s)
+                                    if new_end > attempt_end + 0.25:
+                                        logger.debug(
+                                            "Window [%.1f..%.1fs] ended before full stop; extending to %.1fs.",
+                                            cursor,
+                                            attempt_end,
+                                            new_end,
+                                        )
+                                        attempt_end = new_end
+                                        continue
+
+                                if needs_full_stop:
+                                    commit_sents, next_start, is_last = compute_window_commit(
+                                        raw_sents,
+                                        cursor,
+                                        attempt_end,
+                                        range_end,
+                                        allow_incomplete=True,
+                                    )
+
+                                sents = commit_sents
+                                self._cache.put_asr_window(
+                                    asr_key,
+                                    {
+                                        "sentences": [
+                                            {"text": s.text, "start": s.start, "end": s.end, "term": s.ends_with_terminator}
+                                            for s in sents
+                                        ],
+                                        "next_start": next_start,
+                                        "is_last": is_last,
+                                        "detected_lang": det_lang,
+                                        "detected_prob": det_prob,
+                                    },
+                                )
+                                break
+                        except CancelledError:
+                            raise
+                        except Exception as win_exc:
+                            if self._is_stale(gen, token):
+                                return
+                            # If a trailing/non-startup slice has corrupt container frames or transient
+                            # decode error, skip this window cleanly so the rest of the video keeps dubbing.
+                            if not first_window and "ffmpeg binary not found" not in str(win_exc):
+                                logger.warning(
+                                    "Window [%.1f..%.1fs] extract/ASR failed (%s); skipping slice to keep pipeline alive.",
+                                    cursor,
+                                    attempt_end,
+                                    win_exc,
+                                )
+                                sents = []
+                                next_start = attempt_end
+                                is_last = attempt_end >= range_end - 0.25
+                                det_lang = effective_src
+                                det_prob = 0.0
+                                self._coverage.add_interval(cursor, next_start)
+                                if is_forward_range:
+                                    self._timeline.mark_asr_window_done(next_start, is_last=False)
+                                cursor = next_start
+                                first_window = False
+                                if is_last:
+                                    break
+                                continue
+                            raise
 
                     # Language detection tracking (§7.4)
                     if src_lang_cfg == "auto" and det_lang:
@@ -564,13 +816,18 @@ class DubPipeline(QObject):
                     if new_segs:
                         self._timeline.add_segments(new_segs)
 
-                    # Mark ASR progress; ready_until will advance as segments finish TTS
+                    # Advance ASR frontier immediately on forward range so barrier_position()
+                    # tracks individual segment TTS completion accurately without false buffering.
                     if not new_segs:
-                        self._timeline.mark_asr_window_done(next_start, is_last and range_end >= self._duration - 0.25)
+                        self._coverage.add_interval(cursor, next_start)
+                        if is_forward_range:
+                            self._timeline.mark_asr_window_done(next_start, is_last=False)
                         if first_window and not self._startup_emitted:
                             self._startup_emitted = True
                             self.startup_ready.emit(gen)
                     else:
+                        if is_forward_range:
+                            self._timeline.mark_asr_window_done(next_start, is_last=False)
                         seq = window_seq
                         window_seq += 1
                         fut = self._post_executor.submit(
@@ -580,11 +837,14 @@ class DubPipeline(QObject):
                             new_segs,
                             det_lang or effective_src,
                             next_start,
-                            is_last and range_end >= self._duration - 0.25,
+                            False,
                             first_window,
                             range_ctx,
                             seq,
+                            cursor,
+                            is_forward_range,
                         )
+                        range_futures.append(fut)
                         pending_post_futures.append(fut)
 
                     cursor = next_start
@@ -592,33 +852,40 @@ class DubPipeline(QObject):
                     if is_last:
                         break
 
-            for fut in pending_post_futures:
-                if self._is_stale(gen, token):
-                    break
-                try:
-                    fut.result()
-                except Exception as exc:
-                    logger.debug("Post-window future error: %s", exc)
+                # Wait for this range's translation + TTS futures before advancing to prefix backfill
+                for fut in range_futures:
+                    if self._is_stale(gen, token):
+                        break
+                    try:
+                        fut.result()
+                    except Exception as exc:
+                        logger.debug("Post-window future error: %s", exc)
+
+                if is_forward_range and not self._is_stale(gen, token):
+                    self._timeline.mark_forward_done()
+
             with self._lock:
                 if gen == self._generation:
                     self._active_range_ctxs.clear()
 
-            # Save full .dub sidecar script if whole video completed cleanly
-            if not self._is_stale(gen, token) and not self._degraded:
-                all_segs = self._timeline.get_all()
-                if all_segs and self._save_dub_sidecar(
-                    sidecar,
-                    self._cfg.dub.target_language,
-                    self._detected_src_lang or self._cfg.dub.source_language,
-                    self._duration,
-                    all_segs,
-                ):
-                    self.dub_script_saved.emit(str(sidecar))
-                self._maybe_export_dub_audio(gen, token)
+            # All ranges (forward + prefix backfill) completed cleanly
+            if not self._is_stale(gen, token):
+                self._timeline.mark_asr_window_done(self._duration, True)
+                if not self._degraded:
+                    all_segs = self._timeline.registry.get_all_ready() or self._timeline.get_all()
+                    if all_segs and self._save_dub_sidecar(
+                        sidecar,
+                        self._cfg.dub.target_language,
+                        self._detected_src_lang or self._cfg.dub.source_language,
+                        self._duration,
+                        all_segs,
+                        complete=True,
+                    ):
+                        self.dub_script_saved.emit(str(sidecar))
+                    self._maybe_export_dub_audio(gen, token)
 
             # Guarantee startup_ready is emitted even if cursor >= duration (e.g. near EOF)
             if not self._is_stale(gen, token) and not self._startup_emitted:
-                self._timeline.mark_asr_window_done(self._duration, True)
                 self._startup_emitted = True
                 self.startup_ready.emit(gen)
 
@@ -684,6 +951,8 @@ class DubPipeline(QObject):
         is_first_window: bool,
         range_ctx: _RangeTranslateContext | None = None,
         window_seq: int = 0,
+        window_start: float | None = None,
+        is_forward: bool = True,
     ) -> None:
         if self._is_stale(gen, token):
             return
@@ -713,25 +982,26 @@ class DubPipeline(QObject):
                 translator_impl, self._cache, retries=self._cfg.translate.retries
             )
 
-            # 1. Translate
+            # 1. Translate (cancellable; provider + CachedTranslator own bounded retries/fallback)
             self.stage_changed.emit("dub.stage.translate")
-            for attempt in range(4):
+            try:
+                translated = translator.translate_batch(
+                    texts, src_lang, dst_lang, cancel_token=token
+                )
+                if self._degraded:
+                    self._degraded = False
+                    self.network_degraded.emit(False, "")
+                self.translation_provider_changed.emit(translator.provider_name)
+            except CancelledError:
+                return
+            except Exception as exc:
                 if self._is_stale(gen, token):
                     return
-                try:
-                    translated = translator.translate_batch(texts, src_lang, dst_lang)
-                    if self._degraded:
-                        self._degraded = False
-                        self.network_degraded.emit(False, "")
-                    self.translation_provider_changed.emit(translator.provider_name)
-                    break
-                except Exception as exc:
-                    logger.warning("Translation attempt %d/4 failed: %s", attempt + 1, exc)
-                    if attempt == 3:
-                        logger.warning("All translation attempts failed; falling back to source text to prevent speech drop")
-                        translated = list(texts)
-                    else:
-                        time.sleep(2.0 * (attempt + 1))
+                logger.warning(
+                    "Translation failed (%s); falling back to source text to prevent speech drop",
+                    exc,
+                )
+                translated = list(texts)
         finally:
             with range_ctx.cv:
                 if range_ctx.next_seq <= window_seq:
@@ -747,15 +1017,33 @@ class DubPipeline(QObject):
 
         # 2. TTS synthesis (concurrent via ThreadPoolExecutor -> EdgeTTS asyncio loop)
         self.stage_changed.emit("dub.stage.tts")
+        had_tts_failure = False
+        failure_lock = threading.Lock()
+        gap_s = self._cfg.dub.inter_sentence_gap_seconds
+        bridge_s = self._cfg.dub.max_bridge_gap_seconds
+        slot_map = {
+            s.id: compute_target_slot_seconds(
+                s.src_start,
+                s.src_end,
+                segs[idx + 1].src_start if idx + 1 < len(segs) else None,
+                inter_sentence_gap=gap_s,
+                max_bridge_gap=bridge_s,
+            )
+            for idx, s in enumerate(segs)
+        }
 
         def _synth_one(seg: DubSegment) -> None:
+            nonlocal had_tts_failure
             if self._is_stale(gen, token):
                 return
             txt = seg.dst_text or ""
             if not txt.strip():
+                # Intentional empty string (e.g. [Music]/[Applause] sound tag) -> mark covered & non-blocking
                 seg.status = "failed"
+                self._coverage.add_interval(seg.src_start, seg.src_end)
                 self._timeline.notify_segment_updated(seg)
                 return
+            target_dur_s = slot_map.get(seg.id)
             try:
                 clip_path, dur = self._auto_tts.synthesize_cached(
                     self._cache,
@@ -767,6 +1055,11 @@ class DubPipeline(QObject):
                     engine=self._cfg.tts.engine,
                     lang_code=self._cfg.dub.target_language,
                     mithi_voice=self._cfg.tts.mithi_voice,
+                    cancel_token=token,
+                    target_duration_s=target_dur_s,
+                    min_audio_speed=self._cfg.dub.min_audio_speed,
+                    max_audio_speed=self._cfg.dub.max_audio_speed,
+                    max_video_speed=self._cfg.dub.max_video_speed,
                 )
                 if self._is_stale(gen, token):
                     return
@@ -777,16 +1070,20 @@ class DubPipeline(QObject):
                     self._degraded = False
                     self.network_degraded.emit(False, "")
                 self.tts_engine_changed.emit(self._auto_tts.last_engine_used)
+            except CancelledError:
+                return
             except OfflineTTSUnavailableError as exc:
                 # Offline TTS (Mithi) selected but unavailable — warn once then fall back to Edge TTS
                 if not self._offline_warned:
                     self._offline_warned = True
                     self.offline_tts_warning.emit(str(exc), self._cfg.tts.engine == "mithi")
                 try:
+                    eff_rate = self._estimate_edge_rate(txt, target_dur_s)
                     clip_path, dur = self._auto_tts.edge.synthesize_cached(
                         self._cache, txt,
-                        self._cfg.tts.voice, self._cfg.tts.rate,
+                        self._cfg.tts.voice, eff_rate,
                         self._cfg.tts.pitch, self._cfg.tts.volume,
+                        cancel_token=token,
                     )
                     if not self._is_stale(gen, token):
                         seg.clip_path = clip_path
@@ -797,19 +1094,25 @@ class DubPipeline(QObject):
                         if self._degraded:
                             self._degraded = False
                             self.network_degraded.emit(False, "")
+                except CancelledError:
+                    return
                 except Exception as edge_exc:
                     logger.warning("Edge TTS fallback also failed for seg %d (%s)", seg.id, edge_exc)
                     seg.status = "failed"
+                    with failure_lock:
+                        had_tts_failure = True
                     if not self._degraded:
                         self._degraded = True
                         self.network_degraded.emit(True, str(edge_exc))
             except Exception as exc:
                 logger.warning("TTS failed for seg %d (%s), retrying with Edge TTS fallback", seg.id, exc)
                 try:
+                    eff_rate = self._estimate_edge_rate(txt, target_dur_s)
                     clip_path, dur = self._auto_tts.edge.synthesize_cached(
                         self._cache, txt,
-                        self._cfg.tts.voice, self._cfg.tts.rate,
+                        self._cfg.tts.voice, eff_rate,
                         self._cfg.tts.pitch, self._cfg.tts.volume,
+                        cancel_token=token,
                     )
                     if not self._is_stale(gen, token):
                         seg.clip_path = clip_path
@@ -817,33 +1120,43 @@ class DubPipeline(QObject):
                         seg.status = "ready"
                         self._auto_tts.last_engine_used = "edge"
                         self.tts_engine_changed.emit("edge")
+                except CancelledError:
+                    return
                 except Exception as final_exc:
                     logger.warning("Final TTS fallback failed for seg %d (%s)", seg.id, final_exc)
                     seg.status = "failed"
+                    with failure_lock:
+                        had_tts_failure = True
             if seg.status == "ready":
                 self._coverage.add_interval(seg.src_start, seg.src_end)
-                try:
-                    sidecar = self._dub_sidecar_path(self._file_path)
-                    all_ready = self._timeline.registry.get_all_ready()
-                    if sidecar and all_ready:
-                        self._save_dub_sidecar(
-                            sidecar,
-                            self._cfg.dub.target_language,
-                            self._detected_src_lang or self._cfg.dub.source_language,
-                            self._duration,
-                            all_ready,
-                        )
-                    if self._coverage.is_fully_covered(self._duration):
-                        self._maybe_export_dub_audio(gen, token)
-                except Exception as save_exc:
-                    logger.debug("Incremental sidecar save error: %s", save_exc)
             self._timeline.notify_segment_updated(seg)
 
         with ThreadPoolExecutor(max_workers=self._effective_tts_concurrency()) as pool:
             list(pool.map(_synth_one, segs))
 
         if not self._is_stale(gen, token):
-            self._timeline.mark_asr_window_done(next_start, is_last)
+            # Mark full window (including inter-sentence silences) covered if all TTS succeeded
+            if not had_tts_failure:
+                win_start = window_start if window_start is not None else (segs[0].src_start if segs else 0.0)
+                if next_start > win_start:
+                    self._coverage.add_interval(win_start, next_start)
+            # Incremental partial sidecar save (once per window, explicitly complete=False)
+            try:
+                sidecar = self._dub_sidecar_path(self._file_path)
+                all_ready = self._timeline.registry.get_all_ready()
+                if sidecar and all_ready:
+                    self._save_dub_sidecar(
+                        sidecar,
+                        self._cfg.dub.target_language,
+                        self._detected_src_lang or self._cfg.dub.source_language,
+                        self._duration,
+                        all_ready,
+                        complete=False,
+                    )
+            except Exception as save_exc:
+                logger.debug("Incremental sidecar save error: %s", save_exc)
+            if is_forward:
+                self._timeline.mark_asr_window_done(next_start, is_last)
             if is_first_window and not self._startup_emitted:
                 self._startup_emitted = True
                 self.startup_ready.emit(gen)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import shutil
 import sqlite3
@@ -28,7 +29,8 @@ def make_asr_key(
     startup_window_seconds: int,
     window_start: float,
 ) -> str:
-    raw = f"{file_fingerprint}|{model_id}|{src_lang}|{buffer_seconds}|{startup_window_seconds}|{window_start:.3f}"
+    # v2: invalidates pre-fix comma-split / mid-sentence ASR cache entries
+    raw = f"v2|{file_fingerprint}|{model_id}|{src_lang}|{buffer_seconds}|{startup_window_seconds}|{window_start:.3f}"
     return _sha1_hex(raw)
 
 
@@ -37,7 +39,8 @@ def make_translate_key(text: str, src: str, dst: str, provider: str) -> str:
 
 
 def make_tts_key(text: str, voice: str, rate: str, pitch: str, volume: str) -> str:
-    return _sha1_hex(f"{text}|{voice}|{rate}|{pitch}|{volume}")
+    # v2: invalidates pre-trim MP3 clips that contained hidden leading/trailing dead silence
+    return _sha1_hex(f"v2|{text}|{voice}|{rate}|{pitch}|{volume}")
 
 
 def measure_mp3_duration(path: Path) -> float:
@@ -48,7 +51,7 @@ def measure_mp3_duration(path: Path) -> float:
         from mutagen.mp3 import MP3
         info = MP3(str(path)).info
         dur = float(getattr(info, "length", 0.0) or 0.0)
-        return dur if dur > 0.0 else 0.0
+        return dur if (math.isfinite(dur) and dur > 0.0) else 0.0
     except Exception:
         return 0.0
 
@@ -65,9 +68,28 @@ class CacheManager:
         self._lock = threading.RLock()
         self._db_path = self.cache_dir / "livedub_cache.db"
         self._conn: sqlite3.Connection | None = None
-        self._conn = sqlite3.connect(str(self._db_path), timeout=10.0, check_same_thread=False)
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._init_db()
+        self._open_and_init_db()
+
+    def _open_and_init_db(self) -> None:
+        try:
+            self._conn = sqlite3.connect(str(self._db_path), timeout=10.0, check_same_thread=False)
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._init_db()
+        except sqlite3.DatabaseError as exc:
+            logger.warning("Corrupt SQLite cache (%s); resetting %s", exc, self._db_path)
+            self.close()
+            try:
+                if self._db_path.exists():
+                    corrupt_bak = self._db_path.with_suffix(".db.corrupt")
+                    corrupt_bak.unlink(missing_ok=True)
+                    self._db_path.replace(corrupt_bak)
+            except OSError:
+                self._db_path.unlink(missing_ok=True)
+            for suffix in ("-wal", "-shm"):
+                Path(f"{self._db_path}{suffix}").unlink(missing_ok=True)
+            self._conn = sqlite3.connect(str(self._db_path), timeout=10.0, check_same_thread=False)
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._init_db()
 
     def set_max_gb(self, max_gb: float) -> None:
         with self._lock:

@@ -6,6 +6,7 @@ import hashlib
 import logging
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import numpy as np
@@ -40,22 +41,25 @@ def compute_file_fingerprint(file_path: str) -> str:
         return StreamManager.get_stream_id(file_path)
 
     p = Path(file_path)
-    if not p.exists() or not p.is_file():
-        return hashlib.sha1(file_path.encode("utf-8", errors="ignore")).hexdigest()
+    try:
+        if not p.exists() or not p.is_file():
+            return hashlib.sha1(file_path.encode("utf-8", errors="ignore")).hexdigest()
 
-    st = p.stat()
-    size = st.st_size
-    mtime = int(st.st_mtime_ns)
-    chunk_size = 1024 * 1024  # 1 MB
+        st = p.stat()
+        size = st.st_size
+        mtime = int(st.st_mtime_ns)
+        chunk_size = 1024 * 1024  # 1 MB
 
-    h = hashlib.sha1()
-    h.update(f"{size}:{mtime}:".encode("utf-8"))
-    with p.open("rb") as f:
-        h.update(f.read(chunk_size))
-        if size > chunk_size:
-            f.seek(max(0, size - chunk_size))
+        h = hashlib.sha1()
+        h.update(f"{size}:{mtime}:".encode("utf-8"))
+        with p.open("rb") as f:
             h.update(f.read(chunk_size))
-    return h.hexdigest()
+            if size > chunk_size:
+                f.seek(max(0, size - chunk_size))
+                h.update(f.read(chunk_size))
+        return h.hexdigest()
+    except OSError:
+        return hashlib.sha1(file_path.encode("utf-8", errors="ignore")).hexdigest()
 
 
 def extract_audio_slice(
@@ -80,59 +84,113 @@ def extract_audio_slice(
     duration_s = max(0.1, float(duration_s))
     track_idx = max(0, int(audio_track_index))
 
-    if StreamManager.is_stream_url(file_path):
-        file_path = StreamManager.resolve_audio_source(file_path)
-        track_idx = 0
-
-    cmd = [
-        ffmpeg,
-        "-nostdin",
-        "-hide_banner",
-        "-loglevel", "error",
-        "-ss", f"{start_s:.3f}",
-        "-t", f"{duration_s:.3f}",
-    ]
-    if file_path.startswith(("http://", "https://")):
-        cmd.extend(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"])
-    cmd.extend([
-        "-i", file_path,
-        "-map", f"0:a:{track_idx}",
-        "-vn",
-        "-ac", "1",
-        "-ar", "16000",
-        "-f", "f32le",
-        "-",
-    ])
+    orig_file_path = file_path
+    is_stream = StreamManager.is_stream_url(orig_file_path)
+    max_wait_s = max(45.0, duration_s * 3.0)
 
     creationflags = 0
     if hasattr(subprocess, "CREATE_NO_WINDOW"):
         creationflags = subprocess.CREATE_NO_WINDOW  # type: ignore[attr-defined]
 
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        creationflags=creationflags,
-    )
-    if cancel_token is not None:
-        cancel_token.register_process(proc)
+    max_tries = 2 if is_stream else 1
+    for attempt in range(max_tries):
+        resolved_path = StreamManager.resolve_audio_source(orig_file_path) if is_stream else orig_file_path
+        eff_track = 0 if is_stream else track_idx
 
-    try:
-        stdout_data, stderr_data = proc.communicate()
-    finally:
+        cmd = [
+            ffmpeg,
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel", "error",
+            "-ss", f"{start_s:.3f}",
+            "-t", f"{duration_s:.3f}",
+        ]
+        if resolved_path.startswith(("http://", "https://")):
+            cmd.extend(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"])
+        cmd.extend([
+            "-i", resolved_path,
+            "-map", f"0:a:{eff_track}",
+            "-vn",
+            "-ac", "1",
+            "-ar", "16000",
+            "-f", "f32le",
+            "-",
+        ])
+
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=creationflags,
+        )
         if cancel_token is not None:
-            cancel_token.unregister_process(proc)
+            cancel_token.register_process(proc)
 
-    if cancel_token is not None:
-        cancel_token.raise_if_cancelled()
+        deadline = time.monotonic() + max_wait_s
+        stdout_data = b""
+        stderr_data = b""
+        timed_out = False
+        try:
+            while True:
+                if cancel_token is not None:
+                    cancel_token.raise_if_cancelled()
+                try:
+                    stdout_data, stderr_data = proc.communicate(timeout=0.5)
+                    break
+                except TypeError:
+                    # Compatibility fallback for simple test doubles without a timeout parameter.
+                    stdout_data, stderr_data = proc.communicate()
+                    break
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() >= deadline:
+                        timed_out = True
+                        proc.kill()
+                        try:
+                            stdout_data, stderr_data = proc.communicate(timeout=2.0)
+                        except (subprocess.TimeoutExpired, TypeError):
+                            stdout_data, stderr_data = b"", b""
+                        break
+        except Exception:
+            try:
+                proc.kill()
+                try:
+                    proc.communicate(timeout=1.0)
+                except (subprocess.TimeoutExpired, TypeError):
+                    pass
+            except Exception:
+                pass
+            raise
+        finally:
+            if cancel_token is not None:
+                cancel_token.unregister_process(proc)
 
-    if proc.returncode != 0:
-        err_msg = stderr_data.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"ffmpeg failed (code {proc.returncode}): {err_msg}")
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
 
-    if not stdout_data:
-        return np.zeros(0, dtype=np.float32)
+        if timed_out:
+            if is_stream and attempt == 0:
+                logger.warning("ffmpeg stream slice timed out; refreshing stream URL and retrying once.")
+                StreamManager.invalidate_cache(orig_file_path)
+                continue
+            raise RuntimeError(f"ffmpeg timed out after {max_wait_s:.0f}s extracting slice at {start_s:.1f}s")
 
-    # Ensure multiple of 4 bytes for float32
-    usable = (len(stdout_data) // 4) * 4
-    return np.frombuffer(stdout_data[:usable], dtype=np.float32).copy()
+        if proc.returncode != 0:
+            err_msg = stderr_data.decode("utf-8", errors="replace").strip()
+            if (
+                is_stream
+                and attempt == 0
+                and any(tok in err_msg for tok in ("403", "404", "410", "Forbidden", "HTTP error", "Server returned"))
+            ):
+                logger.warning("Stream audio URL expired/failed (%s); refreshing and retrying once.", err_msg[:120])
+                StreamManager.invalidate_cache(orig_file_path)
+                continue
+            raise RuntimeError(f"ffmpeg failed (code {proc.returncode}): {err_msg}")
+
+        if not stdout_data:
+            return np.zeros(0, dtype=np.float32)
+
+        # Ensure multiple of 4 bytes for float32
+        usable = (len(stdout_data) // 4) * 4
+        return np.frombuffer(stdout_data[:usable], dtype=np.float32).copy()
+
+    return np.zeros(0, dtype=np.float32)

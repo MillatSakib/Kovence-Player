@@ -18,10 +18,11 @@ from PySide6.QtGui import (
     QWheelEvent,
 )
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
-from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from ..constants import APP_NAME
 from ..paths import get_resources_dir
+from .icons import make_pixmap
 from .loading_overlay import LoadingOverlay
 
 if TYPE_CHECKING:
@@ -51,6 +52,7 @@ class GLVideoSurface(QOpenGLWidget):
         super().__init__(parent)
         self.setMouseTracking(True)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         self._backend: MpvBackend | None = None
         self._bound_context: QOpenGLContext | None = None
         self._redraw_queued: bool = False
@@ -197,6 +199,7 @@ class VideoWidget(QWidget):
                 self.setAttribute(Qt.WidgetAttribute.WA_DontCreateNativeAncestors, True)
 
         self.setStyleSheet("background-color: #000000;")
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         self.setAcceptDrops(True)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -234,21 +237,61 @@ class VideoWidget(QWidget):
         self._toast_timer.setSingleShot(True)
         self._toast_timer.timeout.connect(self.toast_label.hide)
         self._last_caption_text: str | None = None
-        self._last_osd_text: str = ""
+        self._last_osd_key: tuple[str, str | None, str] | None = None
 
-        # Minimal center OSD badge (for fullscreen volume / seek / speed / replay)
-        self.osd_label = QLabel(self)
-        self.osd_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.osd_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self.osd_label.setStyleSheet(
-            "background-color: rgba(15, 23, 42, 0.85); color: #ffffff; "
-            "padding: 10px 24px; border-radius: 12px; font-size: 20px; font-weight: 700; "
-            "border: 1px solid rgba(255, 255, 255, 0.18);"
+        # Studio-grade center OSD pill with crisp SVG vector icon + clean typography
+        self.osd_badge = QFrame(self)
+        self.osd_badge.setObjectName("VideoOsdBadge")
+        self.osd_badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.osd_badge.setStyleSheet(
+            "QFrame#VideoOsdBadge { "
+            "background-color: rgba(15, 23, 42, 224); "
+            "border: 1px solid rgba(255, 255, 255, 0.16); "
+            "border-radius: 18px; "
+            "}"
         )
-        self.osd_label.hide()
+        osd_lay = QHBoxLayout(self.osd_badge)
+        osd_lay.setContentsMargins(18, 10, 20, 10)
+        osd_lay.setSpacing(10)
+
+        self._osd_icon_lbl = QLabel(self.osd_badge)
+        self._osd_icon_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._osd_icon_lbl.setStyleSheet("background: transparent; border: none;")
+        self._osd_icon_lbl.setFixedSize(22, 22)
+        self._osd_icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._osd_icon_lbl.hide()
+
+        self.osd_label = QLabel(self.osd_badge)
+        self.osd_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.osd_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.osd_label.setStyleSheet(
+            "background: transparent; border: none; color: #f8fafc; "
+            "font-size: 18px; font-weight: 700; letter-spacing: 0.2px;"
+        )
+
+        self._osd_sep_lbl = QFrame(self.osd_badge)
+        self._osd_sep_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._osd_sep_lbl.setFixedSize(1, 16)
+        self._osd_sep_lbl.setStyleSheet("background-color: rgba(255, 255, 255, 0.22); border: none;")
+        self._osd_sep_lbl.hide()
+
+        self._osd_detail_lbl = QLabel(self.osd_badge)
+        self._osd_detail_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._osd_detail_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._osd_detail_lbl.setStyleSheet(
+            "background: transparent; border: none; color: #cbd5e1; "
+            "font-size: 15px; font-weight: 600;"
+        )
+        self._osd_detail_lbl.hide()
+
+        osd_lay.addWidget(self._osd_icon_lbl)
+        osd_lay.addWidget(self.osd_label)
+        osd_lay.addWidget(self._osd_sep_lbl)
+        osd_lay.addWidget(self._osd_detail_lbl)
+        self.osd_badge.hide()
         self._osd_timer = QTimer(self)
         self._osd_timer.setSingleShot(True)
-        self._osd_timer.timeout.connect(self.osd_label.hide)
+        self._osd_timer.timeout.connect(self.osd_badge.hide)
 
         # Loading overlay bar (over bottom/control edge, not full-screen)
         self.loading_overlay = LoadingOverlay(self)
@@ -352,15 +395,41 @@ class VideoWidget(QWidget):
         self.toast_label.raise_()
         self._toast_timer.start(duration_ms)
 
-    def show_osd(self, text: str, duration_ms: int = 800) -> None:
+    def show_osd(
+        self,
+        text: str,
+        duration_ms: int = 800,
+        *,
+        icon_name: str | None = None,
+        detail: str = "",
+        icon_color: str = "#f8fafc",
+    ) -> None:
         if not text:
             return
-        if text != self._last_osd_text or not self.osd_label.isVisible():
-            self._last_osd_text = text
+        key = (text, icon_name, detail)
+        if key != self._last_osd_key or not self.osd_badge.isVisible():
+            self._last_osd_key = key
+            if icon_name:
+                dpr = max(1.0, float(self.devicePixelRatioF()))
+                pm = make_pixmap(icon_name, icon_color, 20, dpr)
+                if not pm.isNull():
+                    self._osd_icon_lbl.setPixmap(pm)
+                    self._osd_icon_lbl.show()
+                else:
+                    self._osd_icon_lbl.hide()
+            else:
+                self._osd_icon_lbl.hide()
             self.osd_label.setText(text)
+            if detail:
+                self._osd_detail_lbl.setText(detail)
+                self._osd_sep_lbl.show()
+                self._osd_detail_lbl.show()
+            else:
+                self._osd_sep_lbl.hide()
+                self._osd_detail_lbl.hide()
             self._position_osd()
-            self.osd_label.show()
-            self.osd_label.raise_()
+            self.osd_badge.show()
+            self.osd_badge.raise_()
         self._osd_timer.start(duration_ms)
 
     def set_caption(self, dst_text: str, src_text: str = "") -> None:
@@ -408,10 +477,10 @@ class VideoWidget(QWidget):
 
     def _position_osd(self) -> None:
         if self.osd_label.text():
-            self.osd_label.adjustSize()
-            ow = self.osd_label.width()
-            oh = self.osd_label.height()
-            self.osd_label.move((self.width() - ow) // 2, (self.height() - oh) // 2)
+            self.osd_badge.adjustSize()
+            ow = self.osd_badge.width()
+            oh = self.osd_badge.height()
+            self.osd_badge.move((self.width() - ow) // 2, (self.height() - oh) // 2)
 
     def _position_overlays(self) -> None:
         w, h = self.width(), self.height()

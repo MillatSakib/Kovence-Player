@@ -166,8 +166,17 @@ class DiagnosticsDialog(QDialog):
             return "\n".join(lines)
 
         def _done(report: str) -> None:
-            self.net_output.setPlainText(report)
-            self.btn_test.setEnabled(True)
+            try:
+                from shiboken6 import isValid
+                if not isValid(self) or not isValid(self.net_output):
+                    return
+            except Exception:
+                pass
+            try:
+                self.net_output.setPlainText(report)
+                self.btn_test.setEnabled(True)
+            except RuntimeError:
+                pass
 
         run_in_thread(_work, on_finished=_done, on_error=lambda e: _done(f"Error: {e}"))
 

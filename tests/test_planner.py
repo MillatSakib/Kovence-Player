@@ -96,3 +96,90 @@ def test_user_speed_scaling():
     plan_segments(segs, st, PlannerConfig(), user_speed=2.0)
     assert segs[0].plan.start == pytest.approx(5.0)
     assert segs[0].plan.tempo == 1.0
+
+
+def test_adaptive_pacing_matches_gap_with_tiny_dari_pause():
+    # Sentence 0 ends at 5.0s, Sentence 1 starts at 6.2s (1.2s inter-sentence video gap).
+    # Spoken Bangla clip is 4.8s -> adapts speed smoothly down so it ends at 5.98s,
+    # leaving an exact 0.22s natural full-stop pause before Sentence 1 begins at 6.20s!
+    segs = [
+        _seg(1, 0.0, 5.0, 4.8),
+        _seg(2, 6.2, 10.0, 3.8),
+        _seg(3, 25.0, 28.0, 2.5),  # > 6s long silent gap after Sentence 2
+    ]
+    cfg = PlannerConfig(
+        max_audio_speed=1.30,
+        min_audio_speed=0.78,
+        inter_sentence_gap=0.22,
+        max_bridge_gap=6.0,
+    )
+    st = PlannerState()
+    plan_segments(segs, st, cfg)
+
+    assert segs[0].plan is not None and segs[1].plan is not None and segs[2].plan is not None
+    expected_tempo0 = 4.8 / (6.2 - 0.22)
+    assert segs[0].plan.tempo == pytest.approx(expected_tempo0, abs=1e-3)
+    end0 = segs[0].plan.start + (4.8 / segs[0].plan.tempo)
+    assert (segs[1].plan.start - end0) == pytest.approx(0.22, abs=1e-3)
+
+    # Genuine long 15s silence (> max_bridge_gap=6.0): must NOT stretch clip across 15s of screen silence
+    assert segs[1].plan.tempo >= 0.78
+    end1 = segs[1].plan.start + (3.8 / segs[1].plan.tempo)
+    assert end1 < 12.0
+
+
+def test_adaptive_video_fast_forward_keeps_voice_natural():
+    # Sentence 0 has clip=4.2s inside a [0.0..6.0] window. Instead of slowing voice down,
+    # video smoothly fast-forwards across [0.0..6.0] at 6.0 / (4.2 + 0.22) = 1.357x
+    # while voice stays at a natural 1.00x!
+    segs = [
+        _seg(1, 0.0, 4.0, 4.2),
+        _seg(2, 6.0, 10.0, 3.8),
+    ]
+    cfg = PlannerConfig(
+        min_audio_speed=0.95,
+        max_audio_speed=1.40,
+        min_video_speed=0.80,
+        max_video_speed=1.50,
+        inter_sentence_gap=0.22,
+        max_bridge_gap=6.0,
+    )
+    st = PlannerState()
+    plan_segments(segs, st, cfg)
+
+    assert segs[0].plan is not None and segs[1].plan is not None
+    assert segs[0].plan.tempo == pytest.approx(1.0)
+    assert segs[1].plan.slow is not None
+    assert segs[1].plan.slow.from_t == pytest.approx(0.0)
+    assert segs[1].plan.slow.to_t == pytest.approx(6.0)
+    assert segs[1].plan.slow.factor == pytest.approx(6.0 / 4.42, abs=1e-3)
+    assert segs[1].plan.hold == 0.0
+    assert segs[1].plan.start == pytest.approx(6.0)
+
+
+def test_adaptive_caps_video_ff_and_fast_forwards_long_screen_pause():
+    # Long silent screen pause (orig_gap = 17s > max_bridge_gap=6s):
+    # keeps voice at 1.00x during talking, then fast-forwards silent tail [e..nxt] at max_video_speed.
+    segs = [
+        _seg(1, 0.0, 3.0, 2.8),
+        _seg(2, 20.0, 23.0, 2.5),
+    ]
+    cfg = PlannerConfig(
+        min_audio_speed=0.95,
+        max_audio_speed=1.40,
+        min_video_speed=0.80,
+        max_video_speed=1.50,
+        inter_sentence_gap=0.22,
+        max_bridge_gap=6.0,
+    )
+    st = PlannerState()
+    plan_segments(segs, st, cfg)
+
+    assert segs[0].plan is not None and segs[1].plan is not None
+    assert segs[0].plan.tempo == pytest.approx(1.0)
+    assert segs[1].plan.slow is not None
+    assert segs[1].plan.slow.from_t >= 3.0
+    assert segs[1].plan.slow.to_t == pytest.approx(20.0)
+    assert segs[1].plan.slow.factor == pytest.approx(1.50)
+    assert segs[1].plan.start == pytest.approx(20.0)
+

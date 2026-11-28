@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import base64
+import bisect
 import logging
+import os
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -55,7 +58,17 @@ from ..player.dub_audio_player import DubAudioPlayer
 from ..player.ducking import DuckController
 from ..player.mpv_backend import MpvBackend
 from ..utils.threads import run_in_thread
-from ..utils.win_shell import set_windows_window_app_properties
+from ..utils.window_placement import (
+    capture_window_placement,
+    compute_restored_rect,
+    detect_window_screen,
+    resolve_target_screen,
+)
+from ..utils.win_shell import (
+    bring_windows_window_to_front,
+    set_windows_fullscreen_border_hint,
+    set_windows_window_app_properties,
+)
 from .control_bar import ControlBar
 from .icons import load_app_icon
 from .dialogs import (
@@ -198,14 +211,25 @@ class MainWindow(QMainWindow):
         self._rotation_deg: int = 0
         self._zoom_fill: bool = False
         self._dub_starting_for_file: bool = False
+        self._pre_dub_seek_pos: float | None = None
         self._load_generation: int = 0
         self._resolving_stream: bool = False
         self._stream_probe_retries: int = 0
         self._pregenerated_captions: list[tuple[float, float, str, str]] = []
+        self._pregen_starts: list[float] = []
         self._using_pregenerated_opus: bool = False
         self._shortcuts_list: list[QShortcut] = []
         self._settings_dlg: SettingsDialog | None = None
+        self._last_title: str = APP_NAME
+        self._last_tracks_sig: tuple | None = None
+        self._closing: bool = False
         self._fullscreen_filter_installed: bool = False
+        self._fullscreen_mouse_pending: bool = False
+        self._did_initial_show: bool = False
+        self._pending_restore_screen = None
+        self._pending_restore_rect = None
+        self._pending_restore_maximized: bool = False
+        self._pending_restore_from_saved: bool = False
 
         # Virtual target playhead & coalesced scrubbing timers
         self._pending_seek_target: float | None = None
@@ -381,7 +405,7 @@ class MainWindow(QMainWindow):
         self._stream_resolved.connect(self._on_stream_resolved)
 
         # Video widget
-        self.video_widget.double_clicked.connect(self.action_toggle_fullscreen)
+        self.video_widget.double_clicked.connect(self._toggle_fullscreen_from_mouse)
         self.video_widget.wheel_delta.connect(lambda d: self.adjust_volume(d * 5))
         self.video_widget.files_dropped.connect(self.open_sources)
         self.video_widget.context_menu_requested.connect(self._show_video_context_menu)
@@ -399,7 +423,7 @@ class MainWindow(QMainWindow):
         self.control_bar.speed_selected.connect(self.set_playback_speed)
         self.control_bar.subtitles_clicked.connect(self.action_toggle_sub_visible)
         self.control_bar.playlist_clicked.connect(self.action_toggle_playlist)
-        self.control_bar.fullscreen_clicked.connect(self.action_toggle_fullscreen)
+        self.control_bar.fullscreen_clicked.connect(self._toggle_fullscreen_from_mouse)
 
         # Dub chip and toggle button
         self.control_bar.dub_toggle_clicked.connect(self.action_toggle_dub)
@@ -499,23 +523,76 @@ class MainWindow(QMainWindow):
         self._shortcuts_list.append(esc)
 
     # ------------------------------------------------------------------ Media loading
-    def open_sources(self, sources: list[str]) -> None:
+    @staticmethod
+    def _scan_media_dir(root: Path) -> list[str]:
+        """Fast recursive directory scan via os.scandir avoiding per-file stat overhead."""
+        found: list[str] = []
+        exts = MEDIA_EXTENSIONS
+        stack = [os.fspath(root)]
+        while stack:
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    entries = sorted(it, key=lambda e: e.name.lower())
+                    subdirs: list[str] = []
+                    for ent in entries:
+                        try:
+                            if ent.is_dir(follow_symlinks=False):
+                                subdirs.append(ent.path)
+                            elif ent.is_file() and os.path.splitext(ent.name)[1].lower() in exts:
+                                found.append(ent.path)
+                        except OSError:
+                            continue
+                    # Push in reverse so earlier alphabetical folders pop first cleanly
+                    for sub in reversed(subdirs):
+                        stack.append(sub)
+            except OSError:
+                continue
+        return found
+
+    def open_sources(self, sources: list[str], *, replace: bool = False) -> None:
         expanded: list[str] = []
         for src in sources:
             if "://" not in src:
                 try:
                     p = Path(src)
                     if p.is_dir():
-                        for child in sorted(p.rglob("*")):
-                            if child.is_file() and child.suffix.lower() in MEDIA_EXTENSIONS:
-                                expanded.append(str(child))
+                        expanded.extend(self._scan_media_dir(p))
                         continue
                 except OSError:
                     pass
             expanded.append(src)
         if not expanded:
             return
-        self.playlist_panel.add_items(expanded, play_first=True)
+        if replace:
+            self.playlist_panel.set_items(expanded)
+            self.playlist_panel.play_row(0)
+        else:
+            self.playlist_panel.add_items(expanded, play_first=True)
+
+    def bring_to_front(self) -> None:
+        """Restore and focus the existing window across Linux, Windows, and macOS."""
+        if self.isMinimized():
+            self.setWindowState(
+                (self.windowState() & ~Qt.WindowState.WindowMinimized)
+                | Qt.WindowState.WindowActive
+            )
+            if not self.isFullScreen():
+                self.showNormal()
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        if sys.platform.startswith("win"):
+            try:
+                bring_windows_window_to_front(int(self.winId()))
+            except Exception:
+                pass
+
+    def open_external_sources(self, sources: list[str]) -> None:
+        """Handle files opened externally (OS file manager / Finder / single-instance IPC)."""
+        if sources:
+            self.open_sources(sources, replace=True)
+        self.bring_to_front()
 
     def _reset_seek_state(self) -> None:
         self._seek_preview_timer.stop()
@@ -536,10 +613,13 @@ class MainWindow(QMainWindow):
         self._stream_probe_retries = 0
 
         self.sync.stop()
+        self._pre_dub_seek_pos = None
         self._current_source = source
         self._current_duration = 0.0
         self._pregenerated_captions.clear()
+        self._pregen_starts.clear()
         self._using_pregenerated_opus = False
+        self._last_tracks_sig = None
         self.video_widget.set_caption("", "")
         self.video_widget.set_idle(False)
         self.playlist_panel.set_current_source(source)
@@ -554,7 +634,7 @@ class MainWindow(QMainWindow):
             self.control_bar.set_position(0.0)
             self.control_bar.set_duration(0.0)
             self.video_widget.loading_overlay.show_stage("Resolving stream URL…")
-            self.setWindowTitle(f"Resolving stream… — {APP_NAME}")
+            self._set_title_if_changed(f"Resolving stream… — {APP_NAME}")
             self.status_bar.showMessage(f"Resolving stream: {source}")
             run_in_thread(self._resolve_stream_worker, token, source)
             return
@@ -588,7 +668,7 @@ class MainWindow(QMainWindow):
             self.control_bar.set_duration(0.0)
             self.video_widget.loading_overlay.hide_overlay()
             self.video_widget.set_idle(True)
-            self.setWindowTitle(APP_NAME)
+            self._set_title_if_changed(APP_NAME)
             self.status_bar.showMessage(f"Stream error: {payload}", 10000)
             self.video_widget.show_toast(f"Failed to open stream: {payload}", 6000)
             return
@@ -628,7 +708,7 @@ class MainWindow(QMainWindow):
             )
 
         title = stream.title or (Path(source).name if "://" not in source else source)
-        self.setWindowTitle(f"{title} — {APP_NAME}")
+        self._set_title_if_changed(f"{title} — {APP_NAME}")
 
     def _on_mpv_error(self, message: str) -> None:
         logger.error("mpv playback error for %s: %s", self._current_source, message)
@@ -645,10 +725,15 @@ class MainWindow(QMainWindow):
         self.status_bar.showMessage(f"Playback error: {message}", 10000)
         self.video_widget.show_toast(f"Playback failed: {message}", 6000)
 
+    def _set_title_if_changed(self, title: str) -> None:
+        if title != self._last_title:
+            self._last_title = title
+            self.setWindowTitle(title)
+
     def _on_file_loaded(self) -> None:
         self._rebuild_track_menus()
         if self.mpv.media_title:
-            self.setWindowTitle(f"{self.mpv.media_title} — {APP_NAME}")
+            self._set_title_if_changed(f"{self.mpv.media_title} — {APP_NAME}")
 
         if not self._dub_starting_for_file:
             return
@@ -680,17 +765,27 @@ class MainWindow(QMainWindow):
             return
         dur = self.mpv.duration or self._current_duration or 3600.0
         pos = self.mpv.time_pos
+        if self._pre_dub_seek_pos is not None:
+            pos = max(0.0, min(dur, self._pre_dub_seek_pos))
+            self._pre_dub_seek_pos = None
+            if abs(self.mpv.time_pos - pos) > 0.5:
+                self.mpv.seek(pos, relative=False, precision="exact")
         if dur > 3.0 and pos >= dur - 2.5:
             pos = 0.0
             self.mpv.seek(0.0, relative=False)
 
-        # Fast-path: if compressed .dub.opus exists AND matches an up-to-date .dub script (v3+), play directly
+        # Fast-path: if compressed .dub.opus exists AND matches a COMPLETE .dub script (v3+), play directly
         opus_path = dub_audio_sidecar_path(self._current_source)
         sidecar_path = DubPipeline._dub_sidecar_path(self._current_source)
         sidecar_valid = (
             sidecar_path is None
             or not sidecar_path.exists()
-            or DubPipeline._load_dub_sidecar(sidecar_path, self.cfg.dub.target_language) is not None
+            or DubPipeline._load_dub_sidecar(
+                sidecar_path,
+                self.cfg.dub.target_language,
+                duration=dur,
+                require_complete=True,
+            ) is not None
         )
         if opus_path is not None and opus_path.exists() and opus_path.stat().st_size > 0 and sidecar_valid:
             self._using_pregenerated_opus = True
@@ -718,15 +813,19 @@ class MainWindow(QMainWindow):
         segs = DubPipeline._load_dub_sidecar(sidecar, self.cfg.dub.target_language)
         if not segs:
             return
-        self._pregenerated_captions = [
+        self._pregenerated_captions = sorted(
             (
-                float(s["src_start"]),
-                float(s["src_end"]),
-                str(s.get("dst_text", "")),
-                str(s.get("src_text", "")),
-            )
-            for s in segs
-        ]
+                (
+                    float(s["src_start"]),
+                    float(s["src_end"]),
+                    str(s.get("dst_text", "")),
+                    str(s.get("src_text", "")),
+                )
+                for s in segs
+            ),
+            key=lambda x: x[0],
+        )
+        self._pregen_starts = [item[0] for item in self._pregenerated_captions]
 
     # ------------------------------------------------------------------ Actions
     def action_open_files(self) -> None:
@@ -754,14 +853,18 @@ class MainWindow(QMainWindow):
         if self._current_source and self.cfg.player.resume_position:
             self.resume_store.set(self._current_source, self.mpv.time_pos)
         self.sync.stop()
+        self._pre_dub_seek_pos = None
         self.video_widget.loading_overlay.hide_overlay()
         self.mpv.stop()
         self._current_source = ""
+        self._pregenerated_captions.clear()
+        self._pregen_starts.clear()
+        self._last_tracks_sig = None
         self.control_bar.set_media_loaded(False)
         self.control_bar.set_position(0.0)
         self.control_bar.set_duration(0.0)
         self.video_widget.set_idle(True)
-        self.setWindowTitle(APP_NAME)
+        self._set_title_if_changed(APP_NAME)
 
     def action_next(self) -> None:
         nxt = self.playlist_panel.next_source(auto_advance=False)
@@ -781,13 +884,19 @@ class MainWindow(QMainWindow):
                 self._current_duration or self.mpv.duration or 3600.0,
                 self.mpv.get_current_audio_track_index(),
             )
-            if not inside:
+            if inside:
+                self.video_widget.loading_overlay.hide_overlay()
+            else:
                 self.video_widget.loading_overlay.show_stage("dub.stage.extract")
+        elif self._dub_starting_for_file:
+            self._pre_dub_seek_pos = max(0.0, float(target))
 
     def seek_to(self, seconds: float) -> None:
         self._reset_seek_state()
         dur = self._current_duration or self.mpv.duration
         target = max(0.0, min(dur, seconds) if dur > 0 else seconds)
+        if self.mpv.is_eof and dur > 0 and target >= dur - 0.05:
+            return
         self.mpv.seek(target, relative=False, precision="exact")
         self._last_seek_dispatch_ts = time.monotonic()
         self.control_bar.set_position(target)
@@ -802,8 +911,8 @@ class MainWindow(QMainWindow):
 
         now = time.monotonic()
         dt = now - self._last_seek_input_ts
-        self._last_seek_input_ts = now
 
+        dur = self._current_duration or self.mpv.duration
         if self._pending_seek_target is not None and (
             self._seek_scrubbing
             or self._seek_settle_timer.isActive()
@@ -811,33 +920,52 @@ class MainWindow(QMainWindow):
             or dt < 0.75
         ):
             base = self._pending_seek_target
+        elif self.mpv.is_eof and dur > 0:
+            base = dur
         else:
             base = self.mpv.time_pos
 
-        dur = self._current_duration or self.mpv.duration
         target = max(0.0, base + delta)
         if dur > 0:
             target = min(dur, target)
-        self._pending_seek_target = target
+        actual_delta = target - base
 
+        # Never advance/accumulate past EOF (or below 00:00), and avoid false dub buffering at EOF
+        if (delta > 0 and self.mpv.is_eof) or abs(actual_delta) < 0.05:
+            if self._seek_scrubbing and abs(self._seek_osd_accum) >= 0.5:
+                self._seek_settle_timer.start()
+            return
+
+        self._last_seek_input_ts = now
+        self._pending_seek_target = target
         self.control_bar.set_position(target)
 
-        direction = 1 if delta > 0 else -1
+        direction = 1 if actual_delta > 0 else -1
         if dt >= 0.45 or direction != self._last_osd_sign:
-            self._seek_osd_accum = delta
+            self._seek_osd_accum = actual_delta
         else:
-            self._seek_osd_accum += delta
+            self._seek_osd_accum += actual_delta
         self._last_osd_sign = direction
 
-        icon = "⏩" if direction > 0 else "⏪"
+        icon_name = "seek_forward" if direction > 0 else "seek_backward"
         if dt >= 0.15 and not self._seek_scrubbing and not self.mpv.is_seek_in_flight:
-            if abs(self._seek_osd_accum) > abs(delta) + 0.1:
+            if abs(self._seek_osd_accum) > abs(actual_delta) + 0.1:
                 sign = "+" if self._seek_osd_accum > 0 else ""
-                osd_txt = f"{icon} {sign}{self._seek_osd_accum:.0f}s  ({format_time(target)})"
+                self.video_widget.show_osd(
+                    f"{sign}{self._seek_osd_accum:.0f}s",
+                    800,
+                    icon_name=icon_name,
+                    detail=format_time(target),
+                    icon_color="#fb923c",
+                )
             else:
-                sign = "+" if delta > 0 else ""
-                osd_txt = f"{icon} {sign}{delta:.0f}s"
-            self.video_widget.show_osd(osd_txt, 800)
+                sign = "+" if actual_delta > 0 else ""
+                self.video_widget.show_osd(
+                    f"{sign}{actual_delta:.0f}s",
+                    800,
+                    icon_name=icon_name,
+                    icon_color="#fb923c",
+                )
 
             self._seek_preview_timer.stop()
             self._seek_settle_timer.stop()
@@ -850,8 +978,11 @@ class MainWindow(QMainWindow):
         self._seek_scrubbing = True
         sign = "+" if self._seek_osd_accum > 0 else ""
         self.video_widget.show_osd(
-            f"{icon} {sign}{self._seek_osd_accum:.0f}s  ({format_time(target)})",
+            f"{sign}{self._seek_osd_accum:.0f}s",
             800,
+            icon_name=icon_name,
+            detail=format_time(target),
+            icon_color="#fb923c",
         )
         if not self.mpv.is_seek_in_flight and (now - self._last_seek_dispatch_ts) >= 0.085:
             self._seek_preview_timer.stop()
@@ -892,23 +1023,27 @@ class MainWindow(QMainWindow):
 
     def adjust_volume(self, delta: int) -> None:
         self.set_volume(self.cfg.player.volume + delta)
-        self.video_widget.show_osd(f"🔊 {self.cfg.player.volume}%", 800)
+        vol = self.cfg.player.volume
+        icon_name = "volume_muted" if vol <= 0 else ("volume_low" if vol <= 50 else "volume_high")
+        self.video_widget.show_osd(f"{vol}%", 800, icon_name=icon_name)
 
     def action_toggle_mute(self) -> None:
         muted = not self.control_bar._muted
         self.control_bar.set_muted(muted)
         self.sync.set_user_mute(muted)
         if muted:
-            self.video_widget.show_osd("🔇 Muted", 800)
+            self.video_widget.show_osd("Muted", 800, icon_name="volume_muted", icon_color="#f87171")
         else:
-            self.video_widget.show_osd(f"🔊 {self.cfg.player.volume}%", 800)
+            vol = self.cfg.player.volume
+            icon_name = "volume_muted" if vol <= 0 else ("volume_low" if vol <= 50 else "volume_high")
+            self.video_widget.show_osd(f"{vol}%", 800, icon_name=icon_name)
 
     def set_playback_speed(self, speed: float) -> None:
         spd = round(max(0.25, min(4.0, speed)), 2)
         self.mpv.set_speed(spd)
         self.control_bar.set_speed(spd)
         self.sync.handle_user_speed_change(spd)
-        self.video_widget.show_osd(f"⚡ {spd:.2g}×", 800)
+        self.video_widget.show_osd(f"{spd:.2g}×", 800, icon_name="speed", icon_color="#fb923c")
 
     def action_replay_sentence(self) -> None:
         pos = self.mpv.time_pos
@@ -937,7 +1072,7 @@ class MainWindow(QMainWindow):
             self.seek_to(target_pos)
         else:
             self.seek_relative(-5.0)
-        self.video_widget.show_osd("↺ Replay Sentence", 800)
+        self.video_widget.show_osd("Replay Sentence", 800, icon_name="replay", icon_color="#fb923c")
 
     def action_ab_loop(self) -> None:
         self.video_widget.show_toast(self.mpv.cycle_ab_loop(), 2000)
@@ -1029,10 +1164,16 @@ class MainWindow(QMainWindow):
                 else:
                     opus_path = dub_audio_sidecar_path(self._current_source)
                     sidecar_path = DubPipeline._dub_sidecar_path(self._current_source)
+                    dur = self._current_duration or self.mpv.duration or 3600.0
                     sidecar_valid = (
                         sidecar_path is None
                         or not sidecar_path.exists()
-                        or DubPipeline._load_dub_sidecar(sidecar_path, self.cfg.dub.target_language) is not None
+                        or DubPipeline._load_dub_sidecar(
+                            sidecar_path,
+                            self.cfg.dub.target_language,
+                            duration=dur,
+                            require_complete=True,
+                        ) is not None
                     )
                     if opus_path is not None and opus_path.exists() and opus_path.stat().st_size > 0 and sidecar_valid:
                         self._using_pregenerated_opus = True
@@ -1053,20 +1194,23 @@ class MainWindow(QMainWindow):
                         self.mpv.pause()
                         self.sync.start_for_media(
                             self._current_source,
-                            self._current_duration or 3600.0,
+                            self._current_duration or self.mpv.duration or 3600.0,
                             self.mpv.time_pos,
                             self.mpv.get_current_audio_track_index(),
                         )
                         self.video_widget.show_toast("Dubbing enabled", 1500)
         else:
+            was_internal_pause = self.sync.is_active and self.sync.is_internal_pause()
             self.cfg.dub.enabled = False
             self.act_dub_toggle.setChecked(False)
             self.control_bar.set_dub_enabled(False)
             self.control_bar.dub_chip.set_state("off")
             self._using_pregenerated_opus = False
             self._pregenerated_captions.clear()
+            self._pregen_starts.clear()
             self.video_widget.set_caption("", "")
             self.sync.stop()
+            self._pre_dub_seek_pos = None
             self.video_widget.loading_overlay.hide_overlay()
             # Restore original internal audio track in mpv so user can hear the original main stream audio
             atracks = self.mpv.get_audio_tracks()
@@ -1077,6 +1221,8 @@ class MainWindow(QMainWindow):
                 self.mpv.set_audio_track(atracks[0]["id"])
             self.mpv.set_mute(self.control_bar._muted)
             self.mpv.set_volume(self.cfg.player.volume)
+            if was_internal_pause:
+                self.mpv.play()
             self.video_widget.show_toast("Dubbing disabled — playing original audio", 1500)
             self.status_bar.showMessage("Dubbing disabled — playing original audio", 3000)
 
@@ -1086,6 +1232,7 @@ class MainWindow(QMainWindow):
         self.control_bar.set_dub_enabled(False)
         self.control_bar.dub_chip.set_state("off")
         self.sync.stop()
+        self._pre_dub_seek_pos = None
         self.video_widget.loading_overlay.hide_overlay()
         atracks = self.mpv.get_audio_tracks()
         orig_track = next((t for t in atracks if not t.get("external")), None)
@@ -1137,42 +1284,91 @@ class MainWindow(QMainWindow):
         )
 
     # ------------------------------------------------------------------ Fullscreen / UI helpers
+    def _toggle_fullscreen_from_mouse(self) -> None:
+        """Toggle fullscreen from mouse click / double-click smoothly.
+
+        On Windows, shrinking a fullscreen window synchronously inside WM_LBUTTONDBLCLK
+        or WM_LBUTTONUP shrinks the window out from under the active cursor / pressed button
+        and causes DWM transition stutter. Deferring until after mouse release finishes the
+        button/click event cleanly before transitioning.
+        """
+        if not sys.platform.startswith("win"):
+            self.action_toggle_fullscreen()
+            return
+        if self._fullscreen_mouse_pending:
+            return
+        self._fullscreen_mouse_pending = True
+        self._finish_deferred_fullscreen_toggle(retries_left=12)
+
+    def _finish_deferred_fullscreen_toggle(self, retries_left: int = 0) -> None:
+        if not self._fullscreen_mouse_pending:
+            return
+        if retries_left > 0 and (QApplication.mouseButtons() & Qt.MouseButton.LeftButton):
+            QTimer.singleShot(15, lambda r=retries_left - 1: self._finish_deferred_fullscreen_toggle(r))
+            return
+        QTimer.singleShot(0, self._run_deferred_fullscreen_toggle)
+
+    def _run_deferred_fullscreen_toggle(self) -> None:
+        if not self._fullscreen_mouse_pending:
+            return
+        self._fullscreen_mouse_pending = False
+        self.action_toggle_fullscreen()
+
+    def _apply_windows_fullscreen_border_hint(self, enabled: bool) -> None:
+        if not sys.platform.startswith("win"):
+            return
+        win_handle = self.windowHandle()
+        if win_handle is not None and enabled:
+            try:
+                ni = win_handle.nativeInterface()
+                set_border = getattr(ni, "setHasBorderInFullScreen", None)
+                if callable(set_border):
+                    set_border(True)
+            except Exception:
+                pass
+        try:
+            hwnd = int(self.winId())
+        except Exception:
+            hwnd = 0
+        if hwnd:
+            set_windows_fullscreen_border_hint(hwnd, enabled)
+
     def action_toggle_fullscreen(self) -> None:
+        self._fullscreen_mouse_pending = False
         if self.isFullScreen():
             self._exit_fullscreen()
         else:
             self._pre_fullscreen_was_maximized = self.isMaximized()
             self._pre_fullscreen_geom = self.normalGeometry() if self.isMaximized() else self.geometry()
 
-            is_wayland = QGuiApplication.platformName().startswith("wayland")
-            if is_wayland:
-                # On Wayland, top-level geometry() is origin-relative; rely on the compositor-assigned screen.
-                win_handle = self.windowHandle()
-                target_screen = (
-                    self.screen()
-                    or (win_handle.screen() if win_handle is not None else None)
-                    or QApplication.primaryScreen()
-                )
-            else:
-                center = self.frameGeometry().center()
-                target_screen = QApplication.screenAt(center) or self.screen() or QApplication.primaryScreen()
+            target_screen = detect_window_screen(self)
 
             win_handle = self.windowHandle()
             if win_handle is not None and target_screen is not None and win_handle.screen() != target_screen:
                 win_handle.setScreen(target_screen)
 
-            self.menuBar().hide()
-            self.status_bar.hide()
-            app_inst = QCoreApplication.instance()
-            if app_inst and not self._fullscreen_filter_installed:
-                app_inst.installEventFilter(self)
-                self._fullscreen_filter_installed = True
-            self.showFullScreen()
-            self.activateWindow()
-            self.control_bar.show()
-            self.control_bar.set_fullscreen(True)
-            self.unsetCursor()
-            self.video_widget.unsetCursor()
+            # Batch chrome hiding + fullscreen transition into a single paint/FBO resize
+            self.setUpdatesEnabled(False)
+            try:
+                self.menuBar().hide()
+                self.status_bar.hide()
+                self.control_bar.show()
+                self.control_bar.set_fullscreen(True)
+                app_inst = QCoreApplication.instance()
+                if app_inst and not self._fullscreen_filter_installed:
+                    app_inst.installEventFilter(self)
+                    self._fullscreen_filter_installed = True
+                if sys.platform.startswith("win"):
+                    self._apply_windows_fullscreen_border_hint(True)
+                self.showFullScreen()
+                if sys.platform.startswith("win"):
+                    self._apply_windows_fullscreen_border_hint(True)
+                self.activateWindow()
+                self.unsetCursor()
+                self.video_widget.unsetCursor()
+            finally:
+                self.setUpdatesEnabled(True)
+            self.video_widget.update()
             self._autohide_timer.start(int(max(1, getattr(self.cfg.player, "controls_autohide_s", 2)) * 1000))
 
     def _exit_fullscreen(self) -> None:
@@ -1183,25 +1379,36 @@ class MainWindow(QMainWindow):
             if app_inst and self._fullscreen_filter_installed:
                 app_inst.removeEventFilter(self)
                 self._fullscreen_filter_installed = False
-            if getattr(self, "_pre_fullscreen_was_maximized", False):
-                self.setWindowState(
-                    (self.windowState() & ~Qt.WindowState.WindowFullScreen)
-                    | Qt.WindowState.WindowMaximized
-                )
-            else:
-                self.showNormal()
-                pre_geom = getattr(self, "_pre_fullscreen_geom", None)
-                if pre_geom is not None and pre_geom.isValid():
-                    if QGuiApplication.platformName().startswith("wayland"):
-                        self.resize(pre_geom.size())
-                    else:
-                        self.setGeometry(pre_geom)
-            self.menuBar().show()
-            self.status_bar.show()
-            self.control_bar.show()
-            self.control_bar.set_fullscreen(False)
-            self.unsetCursor()
-            self.video_widget.unsetCursor()
+
+            # Batch chrome restoration + window un-fullscreen into ONE atomic resize/repaint
+            # (eliminates multi-step layout jumps, white background flashes, and repeated GL FBO reallocs).
+            self.setUpdatesEnabled(False)
+            try:
+                self.menuBar().show()
+                self.status_bar.show()
+                self.control_bar.show()
+                self.control_bar.set_fullscreen(False)
+                if getattr(self, "_pre_fullscreen_was_maximized", False):
+                    self.setWindowState(
+                        (self.windowState() & ~Qt.WindowState.WindowFullScreen)
+                        | Qt.WindowState.WindowMaximized
+                    )
+                else:
+                    self.showNormal()
+                    pre_geom = getattr(self, "_pre_fullscreen_geom", None)
+                    if pre_geom is not None and pre_geom.isValid():
+                        if QGuiApplication.platformName().startswith("wayland"):
+                            if self.size() != pre_geom.size():
+                                self.resize(pre_geom.size())
+                        elif self.geometry() != pre_geom:
+                            self.setGeometry(pre_geom)
+                if sys.platform.startswith("win"):
+                    self._apply_windows_fullscreen_border_hint(False)
+                self.unsetCursor()
+                self.video_widget.unsetCursor()
+            finally:
+                self.setUpdatesEnabled(True)
+            self.video_widget.update()
 
     def _hide_controls_in_fullscreen(self) -> None:
         if not self.isFullScreen():
@@ -1259,7 +1466,7 @@ class MainWindow(QMainWindow):
         if role == "ai":
             fg, bg, border = ("#86efac", "rgba(22, 101, 52, 0.35)", "#22c55e") if dark else ("#166534", "#dcfce7", "#22c55e")
         elif role == "mithi":
-            fg, bg, border = ("#7dd3fc", "rgba(3, 105, 161, 0.35)", "#38bdf8") if dark else ("#0369a1", "#e0f2fe", "#0284c7")
+            fg, bg, border = ("#fdba74", "rgba(234, 88, 12, 0.24)", "#f97316") if dark else ("#c2410c", "#ffedd5", "#ea580c")
         else:
             fg, bg, border = ("#94a3b8", "rgba(255, 255, 255, 0.04)", "#2b3446") if dark else ("#475569", "#f1f5f9", "#cbd5e1")
         lbl.setStyleSheet(
@@ -1285,6 +1492,8 @@ class MainWindow(QMainWindow):
 
     def open_settings(self, tab: int = 0) -> None:
         dlg = self._settings_dlg
+        devices = self.mpv.cached_audio_devices()
+        need_probe = not self.mpv.has_cached_audio_devices
         if dlg is None or getattr(dlg, "_ui_lang_at_build", None) != self.cfg.ui.language:
             if dlg is not None:
                 dlg.deleteLater()
@@ -1295,7 +1504,7 @@ class MainWindow(QMainWindow):
                 model_manager=self.model_manager,
                 tts=self.tts,
                 dub_player=self.dub_player,
-                audio_devices=self.mpv.get_audio_devices(),
+                audio_devices=devices,
                 initial_tab=tab,
                 parent=self,
             )
@@ -1303,7 +1512,14 @@ class MainWindow(QMainWindow):
             dlg.settings_applied.connect(lambda _c, d=dlg: d.refresh_theme())
             self._settings_dlg = dlg
         else:
-            dlg.prepare_open(self.cfg, self.mpv.get_audio_devices(), initial_tab=tab)
+            dlg.prepare_open(self.cfg, devices, initial_tab=tab)
+
+        if need_probe:
+            run_in_thread(
+                self.mpv.get_audio_devices,
+                on_finished=lambda devs, d=dlg: d.update_audio_devices(devs) if not self._closing else None,
+                on_error=lambda _err: None,
+            )
         dlg.exec()
 
     def _apply_new_config(self, new_cfg: AppConfig) -> None:
@@ -1364,7 +1580,9 @@ class MainWindow(QMainWindow):
         self.control_bar.set_position(pos)
         if self._using_pregenerated_opus and self._pregenerated_captions:
             dst, src = "", ""
-            for s_t, e_t, d_txt, s_txt in self._pregenerated_captions:
+            hi = bisect.bisect_right(self._pregen_starts, pos)
+            for idx in range(hi - 1, max(-1, hi - 4), -1):
+                s_t, e_t, d_txt, s_txt = self._pregenerated_captions[idx]
                 if s_t <= pos <= e_t + 0.3:
                     dst = d_txt if self.cfg.dub.show_dub_captions else ""
                     src = s_txt if self.cfg.dub.show_source_captions else ""
@@ -1379,9 +1597,8 @@ class MainWindow(QMainWindow):
         if not self._current_source:
             self.control_bar.set_paused(True)
             return
-        if paused and self.sync.is_active and (self.sync.is_internal_pause() or self.mpv.is_eof):
-            # Video pause was triggered internally by SyncController (startup/hold/buffering)
-            # or at video EOF while dubbed audio is still finishing;
+        if paused and self.sync.is_active and self.sync.is_internal_pause():
+            # Video pause was triggered internally by SyncController (startup/hold/buffering/eof-pending);
             # never treat it as a user pause (which would pause dub audio and deadlock!).
             return
         self.control_bar.set_paused(paused)
@@ -1402,6 +1619,11 @@ class MainWindow(QMainWindow):
             nxt = self.playlist_panel.next_source(auto_advance=True)
             if nxt:
                 self._load_media(nxt)
+                return
+        # Video finished cleanly: pause on final frame and show Play/Resume button
+        self._reset_seek_state()
+        self.mpv.pause()
+        self.control_bar.set_paused(True)
 
     def action_toggle_play_pause(self) -> None:
         if not self._current_source or self._resolving_stream:
@@ -1409,7 +1631,17 @@ class MainWindow(QMainWindow):
         if self.sync.is_active and self.sync.is_waiting_for_chunk():
             self.video_widget.show_toast(tr("dub.waiting_for_chunk"))
             return
-        if self.sync.is_active and (self.sync.is_internal_pause() or self.mpv.is_eof):
+        if self.sync.is_active and self.sync.is_internal_pause():
+            return
+        dur = self._current_duration or self.mpv.duration
+        at_eof = self.mpv.is_eof or (
+            dur > 1.0 and self.mpv.time_pos >= dur - 0.35 and self.mpv.is_paused
+        )
+        if at_eof:
+            self.seek_to(0.0)
+            if not (self.sync.is_active and self.sync.is_waiting_for_chunk()):
+                self.mpv.play()
+                self.control_bar.set_paused(False)
             return
         self.mpv.toggle_pause()
 
@@ -1417,6 +1649,7 @@ class MainWindow(QMainWindow):
         """Restore original audio cleanly when detected video language matches target language."""
         self._dub_starting_for_file = False
         self.sync.stop()
+        self._pre_dub_seek_pos = None
         self.video_widget.loading_overlay.hide_overlay()
         atracks = self.mpv.get_audio_tracks()
         orig_track = next((t for t in atracks if not t.get("external")), None)
@@ -1439,7 +1672,7 @@ class MainWindow(QMainWindow):
         else:
             self.video_widget.loading_overlay.hide_overlay()
         if self._current_source:
-            self.setWindowTitle(f"{title_base} [{label}] — {APP_NAME}")
+            self._set_title_if_changed(f"{title_base} [{label}] — {APP_NAME}")
         self.status_bar.showMessage(f"Dubbing: {label}")
 
     def _on_tts_engine_changed(self, engine: str) -> None:
@@ -1502,7 +1735,7 @@ class MainWindow(QMainWindow):
             self.video_widget.loading_overlay.hide_overlay()
             if st == "off" and self._current_source:
                 title_base = Path(self._current_source).name if "://" not in self._current_source else self._current_source
-                self.setWindowTitle(f"{title_base} — {APP_NAME}")
+                self._set_title_if_changed(f"{title_base} — {APP_NAME}")
             if st == "off":
                 self._tts_badge.setText("TTS: —")
                 self._apply_badge_style(self._tts_badge, "neutral")
@@ -1516,7 +1749,7 @@ class MainWindow(QMainWindow):
         self.video_widget.loading_overlay.hide_overlay()
         if buffering and self._current_source:
             title_base = Path(self._current_source).name if "://" not in self._current_source else self._current_source
-            self.setWindowTitle(f"{title_base} [{tr('dub.waiting')}] — {APP_NAME}")
+            self._set_title_if_changed(f"{title_base} [{tr('dub.waiting')}] — {APP_NAME}")
             self.status_bar.showMessage(tr("dub.waiting"))
 
     def _on_ready_until_changed(self, ready_until: float) -> None:
@@ -1531,8 +1764,18 @@ class MainWindow(QMainWindow):
         self.cfg.player.shuffle = enabled
 
     def _rebuild_track_menus(self, _tracks=None) -> None:
+        atracks = self.mpv.get_audio_tracks()
+        stracks = self.mpv.get_subtitle_tracks()
+        sig = (
+            tuple((t.get("id"), t.get("lang", ""), t.get("title", ""), bool(t.get("selected"))) for t in atracks),
+            tuple((t.get("id"), t.get("lang", ""), t.get("title", ""), bool(t.get("selected"))) for t in stracks),
+        )
+        if sig == self._last_tracks_sig:
+            return
+        self._last_tracks_sig = sig
+
         self.m_audio_tracks.clear()
-        for t in self.mpv.get_audio_tracks():
+        for t in atracks:
             tid = t.get("id")
             label = f"#{tid} {t.get('lang', '')} {t.get('title', '')}".strip()
             a = self.m_audio_tracks.addAction(label, lambda _=False, i=tid: self.select_audio_track(i))
@@ -1540,7 +1783,7 @@ class MainWindow(QMainWindow):
             a.setChecked(bool(t.get("selected")))
 
         self.m_sub_tracks.clear()
-        for t in self.mpv.get_subtitle_tracks():
+        for t in stracks:
             tid = t.get("id")
             label = f"#{tid} {t.get('lang', '')} {t.get('title', '')}".strip()
             a = self.m_sub_tracks.addAction(label, lambda _=False, i=tid: self.mpv.set_subtitle_track(i))
@@ -1560,15 +1803,122 @@ class MainWindow(QMainWindow):
         menu.exec(global_pos)
 
     def _restore_geometry(self) -> None:
-        if self.cfg.window.remember_geometry and self.cfg.window.geometry:
+        wcfg = self.cfg.window
+        screens = QApplication.screens()
+        primary = QApplication.primaryScreen()
+        has_explicit_saved = bool(
+            wcfg.remember_geometry
+            and (wcfg.window_rect or wcfg.screen_name or wcfg.screen_serial or wcfg.screen_model)
+        )
+        has_legacy_blob = bool(wcfg.remember_geometry and wcfg.geometry and not has_explicit_saved)
+
+        if has_legacy_blob:
+            # Seamless upgrade path for pre-existing config.json containing only Qt base64 geometry
             try:
-                self.restoreGeometry(QByteArray.fromBase64(self.cfg.window.geometry.encode("ascii")))
+                self.restoreGeometry(QByteArray.fromBase64(wcfg.geometry.encode("ascii")))
+                g = self.normalGeometry() if self.isMaximized() else self.geometry()
+                if g.isValid() and g.width() >= 200 and g.height() >= 200:
+                    wcfg.window_rect = [g.x(), g.y(), g.width(), g.height()]
+                wcfg.maximized = self.isMaximized()
+                has_explicit_saved = True
             except Exception:
                 pass
+
+        target_screen, matched_saved = resolve_target_screen(
+            screens, wcfg, primary_screen=primary
+        )
+        if target_screen is not None:
+            rect = compute_restored_rect(
+                target_screen,
+                wcfg.window_rect if has_explicit_saved else None,
+                wcfg.screen_geometry if has_explicit_saved else None,
+                matched_saved=matched_saved,
+                default_size=(1120, 680),
+                min_size=(720, 480),
+            )
+            self._pending_restore_screen = target_screen
+            self._pending_restore_rect = rect
+            self._pending_restore_maximized = bool(has_explicit_saved and wcfg.maximized)
+            self._pending_restore_from_saved = has_explicit_saved
+
+            win_handle = self.windowHandle()
+            if win_handle is not None and win_handle.screen() != target_screen:
+                try:
+                    win_handle.setScreen(target_screen)
+                except Exception:
+                    pass
+            if QGuiApplication.platformName().startswith("wayland"):
+                self.resize(rect.size())
+            else:
+                self.setGeometry(rect)
+
         if self.width() < 720 or self.height() < 480:
             self.resize(1120, 680)
-        if self.cfg.window.always_on_top:
+        if wcfg.always_on_top:
             self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+
+    def _apply_initial_monitor_placement(self) -> None:
+        """Anchor window cleanly onto the resolved target monitor on first show (handles Windows mixed-DPI & maximized)."""
+        target_screen = self._pending_restore_screen
+        target_rect = self._pending_restore_rect
+        want_max = self._pending_restore_maximized
+        from_saved = self._pending_restore_from_saved
+        if target_screen is None or target_rect is None:
+            return
+        if target_screen not in QApplication.screens():
+            return
+
+        win_handle = self.windowHandle()
+        if win_handle is not None and win_handle.screen() != target_screen:
+            try:
+                win_handle.setScreen(target_screen)
+            except Exception:
+                pass
+
+        is_wayland = QGuiApplication.platformName().startswith("wayland")
+        if is_wayland:
+            if want_max and not self.isMaximized() and not self.isFullScreen():
+                self.showMaximized()
+            return
+
+        # Respect explicit showMaximized() called externally (e.g. caller/test) when no saved state overrides it
+        if not from_saved and (self.isMaximized() or self.isFullScreen()):
+            return
+
+        if want_max:
+            if not self.isFullScreen():
+                if self.isMaximized():
+                    if detect_window_screen(self) != target_screen:
+                        self.showNormal()
+                        self.setGeometry(target_rect)
+                        self.showMaximized()
+                else:
+                    if self.geometry() != target_rect:
+                        self.setGeometry(target_rect)
+                    self.showMaximized()
+        elif not self.isFullScreen() and not self.isMaximized():
+            if self.geometry() != target_rect or detect_window_screen(self) != target_screen:
+                self.setGeometry(target_rect)
+                if sys.platform.startswith("win"):
+                    # Guard against Windows mixed-DPI WM_DPICHANGED shifting pos on initial show
+                    QTimer.singleShot(
+                        0,
+                        lambda s=target_screen, r=target_rect: self._verify_windows_initial_rect(s, r),
+                    )
+
+    def _verify_windows_initial_rect(self, target_screen, target_rect) -> None:
+        if self.isFullScreen() or self.isMaximized():
+            return
+        if target_screen in QApplication.screens() and detect_window_screen(self) != target_screen:
+            self.setGeometry(target_rect)
+
+    def _capture_window_placement(self) -> None:
+        capture_window_placement(
+            self,
+            self.cfg.window,
+            pre_fullscreen_geom=getattr(self, "_pre_fullscreen_geom", None),
+            pre_fullscreen_maximized=bool(getattr(self, "_pre_fullscreen_was_maximized", False)),
+        )
 
     def _ensure_windows_taskbar_properties(self) -> None:
         if not sys.platform.startswith("win"):
@@ -1584,29 +1934,61 @@ class MainWindow(QMainWindow):
     def showEvent(self, event: QShowEvent) -> None:
         self._ensure_windows_taskbar_properties()
         super().showEvent(event)
+        if not self._did_initial_show:
+            self._did_initial_show = True
+            self._apply_initial_monitor_placement()
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        self._closing = True
         self._reset_seek_state()
+        self._autohide_timer.stop()
         app_inst = QCoreApplication.instance()
         if app_inst and self._fullscreen_filter_installed:
             app_inst.removeEventFilter(self)
             self._fullscreen_filter_installed = False
+
+        # Snapshot memory-only state (position + monitor/rect) BEFORE hiding window
         if self._current_source and self.cfg.player.resume_position:
-            self.resume_store.set(self._current_source, self.mpv.time_pos)
-        self.resume_store.flush()
-        self.recent_store.flush()
+            try:
+                self.resume_store.set(self._current_source, self.mpv.time_pos)
+            except Exception:
+                pass
+        try:
+            self._capture_window_placement()
+        except Exception as exc:
+            logger.debug("Window placement capture skipped on close: %s", exc)
 
-        if self.cfg.window.remember_geometry and not self.isFullScreen():
-            self.cfg.window.geometry = bytes(self.saveGeometry().toBase64()).decode("ascii")
-
-        save_config(self.cfg, self.paths.config_file)
+        # Silence audio & detach OpenGL render context while valid, then hide immediately
         self.sync.stop()
+        self.pipeline.shutdown()
+        self.mpv.set_mute(True)
+        self.mpv.pause()
+        self.video_widget.shutdown()
+        if self.isVisible():
+            self.hide()
+
+        # Run non-GUI persistence & worker shutdowns concurrently for ultra-fast close
+        def _persist_state() -> None:
+            try:
+                self.resume_store.flush()
+                self.recent_store.flush()
+                save_config(self.cfg, self.paths.config_file)
+            except Exception as exc:
+                logger.warning("Failed to persist state on close: %s", exc)
+
         from PySide6.QtCore import QThreadPool
 
         QThreadPool.globalInstance().clear()
-        self.tts.shutdown()
-        self.dub_player.shutdown()
-        self.video_widget.shutdown()
+        workers = [
+            threading.Thread(target=_persist_state, name="CloseSave", daemon=True),
+            threading.Thread(target=self.tts.shutdown, name="CloseTTS", daemon=True),
+            threading.Thread(target=self.dub_player.shutdown, name="CloseDub", daemon=True),
+        ]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join(timeout=0.35)
+
         self.mpv.shutdown()
         self.cache.close()
         super().closeEvent(event)

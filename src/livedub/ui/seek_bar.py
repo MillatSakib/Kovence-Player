@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 from PySide6.QtCore import QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QLinearGradient, QMouseEvent, QPainter, QPaintEvent, QPen
 from PySide6.QtWidgets import QSlider, QToolTip, QWidget
@@ -10,6 +12,8 @@ from .theme import is_dark_theme
 
 
 def format_time(seconds: float) -> str:
+    if not isinstance(seconds, (int, float)) or not math.isfinite(seconds):
+        return "00:00"
     s = max(0, int(round(seconds)))
     h, rem = divmod(s, 3600)
     m, sec = divmod(rem, 60)
@@ -142,13 +146,13 @@ class SeekBar(QSlider):
                 p.setBrush(QColor(16, 185, 129, 175))
                 p.drawRoundedRect(QRectF(x1, track_y, x2 - x1, track_h), radius, radius)
 
-        # 3. Played progress bar
+        # 3. Played progress bar (unified Kovence orange accent)
         frac = max(0.0, min(1.0, float(self.value()) / max(1, self.maximum())))
         fill_w = frac * track_w
         if fill_w > 0.5:
             grad = QLinearGradient(track_left, 0.0, track_left + fill_w, 0.0)
-            grad.setColorAt(0.0, QColor("#2563eb"))
-            grad.setColorAt(1.0, QColor("#60a5fa") if dark else QColor("#3b82f6"))
+            grad.setColorAt(0.0, QColor("#ea580c"))
+            grad.setColorAt(1.0, QColor("#fb923c") if dark else QColor("#f97316"))
             p.setBrush(grad)
             p.drawRoundedRect(QRectF(track_left, track_y, fill_w, track_h), radius, radius)
 
@@ -157,10 +161,10 @@ class SeekBar(QSlider):
         knob_y = h / 2.0
         knob_r = 7.2 if active else 5.4
         if active:
-            p.setBrush(QColor(59, 130, 246, 65))
+            p.setBrush(QColor(249, 115, 22, 65))
             p.drawEllipse(QRectF(knob_x - (knob_r + 3.5), knob_y - (knob_r + 3.5), (knob_r + 3.5) * 2.0, (knob_r + 3.5) * 2.0))
 
-        p.setPen(QPen(QColor("#3b82f6"), 2.0))
+        p.setPen(QPen(QColor("#f97316") if dark else QColor("#ea580c"), 2.0))
         p.setBrush(QColor("#ffffff"))
         p.drawEllipse(QRectF(knob_x - knob_r, knob_y - knob_r, knob_r * 2.0, knob_r * 2.0))
         p.end()

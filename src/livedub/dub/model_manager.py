@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import logging
@@ -160,14 +161,17 @@ class ModelDownloadTask(QObject):
             start_t = time.monotonic()
             session_bytes = 0
 
+            target_root = self.target_dir.resolve()
             for f in files:
                 if self._cancel_event.is_set():
                     self.finished.emit(self.model_id, False, "Cancelled")
                     return
 
-                dest = self.target_dir / f.path
+                dest = (self.target_dir / f.path).resolve()
+                if not dest.is_relative_to(target_root):
+                    raise RuntimeError(f"Unsafe repository file path rejected: {f.path}")
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                part = self.target_dir / f"{f.path}.part"
+                part = Path(f"{dest}.part")
 
                 if dest.exists() and (f.size == 0 or dest.stat().st_size == f.size):
                     if f.sha256 and sha256_file(dest) == f.sha256:
@@ -237,6 +241,8 @@ class ModelDownloadTask(QObject):
                             raise
 
                 # Verify size & sha256
+                if not part.exists():
+                    raise RuntimeError(f"Missing downloaded temporary file for {f.path}")
                 if f.size > 0 and part.stat().st_size != f.size:
                     part.unlink(missing_ok=True)
                     raise RuntimeError(
@@ -249,7 +255,14 @@ class ModelDownloadTask(QObject):
                         part.unlink(missing_ok=True)
                         raise RuntimeError(f"Checksum mismatch for {f.path}")
 
-                os.replace(part, dest)
+                for replace_try in range(3):
+                    try:
+                        os.replace(part, dest)
+                        break
+                    except PermissionError:
+                        if replace_try == 2:
+                            raise
+                        time.sleep(0.2 * (replace_try + 1))
 
             # Write manifest
             manifest = {
@@ -281,8 +294,12 @@ class ModelDownloadTask(QObject):
                     logger.warning("Could not patch Mithi on install: %s", p_err)
 
             self.finished.emit(self.model_id, True, "Installed")
-        except PermissionError as exc:
-            self.finished.emit(self.model_id, False, f"Permission denied: {exc}")
+        except OSError as exc:
+            if exc.errno == errno.ENOSPC:
+                self.finished.emit(self.model_id, False, "Disk full while downloading model.")
+            else:
+                logger.exception("Model download OS error for %s", self.model_id)
+                self.finished.emit(self.model_id, False, str(exc))
         except Exception as exc:
             logger.exception("Model download failed for %s", self.model_id)
             self.finished.emit(self.model_id, False, str(exc))
@@ -360,7 +377,10 @@ class ModelManager(QObject):
             model_bin = mdir / "model.bin"
             if model_bin.exists() and model_bin.stat().st_size > 0 and (mdir / "config.json").exists():
                 return "installed"
-        if any(mdir.iterdir()):
+        try:
+            if any(mdir.iterdir()):
+                return "corrupted"
+        except OSError:
             return "corrupted"
         return "not_installed"
 
@@ -375,6 +395,9 @@ class ModelManager(QObject):
         asr_compute: str = "auto",
     ) -> ModelDownloadTask:
         self.invalidate_cache(model_id)
+        existing = self._tasks.pop(model_id, None)
+        if existing is not None:
+            existing.cancel()
         target_dir = self.models_root / model_id
         task = ModelDownloadTask(
             model_id=model_id,
@@ -403,6 +426,16 @@ class ModelManager(QObject):
         if task is not None:
             task.cancel()
         ASREngine.instance().unload()
+        if MODEL_REGISTRY.get(model_id, {}).get("format") == "mithi":
+            try:
+                from .tts import MithiProvider
+                with MithiProvider._lock:
+                    MithiProvider._model = None
+                    MithiProvider._loaded_dir = ""
+            except Exception:
+                pass
         mdir = self.get_model_dir(model_id, custom_dir)
         if mdir.exists():
             shutil.rmtree(mdir, ignore_errors=True)
+            if mdir.exists():
+                logger.warning("Could not completely remove model directory %s (files may be in use)", mdir)

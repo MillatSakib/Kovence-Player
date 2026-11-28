@@ -30,8 +30,8 @@ def test_terminator_detection():
     assert is_sentence_terminator("Wait...", "next") is True
 
 
-def test_long_sentence_splitting_punctuation_and_gap():
-    # 16s sentence with a comma near the middle (>= 4 words on each side)
+def test_long_sentences_never_split_at_commas_or_mid_sentence():
+    # 16s sentence with a comma near the middle must stay ONE complete sentence up to the full stop
     words = [
         Word("This", 0.0, 1.0),
         Word("is", 1.1, 2.0),
@@ -45,27 +45,26 @@ def test_long_sentence_splitting_punctuation_and_gap():
         Word("part.", 13.1, 16.0),
     ]
     sents = group_into_sentences(words, max_sentence_seconds=12.0)
-    assert len(sents) == 2
-    assert sents[0].text == "This is the first part,"
-    assert sents[1].text == "and this is second part."
+    assert len(sents) == 1
+    assert sents[0].text == "This is the first part, and this is second part."
+    assert sents[0].ends_with_terminator is True
 
-    # 16s sentence with NO punctuation -> split at largest gap, never leaving < 4-word orphan
+    # 16s sentence with internal pause and NO period before end -> still kept intact, never chopped
     words_no_punct = [
-        Word("You", 0.0, 0.5),   # tiny early gap after 1 word (must NOT peel off 'You')
+        Word("You", 0.0, 0.5),
         Word("know", 2.0, 2.5),
         Word("we", 2.6, 3.0),
         Word("cover", 3.1, 3.6),
         Word("all", 3.7, 4.2),
-        Word("these", 9.0, 10.0),  # largest valid gap between word 5 and 6
+        Word("these", 9.0, 10.0),
         Word("tools", 10.1, 11.5),
         Word("inside", 11.6, 13.0),
         Word("this", 13.1, 14.5),
         Word("course.", 14.6, 16.0),
     ]
     sents2 = group_into_sentences(words_no_punct, max_sentence_seconds=12.0)
-    assert len(sents2) == 2
-    assert len(sents2[0].words) >= 4
-    assert len(sents2[1].words) >= 4
+    assert len(sents2) == 1
+    assert sents2[0].ends_with_terminator is True
 
 
 def test_hallucination_guards():
@@ -100,23 +99,37 @@ def test_compute_window_commit():
     assert nxt == 9.0
     assert last is False
 
-    # Fallback A: no full stop at all, >= 2 sentences
-    u1 = Sentence("Part one", 0.0, 5.0, ends_with_terminator=False)
-    u2 = Sentence("Part two", 5.5, 19.0, ends_with_terminator=False)
-    commit_a, nxt_a, _ = compute_window_commit([u1, u2], start_t=0.0, end_t=20.0, duration=100.0)
+    # Strict default: no full stop at all -> commit nothing so caller extends audio window
+    u1 = Sentence("Part one,", 0.0, 5.0, ends_with_terminator=False)
+    u2 = Sentence("part two", 5.5, 19.0, ends_with_terminator=False)
+    commit_strict, nxt_strict, _ = compute_window_commit([u1, u2], start_t=0.0, end_t=20.0, duration=100.0)
+    assert commit_strict == []
+    assert nxt_strict == 0.0
+
+    # Extreme safety fallback when allow_incomplete=True
+    commit_a, nxt_a, _ = compute_window_commit(
+        [u1, u2], start_t=0.0, end_t=20.0, duration=100.0, allow_incomplete=True
+    )
     assert commit_a == [u1]
     assert nxt_a == 5.5
 
-    # Fallback B: single unterminated sentence
-    commit_b, nxt_b, _ = compute_window_commit([u1], start_t=0.0, end_t=20.0, duration=100.0)
+    # Single unterminated sentence when allow_incomplete=True
+    commit_b, nxt_b, _ = compute_window_commit(
+        [u1], start_t=0.0, end_t=20.0, duration=100.0, allow_incomplete=True
+    )
     assert commit_b == [u1]
     assert nxt_b == 20.0
 
-    # Progress guarantee when next_start <= start_t + 1.0
+    # Tiny terminated starter + unfinished speech -> do NOT skip unfinished speech
     tiny = Sentence("Hi.", 10.0, 10.4, ends_with_terminator=True)
-    tiny2 = Sentence("More", 10.5, 19.0, ends_with_terminator=False)
-    _, nxt_prog, _ = compute_window_commit([tiny, tiny2], start_t=10.0, end_t=30.0, duration=100.0)
-    assert nxt_prog == 30.0
+    tiny2 = Sentence("More unfinished speech", 10.5, 19.0, ends_with_terminator=False)
+    c_tiny, nxt_tiny, _ = compute_window_commit([tiny, tiny2], start_t=10.0, end_t=30.0, duration=100.0)
+    assert c_tiny == [tiny]
+    assert nxt_tiny == 10.4  # signal caller to extend instead of skipping tiny2!
+
+    # Tiny sentence followed ONLY by silence -> safely advance to end_t
+    _, nxt_sil_after, _ = compute_window_commit([tiny], start_t=10.0, end_t=30.0, duration=100.0)
+    assert nxt_sil_after == 30.0
 
     # Silent window
     c_sil, nxt_sil, _ = compute_window_commit([], start_t=0.0, end_t=20.0, duration=100.0)

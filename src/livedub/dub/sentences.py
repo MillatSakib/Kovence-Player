@@ -1,4 +1,4 @@
-"""Sentence grouping, terminator detection, long-sentence splitting, hallucination filtering, and window commit logic."""
+"""Sentence grouping, terminator detection, hallucination filtering, and strict full-stop window commit logic."""
 
 from __future__ import annotations
 
@@ -234,17 +234,18 @@ def _coalesce_short_fragments(
     max_sentence_seconds: float,
     max_gap_seconds: float = 0.45,
 ) -> list[Sentence]:
-    """Merge tiny 1-2 word discourse starters/tags into adjacent sentences when spoken in one breath.
+    """Merge tiny 1-2 word terminated starters/tags into adjacent complete sentences.
 
-    Avoids isolated micro-clips (e.g. 'Okay.' / 'So.' / 'Right?') so AI translates full
-    thoughts naturally and TTS delivers smooth, well-paced speech.
+    Only ever combines complete full-stop sentences so no broken/unterminated fragments
+    are produced, while preventing isolated micro-clips (e.g. 'Okay.' / 'So.' / 'Right?').
     """
     if len(sentences) < 2:
         return sentences
 
+    max_merged_s = max(float(max_sentence_seconds), 45.0)
     work = list(sentences)
 
-    # Pass 1: fold tiny terminated starter (<=2 words, <=1.2s) forward into the next sentence,
+    # Pass 1: fold tiny terminated starter (<=2 words, <=1.2s) forward into the next complete sentence,
     # unless it is a question tag ('Right?') directly following an earlier terminated sentence.
     forward_merged: list[Sentence] = []
     i = 0
@@ -260,13 +261,14 @@ def _coalesce_short_fragments(
         if (
             i + 1 < len(work)
             and cur.ends_with_terminator
+            and work[i + 1].ends_with_terminator
             and not is_trailing_q_tag
             and cur_words <= 2
             and cur.duration <= 1.2
         ):
             nxt = work[i + 1]
             gap = nxt.start - cur.end
-            if gap <= max_gap_seconds and (nxt.end - cur.start) <= max_sentence_seconds:
+            if gap <= max_gap_seconds and (nxt.end - cur.start) <= max_merged_s:
                 work[i + 1] = _merge_sentences(cur, nxt)
                 i += 1
                 continue
@@ -284,7 +286,7 @@ def _coalesce_short_fragments(
             and cur_words <= 2
             and cur.duration <= 1.0
             and (cur.start - out[-1].end) <= max_gap_seconds
-            and (cur.end - out[-1].start) <= max_sentence_seconds
+            and (cur.end - out[-1].start) <= max_merged_s
         ):
             out[-1] = _merge_sentences(out[-1], cur)
         else:
@@ -296,7 +298,7 @@ def group_into_sentences(
     words: list[Word],
     max_sentence_seconds: float = 12.0,
 ) -> list[Sentence]:
-    """Group word-level timestamps into Sentence objects, split overly long ones, and coalesce micro-fragments."""
+    """Group word-level timestamps strictly on full-stop sentence boundaries (never split on commas)."""
     if not words:
         return []
 
@@ -331,13 +333,7 @@ def group_into_sentences(
             )
         )
 
-    result: list[Sentence] = []
-    for s in raw_sentences:
-        if s.duration > max_sentence_seconds and len(s.words) > 1:
-            result.extend(_split_long_sentence(s, max_sentence_seconds))
-        else:
-            result.append(s)
-    return _coalesce_short_fragments(result, max_sentence_seconds)
+    return _coalesce_short_fragments(raw_sentences, max_sentence_seconds)
 
 
 def compute_window_commit(
@@ -345,9 +341,14 @@ def compute_window_commit(
     start_t: float,
     end_t: float,
     duration: float,
+    allow_incomplete: bool = False,
 ) -> tuple[list[Sentence], float, bool]:
     """
-    Apply §7.3 commit & next_start logic for a transcription window.
+    Commit only complete full-stop sentences (dari / terminator) for a window.
+
+    When `allow_incomplete` is False (strict default) and no sentence ends with a
+    terminator before `duration`, returns `([], start_t, False)` so the caller extends
+    the audio window until the sentence finishes cleanly.
 
     Returns `(committed_sentences, next_start, is_last_window)`.
     """
@@ -363,7 +364,28 @@ def compute_window_commit(
         last_term_idx = sents.index(terminated[-1])
         commit = sents[: last_term_idx + 1]
         next_start = commit[-1].end
-    elif len(sents) >= 2:
+        has_unterminated_after = last_term_idx + 1 < len(sents)
+        if next_start <= start_t + 1.0:
+            if not has_unterminated_after:
+                # Everything remaining up to end_t was silence
+                next_start = end_t
+            elif allow_incomplete:
+                # Reached extension limit with unpunctuated continuation: commit without skipping speech
+                if len(sents) > last_term_idx + 2:
+                    commit = sents[:-1]
+                    next_start = sents[-1].start
+                else:
+                    commit = list(sents)
+                    next_start = end_t
+                if next_start <= start_t + 1.0:
+                    commit = list(sents)
+                    next_start = end_t
+        return commit, next_start, False
+
+    if not allow_incomplete:
+        return [], start_t, False
+
+    if len(sents) >= 2:
         commit = sents[:-1]
         next_start = sents[-1].start
     else:

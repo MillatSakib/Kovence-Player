@@ -70,6 +70,10 @@ class ControlBar(QWidget):
         self._is_dark = is_dark_theme()
         self._last_elapsed_str = "00:00"
         self._last_total_str = "00:00"
+        self._last_speed_str = "1.0×"
+        self._last_play_icon_key: tuple[bool, bool] | None = None
+        self._last_vol_icon_key: tuple[str, bool] | None = None
+        self._last_fs_icon_key: tuple[bool, bool] | None = None
         self._last_dub_style_key: tuple[bool, bool] | None = None
         self._wheel_filter = PreventInputScrollFilter(self)
 
@@ -225,26 +229,34 @@ class ControlBar(QWidget):
         self.set_dub_enabled(self._dub_enabled)
 
     def _refresh_play_icon(self) -> None:
+        key = (self._paused, self._is_dark)
+        if key == self._last_play_icon_key:
+            return
+        self._last_play_icon_key = key
         self.btn_play.setIcon(
             make_icon("play" if self._paused else "pause", "#ffffff", 20, self._disabled_color())
         )
 
     def _refresh_volume_icon(self) -> None:
-        fg = self._fg_color()
-        dis = self._disabled_color()
         if self._muted or self._volume <= 0:
             name = "volume_muted"
         elif self._volume <= 50:
             name = "volume_low"
         else:
             name = "volume_high"
-        self.btn_mute.setIcon(make_icon(name, fg, 18, dis))
+        key = (name, self._is_dark)
+        if key == self._last_vol_icon_key:
+            return
+        self._last_vol_icon_key = key
+        self.btn_mute.setIcon(make_icon(name, self._fg_color(), 18, self._disabled_color()))
 
     def _refresh_fullscreen_icon(self) -> None:
-        fg = self._fg_color()
-        dis = self._disabled_color()
+        key = (self._fullscreen, self._is_dark)
+        if key == self._last_fs_icon_key:
+            return
+        self._last_fs_icon_key = key
         name = "fullscreen_exit" if self._fullscreen else "fullscreen"
-        self.btn_fullscreen.setIcon(make_icon(name, fg, 18, dis))
+        self.btn_fullscreen.setIcon(make_icon(name, self._fg_color(), 18, self._disabled_color()))
 
     def _on_vol_slider_changed(self, val: int) -> None:
         self._volume = val
@@ -289,9 +301,9 @@ class ControlBar(QWidget):
             self.btn_dub_toggle.setText("Enable Dubbing")
             self.btn_dub_toggle.setToolTip("Enable dubbing (D)")
             if self._is_dark:
-                bg, fg, border, h_bg = "#1e3a8a", "#dbeafe", "#3b82f6", "#2563eb"
+                bg, fg, border, h_bg = "#431407", "#fed7aa", "#f97316", "#7c2d12"
             else:
-                bg, fg, border, h_bg = "#2563eb", "#ffffff", "#1d4ed8", "#1d4ed8"
+                bg, fg, border, h_bg = "#ea580c", "#ffffff", "#c2410c", "#c2410c"
             self.btn_dub_toggle.setIcon(make_icon("dub_wave", fg, 15))
             self.btn_dub_toggle.setStyleSheet(
                 f"QPushButton {{ background-color: {bg}; color: {fg}; border: 1px solid {border}; "
@@ -335,7 +347,10 @@ class ControlBar(QWidget):
         self._refresh_volume_icon()
 
     def set_speed(self, spd: float) -> None:
-        self.btn_speed.setText(f"{spd:.2g}×")
+        txt = f"{spd:.2g}×"
+        if txt != self._last_speed_str:
+            self._last_speed_str = txt
+            self.btn_speed.setText(txt)
 
     def _toggle_remaining(self) -> None:
         self._show_remaining = not self._show_remaining

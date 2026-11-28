@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import threading
 from pathlib import Path
 from typing import Any
@@ -53,13 +54,7 @@ class DubAudioPlayer(QObject):
 
         @inst.event_callback("end-file")
         def _on_end_file(event):
-            # Only emit finished if a segment was active and wasn't replaced/stopped manually
-            with self._lock:
-                seg_id = self._current_seg_id
-                self._current_seg_id = None
-                self._is_idle = True
-            if seg_id is not None:
-                self.finished.emit(seg_id)
+            self._handle_end_file(event)
 
         with self._lock:
             if self._mpv is None:
@@ -70,6 +65,40 @@ class DubAudioPlayer(QObject):
         except Exception:
             pass
         return self._mpv
+
+    @staticmethod
+    def _extract_end_reason(event: Any) -> str | int | None:
+        reason: Any = None
+        try:
+            if hasattr(event, "as_dict"):
+                data = event.as_dict()
+                if isinstance(data, dict):
+                    reason = data.get("reason")
+            elif isinstance(event, dict):
+                reason = event.get("reason")
+            if reason is None and hasattr(event, "data"):
+                reason = getattr(event.data, "reason", None)
+        except Exception:
+            reason = None
+        if isinstance(reason, bytes):
+            reason = reason.decode("utf-8", errors="replace")
+        return reason
+
+    def _handle_end_file(self, event: Any) -> None:
+        # Ignore manual stop/replace/abort end-file callbacks so a delayed callback from
+        # a stopped clip can never falsely finish a newly started clip.
+        reason = self._extract_end_reason(event)
+        if reason in ("stop", "aborted", "quit", "redirect", 2, 3, 5):
+            return
+        with self._lock:
+            seg_id = self._current_seg_id
+            self._current_seg_id = None
+            self._is_idle = True
+        if seg_id is not None:
+            try:
+                self.finished.emit(seg_id)
+            except RuntimeError:
+                pass
 
     @property
     def is_idle(self) -> bool:
@@ -82,13 +111,25 @@ class DubAudioPlayer(QObject):
             return self._current_seg_id
 
     def play(self, seg_id: int, path: Path, tempo: float = 1.0, volume: int = 100) -> None:
+        self._desired_volume = max(0, min(150, int(volume)))
+        try:
+            if path.exists() and path.stat().st_size == 0:
+                raise ValueError(f"Empty 0-byte dub clip: {path}")
+        except (OSError, ValueError) as exc:
+            logger.warning("DubAudioPlayer.play unreadable clip: %s", exc)
+            with self._lock:
+                self._current_seg_id = None
+                self._is_idle = True
+            self.finished.emit(seg_id)
+            return
+
         with self._lock:
             self._current_seg_id = seg_id
             self._is_idle = False
-        self._desired_volume = max(0, min(150, int(volume)))
+        safe_tempo = float(tempo) if math.isfinite(float(tempo)) else 1.0
         try:
             inst = self._ensure_mpv()
-            inst.speed = max(0.5, min(2.5, float(tempo)))
+            inst.speed = max(0.5, min(2.5, safe_tempo))
             inst.volume = self._desired_volume
             inst.pause = False
             inst.loadfile(str(path), "replace")

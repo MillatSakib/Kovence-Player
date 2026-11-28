@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import threading
 from typing import TYPE_CHECKING
 
@@ -19,33 +20,51 @@ class DubSegmentRegistry:
         self._lock = threading.RLock()
         self._by_id: dict[int, DubSegment] = {}
         self._segments: list[DubSegment] = []
+        self._starts: list[float] = []
+        self._max_seg_dur: float = 0.0
+
+    def _rebuild_index_locked(self) -> None:
+        self._segments.sort(key=lambda s: s.src_start)
+        self._starts = [s.src_start for s in self._segments]
+        self._max_seg_dur = max(((s.src_end - s.src_start) for s in self._segments), default=0.0)
 
     def register(self, segment: DubSegment) -> None:
         with self._lock:
-            if segment.id not in self._by_id:
-                self._by_id[segment.id] = segment
+            is_new = segment.id not in self._by_id
+            self._by_id[segment.id] = segment
+            if is_new:
                 self._segments.append(segment)
-                self._segments.sort(key=lambda s: s.src_start)
-            else:
-                self._by_id[segment.id] = segment
+                self._rebuild_index_locked()
 
     def register_many(self, segments: list[DubSegment]) -> None:
         with self._lock:
             for s in segments:
                 self._by_id[s.id] = s
-            self._segments = sorted(self._by_id.values(), key=lambda s: s.src_start)
+            self._segments = list(self._by_id.values())
+            self._rebuild_index_locked()
 
     def get_ready_from(self, position: float) -> list[DubSegment]:
         """Return all ready segments whose src_end > position, ordered by src_start."""
         with self._lock:
+            if not self._segments:
+                return []
+            min_start = position - self._max_seg_dur - 0.1
+            idx = bisect.bisect_left(self._starts, min_start)
             return [
-                s for s in self._segments
+                s for s in self._segments[idx:]
                 if s.src_end > position and s.status == "ready" and s.clip_path is not None
             ]
 
     def get_segment_at(self, position: float, pad: float = 0.15) -> DubSegment | None:
         with self._lock:
-            for s in self._segments:
+            if not self._segments:
+                return None
+            hi = bisect.bisect_right(self._starts, position + pad)
+            min_s = position - pad - self._max_seg_dur
+            for i in range(hi - 1, -1, -1):
+                s = self._segments[i]
+                if s.src_start < min_s:
+                    break
                 if (s.src_start - pad) <= position <= (s.src_end + pad):
                     return s
             return None
@@ -78,3 +97,5 @@ class DubSegmentRegistry:
         with self._lock:
             self._by_id.clear()
             self._segments.clear()
+            self._starts.clear()
+            self._max_seg_dur = 0.0

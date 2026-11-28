@@ -271,6 +271,102 @@ def set_windows_shortcut_app_id(lnk_path: str | Path, app_id: str = APP_USER_MOD
         return False
 
 
+def allow_windows_set_foreground(pid: int) -> bool:
+    """Grant foreground activation rights to the running Kovence Player PID on Windows."""
+    if not sys.platform.startswith("win") or pid <= 0:
+        return False
+    try:
+        user32 = getattr(getattr(ctypes, "windll", None), "user32", None)
+        if user32 is None:
+            return False
+        fn = user32.AllowSetForegroundWindow
+        fn.argtypes = [ctypes.c_uint32]
+        fn.restype = ctypes.c_int
+        return bool(fn(int(pid)))
+    except Exception:
+        logger.debug("AllowSetForegroundWindow failed", exc_info=True)
+        return False
+
+
+def bring_windows_window_to_front(hwnd: int) -> bool:
+    """Restore (if minimized) and foreground a native HWND on Windows."""
+    if not sys.platform.startswith("win") or not hwnd:
+        return False
+    try:
+        user32 = getattr(getattr(ctypes, "windll", None), "user32", None)
+        if user32 is None:
+            return False
+        h = ctypes.c_void_p(int(hwnd))
+        if user32.IsIconic(h):
+            user32.ShowWindow(h, 9)  # SW_RESTORE
+        return bool(user32.SetForegroundWindow(h))
+    except Exception:
+        logger.debug("bring_windows_window_to_front failed", exc_info=True)
+        return False
+
+
+def set_windows_fullscreen_border_hint(hwnd: int, enabled: bool) -> bool:
+    """Prevent Windows OpenGL exclusive-fullscreen flicker on QOpenGLWidget windows.
+
+    Adding WS_BORDER in fullscreen keeps the WGL swapchain in smooth DWM borderless
+    composition instead of triggering an exclusive-mode monitor flip, while setting
+    DWMWA_BORDER_COLOR to DWMWA_COLOR_NONE hides any visible 1px frame on Windows 11.
+    """
+    if not sys.platform.startswith("win") or not hwnd:
+        return False
+    try:
+        windll = getattr(ctypes, "windll", None)
+        user32 = getattr(windll, "user32", None)
+        dwmapi = getattr(windll, "dwmapi", None)
+        h = ctypes.c_void_p(int(hwnd))
+        ok = False
+
+        if enabled and user32 is not None:
+            gwl_style = -16
+            ws_border = 0x00800000
+            swp_flags = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020  # NOSIZE|NOMOVE|NOZORDER|NOACTIVATE|FRAMECHANGED
+
+            get_long = getattr(user32, "GetWindowLongPtrW", None) or getattr(user32, "GetWindowLongW", None)
+            set_long = getattr(user32, "SetWindowLongPtrW", None) or getattr(user32, "SetWindowLongW", None)
+            if get_long is not None and set_long is not None:
+                get_long.argtypes = [ctypes.c_void_p, ctypes.c_int]
+                get_long.restype = ctypes.c_ssize_t
+                set_long.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
+                set_long.restype = ctypes.c_ssize_t
+                style = int(get_long(h, gwl_style))
+                if not (style & ws_border):
+                    set_long(h, gwl_style, style | ws_border)
+                    set_pos = getattr(user32, "SetWindowPos", None)
+                    if set_pos is not None:
+                        set_pos.argtypes = [
+                            ctypes.c_void_p,
+                            ctypes.c_void_p,
+                            ctypes.c_int,
+                            ctypes.c_int,
+                            ctypes.c_int,
+                            ctypes.c_int,
+                            ctypes.c_uint,
+                        ]
+                        set_pos.restype = ctypes.c_int
+                        set_pos(h, None, 0, 0, 0, 0, swp_flags)
+                ok = True
+
+        if dwmapi is not None:
+            set_attr = getattr(dwmapi, "DwmSetWindowAttribute", None)
+            if set_attr is not None:
+                set_attr.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32]
+                set_attr.restype = ctypes.c_long
+                dwmwa_border_color = 34
+                color_val = ctypes.c_uint32(0xFFFFFFFE if enabled else 0xFFFFFFFF)
+                set_attr(h, dwmwa_border_color, ctypes.byref(color_val), ctypes.sizeof(color_val))
+                ok = True
+
+        return ok
+    except Exception:
+        logger.debug("set_windows_fullscreen_border_hint failed", exc_info=True)
+        return False
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Windows Shell shortcut helpers")
     parser.add_argument("--shortcut-appid", action="append", default=[], help="Path to .lnk shortcut")

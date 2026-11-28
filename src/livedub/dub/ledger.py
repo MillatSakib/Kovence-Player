@@ -119,6 +119,15 @@ class CoverageLedger:
                     return True
             return False
 
+    def covered_end_from(self, pos: float) -> float:
+        """Return end of contiguous covered interval containing `pos`, or `pos` if uncovered."""
+        p = max(0.0, float(pos))
+        with self._lock:
+            for iv in self._intervals:
+                if iv.start <= (p + self._tolerance) and iv.end >= p:
+                    return max(p, iv.end)
+            return p
+
     def clear(self) -> None:
         with self._lock:
             self._intervals.clear()

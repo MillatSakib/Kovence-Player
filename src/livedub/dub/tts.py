@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 import subprocess
@@ -17,11 +18,51 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..constants import FALLBACK_VOICES, MITHI_SUPPORTED_LANGUAGES, SUPPORTED_LANGUAGES
+from ..utils.cancel import CancellationToken, CancelledError
 from ..utils.net import apply_ssl_env_for_windows
 from .audio_extract import find_ffmpeg
 from .cache import CacheManager, make_tts_key, measure_mp3_duration
 
 logger = logging.getLogger(__name__)
+
+# Fast ffmpeg filter removing dead leading (>20 ms) and trailing (>30 ms) silence
+# emitted by EdgeTTS / Mithi MP3 encoders so inter-sentence timing is 100% accurate.
+_TRIM_SILENCE_FILTER = (
+    "silenceremove=start_periods=1:start_silence=0.02:start_threshold=-42dB:detection=peak,"
+    "areverse,"
+    "silenceremove=start_periods=1:start_silence=0.03:start_threshold=-42dB:detection=peak,"
+    "areverse"
+)
+
+
+def _trim_mp3_silence(mp3_path: Path, min_valid_s: float = 0.15) -> None:
+    """Trim dead leading/trailing silence from `mp3_path` in place via ffmpeg if safe."""
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg or not mp3_path.exists():
+        return
+    trim_tmp = mp3_path.with_name(f".{mp3_path.name}.{threading.get_ident()}.trim.mp3")
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        res = subprocess.run(
+            [
+                ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                "-i", str(mp3_path),
+                "-af", _TRIM_SILENCE_FILTER,
+                "-f", "mp3", "-b:a", "48k",
+                str(trim_tmp),
+            ],
+            capture_output=True,
+            timeout=10,
+            creationflags=creationflags,
+        )
+        if res.returncode == 0 and trim_tmp.exists():
+            trimmed_dur = measure_mp3_duration(trim_tmp)
+            if trimmed_dur >= min_valid_s:
+                trim_tmp.replace(mp3_path)
+    except Exception:
+        pass
+    finally:
+        trim_tmp.unlink(missing_ok=True)
 
 
 class OfflineTTSUnavailableError(RuntimeError):
@@ -87,11 +128,16 @@ class EdgeTTSProvider(TTSProvider):
     """Edge TTS running on a dedicated background asyncio event loop thread."""
 
     _RETRY_DELAYS = (0.5, 1.5, 3.0)
+    _RATE_VOL_RE = re.compile(r"^[+-]\d+%$")
+    _PITCH_RE = re.compile(r"^[+-]\d+Hz$")
 
     def __init__(self, concurrency: int = 3) -> None:
         apply_ssl_env_for_windows()
         self._concurrency = max(1, int(concurrency))
         self._loop = asyncio.new_event_loop()
+        self._loop_ready = threading.Event()
+        self._loop_stopped = threading.Event()
+        self._closed = False
         self._sem: asyncio.Semaphore | None = None
         self._thread = threading.Thread(
             target=self._run_loop, name="EdgeTTSLoop", daemon=True
@@ -101,14 +147,67 @@ class EdgeTTSProvider(TTSProvider):
     def _run_loop(self) -> None:
         asyncio.set_event_loop(self._loop)
         self._sem = asyncio.Semaphore(self._concurrency)
-        self._loop.run_forever()
+        self._loop_ready.set()
+        try:
+            self._loop.run_forever()
+        finally:
+            self._loop_stopped.set()
 
     def _submit(self, coro) -> Future:
+        if self._closed:
+            coro.close()
+            raise RuntimeError("EdgeTTSProvider has been shut down")
+        if not self._loop_ready.wait(timeout=2.0) or self._closed or not self._loop.is_running():
+            coro.close()
+            raise RuntimeError("EdgeTTSProvider loop is not running")
         return asyncio.run_coroutine_threadsafe(coro, self._loop)
 
+    def _request_loop_stop(self) -> None:
+        """Runs on EdgeTTSLoop thread: cancel pending tasks cleanly and stop loop."""
+        pending = [t for t in asyncio.all_tasks(self._loop) if not t.done()]
+        if not pending:
+            self._loop.stop()
+            return
+        for t in pending:
+            t.cancel()
+
+        async def _drain_and_stop() -> None:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*pending, return_exceptions=True),
+                    timeout=0.08,
+                )
+            except Exception:
+                pass
+            finally:
+                self._loop.stop()
+
+        self._loop.create_task(_drain_and_stop())
+
     def shutdown(self) -> None:
-        if self._loop.is_running():
-            self._loop.call_soon_threadsafe(self._loop.stop)
+        self._closed = True
+        if not self._loop_ready.is_set() or not self._loop.is_running():
+            return
+        try:
+            self._loop.call_soon_threadsafe(self._request_loop_stop)
+            if threading.current_thread() is not self._thread:
+                self._loop_stopped.wait(timeout=0.15)
+        except Exception:
+            try:
+                if self._loop.is_running():
+                    self._loop.call_soon_threadsafe(self._loop.stop)
+            except Exception:
+                pass
+
+    @classmethod
+    def _sanitize_rate_vol(cls, value: str | None) -> str:
+        s = (value or "+0%").strip()
+        return s if cls._RATE_VOL_RE.match(s) else "+0%"
+
+    @classmethod
+    def _sanitize_pitch(cls, value: str | None) -> str:
+        s = (value or "+0Hz").strip()
+        return s if cls._PITCH_RE.match(s) else "+0Hz"
 
     async def _synth_async(
         self,
@@ -118,31 +217,50 @@ class EdgeTTSProvider(TTSProvider):
         pitch: str,
         volume: str,
         out_path: Path,
+        cancel_token: CancellationToken | None = None,
     ) -> float:
         import edge_tts
 
-        assert self._sem is not None
+        if self._sem is None:
+            self._sem = asyncio.Semaphore(self._concurrency)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = out_path.with_suffix(".mp3.part")
+        task_tag = id(asyncio.current_task())
+        tmp_path = out_path.with_name(f".{out_path.name}.{task_tag}.part")
+        safe_rate = self._sanitize_rate_vol(rate)
+        safe_pitch = self._sanitize_pitch(pitch)
+        safe_vol = self._sanitize_rate_vol(volume)
 
         last_exc: Exception | None = None
         for attempt in range(len(self._RETRY_DELAYS) + 1):
+            if self._closed or (cancel_token is not None and cancel_token.is_cancelled):
+                tmp_path.unlink(missing_ok=True)
+                raise CancelledError("EdgeTTS synthesis cancelled")
             try:
                 async with self._sem:
+                    if self._closed or (cancel_token is not None and cancel_token.is_cancelled):
+                        raise CancelledError("EdgeTTS synthesis cancelled")
                     comm = edge_tts.Communicate(
                         text=text,
                         voice=voice,
-                        rate=rate or "+0%",
-                        pitch=pitch or "+0Hz",
-                        volume=volume or "+0%",
+                        rate=safe_rate,
+                        pitch=safe_pitch,
+                        volume=safe_vol,
                     )
                     await asyncio.wait_for(comm.save(str(tmp_path)), timeout=25.0)
 
+                if self._closed or (cancel_token is not None and cancel_token.is_cancelled):
+                    raise CancelledError("EdgeTTS synthesis cancelled")
+                await asyncio.to_thread(_trim_mp3_silence, tmp_path)
+                if self._closed or (cancel_token is not None and cancel_token.is_cancelled):
+                    raise CancelledError("EdgeTTS synthesis cancelled")
                 dur = measure_mp3_duration(tmp_path)
                 if dur <= 0.0:
                     raise RuntimeError("Generated MP3 is empty or corrupt")
                 tmp_path.replace(out_path)
                 return dur
+            except (CancelledError, asyncio.CancelledError):
+                tmp_path.unlink(missing_ok=True)
+                raise
             except Exception as exc:
                 last_exc = exc
                 tmp_path.unlink(missing_ok=True)
@@ -152,7 +270,11 @@ class EdgeTTSProvider(TTSProvider):
                         "EdgeTTS attempt %d failed (%s); retrying in %.1fs",
                         attempt + 1, exc, delay,
                     )
-                    await asyncio.sleep(delay)
+                    steps = max(1, int(delay / 0.1))
+                    for _ in range(steps):
+                        if self._closed or (cancel_token is not None and cancel_token.is_cancelled):
+                            raise CancelledError("EdgeTTS retry cancelled")
+                        await asyncio.sleep(0.1)
         assert last_exc is not None
         raise last_exc
 
@@ -164,12 +286,36 @@ class EdgeTTSProvider(TTSProvider):
         pitch: str,
         volume: str,
         out_path: Path,
+        cancel_token: CancellationToken | None = None,
     ) -> float:
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
         cleaned = normalize_tts_text(text)
         if not cleaned:
             raise ValueError("Empty text after normalization")
-        fut = self._submit(self._synth_async(cleaned, voice, rate, pitch, volume, out_path))
-        return float(fut.result(timeout=90.0))
+        fut = self._submit(
+            self._synth_async(cleaned, voice, rate, pitch, volume, out_path, cancel_token=cancel_token)
+        )
+        deadline = time.monotonic() + 90.0
+        while True:
+            if cancel_token is not None and cancel_token.is_cancelled:
+                fut.cancel()
+                cancel_token.raise_if_cancelled()
+            if self._closed:
+                fut.cancel()
+                raise RuntimeError("EdgeTTSProvider has been shut down")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                fut.cancel()
+                raise TimeoutError("EdgeTTS synthesis timed out")
+            try:
+                return float(fut.result(timeout=min(0.25, remaining)))
+            except Exception as exc:
+                from concurrent.futures import TimeoutError as FuturesTimeoutError
+
+                if isinstance(exc, FuturesTimeoutError):
+                    continue
+                raise
 
     def synthesize_cached(
         self,
@@ -179,16 +325,24 @@ class EdgeTTSProvider(TTSProvider):
         rate: str,
         pitch: str,
         volume: str,
+        cancel_token: CancellationToken | None = None,
     ) -> tuple[Path, float]:
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
         cleaned = normalize_tts_text(text)
         if not cleaned:
             raise ValueError("Empty text after normalization")
-        key = make_tts_key(cleaned, voice, rate, pitch, volume)
+        safe_rate = self._sanitize_rate_vol(rate)
+        safe_pitch = self._sanitize_pitch(pitch)
+        safe_vol = self._sanitize_rate_vol(volume)
+        key = make_tts_key(cleaned, voice, safe_rate, safe_pitch, safe_vol)
         cached = cache.get_tts_clip(key)
         if cached is not None:
             return cached
         out_path = cache.tts_clip_path(key)
-        dur = self.synthesize(cleaned, voice, rate, pitch, volume, out_path)
+        dur = self.synthesize(
+            cleaned, voice, safe_rate, safe_pitch, safe_vol, out_path, cancel_token=cancel_token
+        )
         cache.put_tts_clip(key, out_path, dur)
         return out_path, dur
 
@@ -389,7 +543,7 @@ class MithiProvider:
 
         mithi_voice = voice if voice in ("satvik", "charvi") else self.DEFAULT_VOICE
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_mp3 = out_path.with_suffix(".mp3.part")
+        tmp_mp3 = out_path.with_name(f".{out_path.name}.{threading.get_ident()}.part")
 
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -411,7 +565,12 @@ class MithiProvider:
                 stderr=subprocess.PIPE,
                 creationflags=creationflags,
             )
-            _, err = proc.communicate(input=audio.astype("float32").tobytes())
+            try:
+                _, err = proc.communicate(input=audio.astype("float32").tobytes(), timeout=60)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+                raise RuntimeError("ffmpeg timed out encoding Mithi output")
             if proc.returncode != 0:
                 raise RuntimeError(f"ffmpeg encoding failed: {err.decode('utf-8', 'replace')}")
 
@@ -422,11 +581,15 @@ class MithiProvider:
                 raise OfflineTTSUnavailableError(
                     f"Mithi generated suspiciously short audio ({dur:.2f}s) for '{cleaned[:30]}'"
                 )
+            _trim_mp3_silence(tmp_mp3)
+            dur = measure_mp3_duration(tmp_mp3) or dur
             tmp_mp3.replace(out_path)
             return dur
         except OfflineTTSUnavailableError:
+            tmp_mp3.unlink(missing_ok=True)
             raise
         except Exception as in_proc_exc:
+            tmp_mp3.unlink(missing_ok=True)
             logger.warning("In-process Mithi synthesis failed (%s); falling back to subprocess.", in_proc_exc)
 
         # 2. Subprocess fallback
@@ -499,6 +662,8 @@ class MithiProvider:
                 raise OfflineTTSUnavailableError(
                     f"Mithi generated suspiciously short audio ({dur:.2f}s) for '{cleaned[:30]}'"
                 )
+            _trim_mp3_silence(tmp_mp3)
+            dur = measure_mp3_duration(tmp_mp3) or dur
             tmp_mp3.replace(out_path)
             return dur
         finally:
@@ -523,11 +688,96 @@ class MithiProvider:
 class AutoTTSProvider:
     """Uses offline Mithi v1 Flash when available & language supported, falling back to Edge TTS."""
 
+    _DEFAULT_CPS = 12.0  # non-whitespace spoken chars per second at EdgeTTS +0%
+
     def __init__(self, edge: EdgeTTSProvider, models_dir: Path) -> None:
         self.edge = edge
         self.mithi = MithiProvider(models_dir)
         self.last_engine_used: str = "edge"  # "mithi" or "edge"
         self._notified_offline_missing: bool = False  # notify once when offline TTS not ready
+        self._cps_lock = threading.Lock()
+        self._voice_cps: dict[str, float] = {}
+
+    @staticmethod
+    def _parse_rate_pct(rate: str | None) -> int:
+        s = (rate or "+0%").strip()
+        m = re.match(r"^([+-]?\d+)%$", s)
+        return int(m.group(1)) if m else 0
+
+    def estimate_adaptive_rate(
+        self,
+        text: str,
+        target_duration_s: float | None,
+        base_rate: str,
+        voice_key: str,
+        *,
+        min_audio_speed: float = 0.95,
+        max_audio_speed: float = 1.40,
+        max_video_speed: float = 1.50,
+    ) -> str:
+        """Choose a natural EdgeTTS rate honoring voice/video min-max bounds.
+
+        Prefers keeping the voice natural near ``base_rate`` whenever video
+        fast-forwarding (up to ``max_video_speed``) can absorb spare gap, and
+        speeds the voice up cleanly up to ``max_audio_speed`` when overflowing.
+        """
+        base_pct = self._parse_rate_pct(base_rate)
+        clean_base = f"{base_pct:+d}%"
+        if target_duration_s is None or target_duration_s < 1.2:
+            return clean_base
+
+        spoken_chars = len(re.sub(r"\s+", "", normalize_tts_text(text)))
+        if spoken_chars < 6:
+            return clean_base
+
+        with self._cps_lock:
+            cps = self._voice_cps.get(voice_key, self._DEFAULT_CPS)
+
+        base_mult = max(0.5, 1.0 + base_pct / 100.0)
+        est_dur = (spoken_chars / cps) / base_mult
+        if est_dur < 0.7:
+            return clean_base
+
+        target_s = float(target_duration_s)
+        min_a = max(0.50, min(1.00, float(min_audio_speed)))
+        max_a = max(1.00, min(2.00, float(max_audio_speed)))
+        max_v = max(1.00, float(max_video_speed))
+
+        # When video fast-forward alone closes the excess gap, keep EdgeTTS natural at base rate.
+        min_natural_slot = target_s / max_v
+        if est_dur <= target_s and est_dur >= min_natural_slot:
+            return clean_base
+
+        effective_target = target_s if est_dur > target_s else min_natural_slot
+        desired_mult = base_mult * (est_dur / max(0.5, effective_target))
+        target_pct = int(round((desired_mult - 1.0) * 100.0))
+        if abs(target_pct - base_pct) <= 6:
+            return clean_base
+
+        # Quantize to 2% steps for cache hit reuse while never dragging voice below min_audio_speed
+        target_pct = int(round(target_pct / 2.0) * 2)
+        min_pct = max(-35, int(math.ceil((min_a * base_mult - 1.0) * 100.0)))
+        max_pct = min(50, int(math.floor((max_a * base_mult - 1.0) * 100.0)))
+        if min_pct > max_pct:
+            min_pct = max_pct
+        target_pct = max(min_pct, min(max_pct, target_pct))
+        return f"{target_pct:+d}%"
+
+    def record_observed_duration(
+        self, text: str, dur_s: float, applied_rate: str, voice_key: str
+    ) -> None:
+        """Update rolling spoken-rate EMA from a real trimmed clip duration."""
+        if dur_s < 0.4:
+            return
+        spoken_chars = len(re.sub(r"\s+", "", normalize_tts_text(text)))
+        if spoken_chars < 6:
+            return
+        mult = max(0.5, 1.0 + self._parse_rate_pct(applied_rate) / 100.0)
+        obs_cps = (spoken_chars / float(dur_s)) / mult
+        obs_cps = max(6.0, min(26.0, obs_cps))
+        with self._cps_lock:
+            prev = self._voice_cps.get(voice_key, self._DEFAULT_CPS)
+            self._voice_cps[voice_key] = 0.7 * prev + 0.3 * obs_cps
 
     def synthesize_cached(
         self,
@@ -540,7 +790,14 @@ class AutoTTSProvider:
         engine: str = "auto",
         lang_code: str = "bn",
         mithi_voice: str = "charvi",
+        cancel_token: CancellationToken | None = None,
+        target_duration_s: float | None = None,
+        min_audio_speed: float = 0.95,
+        max_audio_speed: float = 1.40,
+        max_video_speed: float = 1.50,
     ) -> tuple[Path, float]:
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
         cleaned = normalize_tts_text(text)
         if not cleaned:
             raise ValueError("Empty text after normalization")
@@ -577,7 +834,41 @@ class AutoTTSProvider:
                 )
 
         self.last_engine_used = "edge"
-        return self.edge.synthesize_cached(cache, cleaned, voice, rate, pitch, volume)
+        eff_rate = self.estimate_adaptive_rate(
+            cleaned,
+            target_duration_s,
+            rate,
+            voice,
+            min_audio_speed=min_audio_speed,
+            max_audio_speed=max_audio_speed,
+            max_video_speed=max_video_speed,
+        )
+        clip_path, dur = self.edge.synthesize_cached(
+            cache, cleaned, voice, eff_rate, pitch, volume, cancel_token=cancel_token
+        )
+        self.record_observed_duration(cleaned, dur, eff_rate, voice)
+        return clip_path, dur
+
+
+def _parse_cached_voices(raw: object) -> list[VoiceInfo]:
+    if not isinstance(raw, list):
+        return []
+    out: list[VoiceInfo] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        short = str(item.get("short_name", "") or "").strip()
+        if not short:
+            continue
+        out.append(
+            VoiceInfo(
+                short_name=short,
+                friendly_name=str(item.get("friendly_name", "") or short),
+                locale=str(item.get("locale", "") or ""),
+                gender=str(item.get("gender", "") or ""),
+            )
+        )
+    return out
 
 
 def fallback_voices_list() -> list[VoiceInfo]:
@@ -597,20 +888,23 @@ def list_voices_cached(provider: TTSProvider, cache_dir: Path, force_refresh: bo
         try:
             age = time.time() - cache_file.stat().st_mtime
             if age < max_age_s:
-                raw = json.loads(cache_file.read_text(encoding="utf-8"))
-                if isinstance(raw, list) and raw:
-                    return [VoiceInfo(**item) for item in raw]
+                parsed = _parse_cached_voices(json.loads(cache_file.read_text(encoding="utf-8")))
+                if parsed:
+                    return parsed
         except Exception:
             pass
 
     try:
         voices = provider.list_voices()
         if voices:
-            cache_dir.mkdir(parents=True, exist_ok=True)
-            cache_file.write_text(
-                json.dumps([v.__dict__ for v in voices], ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
+            try:
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                cache_file.write_text(
+                    json.dumps([v.__dict__ for v in voices], ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+            except OSError as io_exc:
+                logger.debug("Could not cache Edge TTS voices (%s)", io_exc)
             return voices
     except Exception as exc:
         logger.warning("Failed to fetch Edge TTS voice list (%s); using fallback.", exc)
@@ -618,9 +912,9 @@ def list_voices_cached(provider: TTSProvider, cache_dir: Path, force_refresh: bo
     # Try stale cache before built-in fallback
     if cache_file.exists():
         try:
-            raw = json.loads(cache_file.read_text(encoding="utf-8"))
-            if isinstance(raw, list) and raw:
-                return [VoiceInfo(**item) for item in raw]
+            parsed = _parse_cached_voices(json.loads(cache_file.read_text(encoding="utf-8")))
+            if parsed:
+                return parsed
         except Exception:
             pass
 

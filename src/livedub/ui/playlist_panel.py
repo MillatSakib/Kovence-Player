@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QListWidget,
     QListWidgetItem,
+    QMessageBox,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -102,31 +103,48 @@ class PlaylistPanel(QWidget):
 
     def add_items(self, paths: list[str], play_first: bool = False) -> None:
         first_row = self.list_widget.count()
-        for p in paths:
-            name = Path(p).name if "://" not in p else p
-            item = QListWidgetItem(name)
-            item.setData(Qt.ItemDataRole.UserRole, p)
-            item.setToolTip(p)
-            self.list_widget.addItem(item)
+        self.list_widget.setUpdatesEnabled(False)
+        try:
+            for p in paths:
+                name = Path(p).name if "://" not in p else p
+                item = QListWidgetItem(name)
+                item.setData(Qt.ItemDataRole.UserRole, p)
+                item.setToolTip(p)
+                self.list_widget.addItem(item)
+        finally:
+            self.list_widget.setUpdatesEnabled(True)
         if play_first and self.list_widget.count() > first_row:
             self.play_row(first_row)
 
     def set_items(self, paths: list[str]) -> None:
-        self.clear()
-        self.add_items(paths, play_first=False)
+        self.list_widget.setUpdatesEnabled(False)
+        try:
+            self.clear()
+            for p in paths:
+                name = Path(p).name if "://" not in p else p
+                item = QListWidgetItem(name)
+                item.setData(Qt.ItemDataRole.UserRole, p)
+                item.setToolTip(p)
+                self.list_widget.addItem(item)
+        finally:
+            self.list_widget.setUpdatesEnabled(True)
 
     def clear(self) -> None:
         self.list_widget.clear()
         self._current_row = -1
 
     def remove_selected(self) -> None:
-        for item in self.list_widget.selectedItems():
-            row = self.list_widget.row(item)
-            self.list_widget.takeItem(row)
-            if row == self._current_row:
-                self._current_row = -1
-            elif row < self._current_row:
-                self._current_row -= 1
+        cur_item = self.list_widget.item(self._current_row) if 0 <= self._current_row < self.list_widget.count() else None
+        rows_desc = sorted((self.list_widget.row(it) for it in self.list_widget.selectedItems()), reverse=True)
+        self.list_widget.setUpdatesEnabled(False)
+        try:
+            for row in rows_desc:
+                if row == self._current_row:
+                    cur_item = None
+                self.list_widget.takeItem(row)
+        finally:
+            self.list_widget.setUpdatesEnabled(True)
+        self._current_row = self.list_widget.row(cur_item) if cur_item is not None else -1
 
     def set_current_source(self, source: str) -> None:
         for i in range(self.list_widget.count()):
@@ -150,7 +168,11 @@ class PlaylistPanel(QWidget):
         if auto_advance and self._repeat == "one" and 0 <= self._current_row < count:
             return self.list_widget.item(self._current_row).data(Qt.ItemDataRole.UserRole)
         if self._shuffle:
-            nxt = random.randrange(count)
+            if count > 1 and 0 <= self._current_row < count:
+                candidates = [idx for idx in range(count) if idx != self._current_row]
+                nxt = random.choice(candidates)
+            else:
+                nxt = random.randrange(count)
             self._current_row = nxt
             self.list_widget.setCurrentRow(nxt)
             return self.list_widget.item(nxt).data(Qt.ItemDataRole.UserRole)
@@ -181,9 +203,9 @@ class PlaylistPanel(QWidget):
         fg = "#e2e8f0" if self._is_dark else "#1e293b"
         muted = "#94a3b8" if self._is_dark else "#64748b"
         if self._repeat == "one":
-            self.btn_repeat.setIcon(make_icon("repeat_one", "#60a5fa" if self._is_dark else "#2563eb", 16))
+            self.btn_repeat.setIcon(make_icon("repeat_one", "#fb923c" if self._is_dark else "#ea580c", 16))
         elif self._repeat == "all":
-            self.btn_repeat.setIcon(make_icon("repeat", "#60a5fa" if self._is_dark else "#2563eb", 16))
+            self.btn_repeat.setIcon(make_icon("repeat", "#fb923c" if self._is_dark else "#ea580c", 16))
         else:
             self.btn_repeat.setIcon(make_icon("repeat", muted, 16, fg))
         self.btn_repeat.setText(labels[self._repeat])
@@ -214,16 +236,31 @@ class PlaylistPanel(QWidget):
         lines = ["#EXTM3U"]
         for i in range(self.list_widget.count()):
             lines.append(str(self.list_widget.item(i).data(Qt.ItemDataRole.UserRole)))
-        Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+        try:
+            Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+        except OSError as exc:
+            QMessageBox.warning(self, tr("playlist.title"), f"Could not save playlist:\n{exc}")
 
     def _load_m3u(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Open Playlist", "", "Playlists (*.m3u *.m3u8)")
         if not path:
             return
-        lines = [
-            ln.strip()
-            for ln in Path(path).read_text(encoding="utf-8", errors="ignore").splitlines()
-            if ln.strip() and not ln.strip().startswith("#")
-        ]
+        m3u_path = Path(path)
+        try:
+            raw_text = m3u_path.read_text(encoding="utf-8", errors="ignore")
+        except OSError as exc:
+            QMessageBox.warning(self, tr("playlist.title"), f"Could not read playlist:\n{exc}")
+            return
+        base_dir = m3u_path.parent
+        lines: list[str] = []
+        for ln in raw_text.splitlines():
+            entry = ln.strip()
+            if not entry or entry.startswith("#"):
+                continue
+            if "://" not in entry:
+                p = Path(entry).expanduser()
+                if not p.is_absolute():
+                    entry = str((base_dir / p).resolve())
+            lines.append(entry)
         if lines:
             self.add_items(lines, play_first=True)

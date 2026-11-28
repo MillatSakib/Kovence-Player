@@ -21,10 +21,12 @@ def test_exact_spec_defaults():
     assert cfg.dub.buffer_seconds == 90
     assert cfg.dub.startup_window_seconds == 20
     assert cfg.dub.resume_lookahead_seconds == 8
-    assert cfg.dub.max_audio_speed == 1.30
+    assert cfg.dub.max_audio_speed == 1.40
+    assert cfg.dub.min_audio_speed == 0.95
     assert cfg.dub.overflow_strategy == "pause_video"
     assert cfg.dub.sync_tolerance_seconds == 2.0
-    assert cfg.dub.min_video_speed == 0.70
+    assert cfg.dub.min_video_speed == 0.80
+    assert cfg.dub.max_video_speed == 1.50
     assert cfg.tts.voice == "bn-BD-NabanitaNeural"
     assert cfg.tts.engine == "edge"
     assert cfg.translate.provider == "google"
@@ -39,9 +41,11 @@ def test_clamping_and_validation():
             "buffer_seconds": 9999,
             "startup_window_seconds": 1,
             "max_audio_speed": 5.0,
+            "min_audio_speed": 0.1,
             "overflow_strategy": "invalid_mode",
             "sync_tolerance_seconds": -3.0,
             "min_video_speed": 0.01,
+            "max_video_speed": 9.0,
             "audio_offset_ms": 99999,
         },
         "player": {"volume": 500, "repeat": "bogus"},
@@ -50,9 +54,11 @@ def test_clamping_and_validation():
     assert cfg.dub.buffer_seconds == 300
     assert cfg.dub.startup_window_seconds == 5
     assert cfg.dub.max_audio_speed == 2.0
+    assert cfg.dub.min_audio_speed == 0.50
     assert cfg.dub.overflow_strategy == "pause_video"
     assert cfg.dub.sync_tolerance_seconds == 0.5
     assert cfg.dub.min_video_speed == 0.25
+    assert cfg.dub.max_video_speed == 2.50
     assert cfg.dub.audio_offset_ms == 2000
     assert cfg.player.volume == 130
     assert cfg.player.repeat == "off"
@@ -92,3 +98,87 @@ def test_legacy_ai_system_prompt_auto_upgrades_and_custom_preserved():
     custom_prompt = "Custom prompt from {src} to {dst} returning {{\"translations\": []}}"
     cfg_custom = config_from_dict({"translate": {"ai_system_prompt": custom_prompt}})
     assert cfg_custom.translate.ai_system_prompt == custom_prompt
+
+
+def test_load_config_backs_up_corrupt_json_and_returns_defaults(tmp_path):
+    from livedub.config import AppConfig, load_config
+
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text("{not valid json", encoding="utf-8")
+
+    cfg = load_config(cfg_path)
+    assert isinstance(cfg, AppConfig)
+    backup = cfg_path.with_suffix(".json.corrupt")
+    assert backup.exists()
+    assert backup.read_text(encoding="utf-8") == "{not valid json"
+
+
+def test_resume_store_preserves_valid_entries_on_corrupt_and_nonfinite_data(tmp_path):
+    from livedub.config import ResumeStore
+
+    resume_path = tmp_path / "resume.json"
+    resume_path.write_text(
+        '{"valid.mp4": 42.5, "nan.mp4": NaN, "inf.mp4": Infinity, "bad_shape.mp4": "corrupt", "neg.mp4": -5.0}',
+        encoding="utf-8",
+    )
+
+    store = ResumeStore(resume_path)
+    assert store.get("valid.mp4") == 42.5
+    assert store.get("nan.mp4") == 0.0
+    assert store.get("inf.mp4") == 0.0
+    assert store.get("bad_shape.mp4") == 0.0
+    assert store.get("neg.mp4") == 0.0
+
+    store.set("rejected_nan.mp4", float("nan"))
+    assert store.get("rejected_nan.mp4") == 0.0
+
+
+def test_cache_manager_recovers_from_corrupt_sqlite_db(tmp_path):
+    import sqlite3
+    from livedub.dub.cache import CacheManager
+
+    db_path = tmp_path / "livedub_cache.db"
+    db_path.write_bytes(b"corrupt sqlite header bytes")
+    wal_path = tmp_path / "livedub_cache.db-wal"
+    wal_path.write_bytes(b"stale wal")
+
+    cm = CacheManager(tmp_path)
+    assert (tmp_path / "livedub_cache.db.corrupt").exists()
+    assert not wal_path.exists() or wal_path.read_bytes() != b"stale wal"
+    with sqlite3.connect(db_path) as conn:
+        row = conn.execute("SELECT 1").fetchone()
+        assert row == (1,)
+    cm.close()
+
+
+def test_legacy_speed_defaults_auto_upgrade_while_custom_preserved():
+    old_defaults = config_from_dict(
+        {
+            "dub": {
+                "min_audio_speed": 0.78,
+                "max_audio_speed": 1.30,
+                "min_video_speed": 0.70,
+            }
+        }
+    )
+    assert old_defaults.dub.min_audio_speed == 0.95
+    assert old_defaults.dub.max_audio_speed == 1.40
+    assert old_defaults.dub.min_video_speed == 0.80
+    assert old_defaults.dub.max_video_speed == 1.50
+
+    custom = config_from_dict(
+        {
+            "dub": {
+                "min_audio_speed": 0.78,
+                "max_audio_speed": 1.30,
+                "min_video_speed": 0.70,
+                "max_video_speed": 1.25,
+            }
+        }
+    )
+    assert custom.dub.min_audio_speed == 0.78
+    assert custom.dub.max_audio_speed == 1.30
+    assert custom.dub.min_video_speed == 0.70
+    assert custom.dub.max_video_speed == 1.25
+
+

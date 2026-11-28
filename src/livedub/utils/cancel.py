@@ -27,6 +27,14 @@ class CancellationToken:
         if self._event.is_set():
             raise CancelledError(f"Operation cancelled (gen={self.generation})")
 
+    def sleep(self, seconds: float) -> None:
+        """Sleep up to `seconds`, waking immediately with CancelledError if cancelled."""
+        if seconds <= 0.0:
+            self.raise_if_cancelled()
+            return
+        if self._event.wait(timeout=seconds):
+            raise CancelledError(f"Operation cancelled (gen={self.generation})")
+
     def register_process(self, proc: subprocess.Popen) -> None:
         with self._lock:
             if self._event.is_set():

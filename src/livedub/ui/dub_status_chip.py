@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import QMenu, QPushButton, QWidget
@@ -51,11 +53,11 @@ class DubStatusChip(QPushButton):
         self._refresh_tooltip()
 
     def update_detail(self, ahead_s: float, tempo: float, lag_s: float) -> None:
-        self._ahead_s = ahead_s
-        self._tempo = tempo
-        self._lag_s = lag_s
+        self._ahead_s = ahead_s if math.isfinite(ahead_s) else 0.0
+        self._tempo = tempo if math.isfinite(tempo) else 1.0
+        self._lag_s = lag_s if math.isfinite(lag_s) else 0.0
         if self._state == "ready":
-            txt = f"● {tr('dub.chip.ready', ahead=format_time(ahead_s))}"
+            txt = f"● {tr('dub.chip.ready', ahead=format_time(self._ahead_s))}"
             if txt != self._last_text:
                 self._last_text = txt
                 self.setText(txt)
@@ -94,14 +96,14 @@ class DubStatusChip(QPushButton):
         else:
             dark_palette = {
                 "off": ("#1e2533", "#94a3b8", "#334155"),
-                "loading": ("#1e3a8a", "#dbeafe", "#3b82f6"),
+                "loading": ("#431407", "#fed7aa", "#f97316"),
                 "buffering": ("#78350f", "#fef3c7", "#f59e0b"),
                 "degraded": ("#78350f", "#fef3c7", "#f59e0b"),
                 "error": ("#7f1d1d", "#fee2e2", "#ef4444"),
             }
             light_palette = {
                 "off": ("#e2e8f0", "#475569", "#cbd5e1"),
-                "loading": ("#dbeafe", "#1e40af", "#3b82f6"),
+                "loading": ("#ffedd5", "#9a3412", "#f97316"),
                 "buffering": ("#fef3c7", "#92400e", "#f59e0b"),
                 "degraded": ("#fef3c7", "#92400e", "#f59e0b"),
                 "error": ("#fee2e2", "#991b1b", "#ef4444"),

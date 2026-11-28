@@ -135,3 +135,24 @@ def test_model_manager_status_cache_and_invalidation(tmp_path: Path):
     mgr.delete_model("whisper-small")
     assert mgr.get_status("whisper-small") == "not_installed"
     assert calls == 3
+
+
+def test_unsafe_repo_path_traversal_rejected(tmp_path: Path):
+    app = QCoreApplication.instance() or QCoreApplication([])
+    target_dir = tmp_path / "models" / "whisper-small"
+    target_dir.mkdir(parents=True)
+
+    fake_files = [RemoteModelFile(path="../../evil.bin", size=10, sha256=None)]
+    results = []
+
+    task = ModelDownloadTask("whisper-small", target_dir, "https://huggingface.co")
+    task.finished.connect(lambda mid, ok, msg: results.append((mid, ok, msg)))
+
+    with patch("livedub.dub.model_manager.list_repo_files", return_value=fake_files):
+        task._run()
+        app.processEvents()
+
+    assert len(results) == 1
+    assert results[0][1] is False
+    assert "Unsafe repository file path" in results[0][2]
+    assert not (tmp_path / "evil.bin").exists()

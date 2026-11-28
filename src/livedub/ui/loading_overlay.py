@@ -19,7 +19,7 @@ class LoadingOverlay(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(
             "LoadingOverlay { background-color: rgba(15, 23, 42, 232); "
-            "border: 1px solid rgba(59, 130, 246, 145); border-radius: 10px; }"
+            "border: 1px solid rgba(249, 115, 22, 165); border-radius: 10px; }"
             "QLabel { color: #f1f5f9; font-size: 13px; font-weight: 500; background: transparent; }"
             "QPushButton { background-color: rgba(255, 255, 255, 0.08); color: #e2e8f0; "
             "border: 1px solid rgba(148, 163, 184, 0.35); border-radius: 7px; "

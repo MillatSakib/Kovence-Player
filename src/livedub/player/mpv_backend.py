@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import logging
+import math
 import os
 import shutil
 import sys
@@ -338,6 +339,9 @@ class MpvBackend(QObject):
         def _on_time(_name, val):
             if val is not None:
                 pos = float(val)
+                if not math.isfinite(pos):
+                    return
+                pos = max(0.0, pos)
                 self._time_pos = pos
                 now = time.monotonic()
                 if (
@@ -351,7 +355,10 @@ class MpvBackend(QObject):
         @self._mpv.property_observer("duration")
         def _on_dur(_name, val):
             if val is not None:
-                self._duration = float(val)
+                dur = float(val)
+                if not math.isfinite(dur) or dur < 0.0:
+                    return
+                self._duration = dur
                 self.duration_changed.emit(self._duration)
 
         @self._mpv.property_observer("pause")
@@ -642,22 +649,28 @@ class MpvBackend(QObject):
     def cycle_ab_loop(self) -> str:
         """Cycle A-B loop: off -> set A -> set B -> off. Returns status message."""
         pos = self.time_pos
-        if self._ab_a is None:
-            self._ab_a = pos
-            self._mpv.ab_loop_a = pos
-            return f"A-B Loop: A = {pos:.1f}s"
-        elif self._ab_b is None:
-            if pos <= self._ab_a:
-                return "A-B Loop: B must be after A"
-            self._ab_b = pos
-            self._mpv.ab_loop_b = pos
-            return f"A-B Loop: {self._ab_a:.1f}s – {self._ab_b:.1f}s"
-        else:
-            self._ab_a = None
-            self._ab_b = None
-            self._mpv.ab_loop_a = "no"
-            self._mpv.ab_loop_b = "no"
-            return "A-B Loop: Off"
+        try:
+            if getattr(self._mpv, "core_shutdown", False):
+                return "A-B Loop: Unavailable"
+            if self._ab_a is None:
+                self._ab_a = pos
+                self._mpv.ab_loop_a = pos
+                return f"A-B Loop: A = {pos:.1f}s"
+            elif self._ab_b is None:
+                if pos <= self._ab_a:
+                    return "A-B Loop: B must be after A"
+                self._ab_b = pos
+                self._mpv.ab_loop_b = pos
+                return f"A-B Loop: {self._ab_a:.1f}s – {self._ab_b:.1f}s"
+            else:
+                self._ab_a = None
+                self._ab_b = None
+                self._mpv.ab_loop_a = "no"
+                self._mpv.ab_loop_b = "no"
+                return "A-B Loop: Off"
+        except Exception as exc:
+            logger.debug("cycle_ab_loop failed: %s", exc)
+            return "A-B Loop: Unavailable"
 
     def set_volume(self, vol: float) -> None:
         clamped = max(0.0, min(130.0, float(vol)))
@@ -713,8 +726,15 @@ class MpvBackend(QObject):
         except Exception:
             return []
 
+    def _safe_set_prop(self, prop: str, value: Any) -> None:
+        try:
+            if not getattr(self._mpv, "core_shutdown", False):
+                setattr(self._mpv, prop, value)
+        except Exception as exc:
+            logger.debug("Failed to set mpv.%s=%r: %s", prop, value, exc)
+
     def set_audio_track(self, track_id: int | str) -> None:
-        self._mpv.aid = track_id
+        self._safe_set_prop("aid", track_id)
 
     def add_external_audio(self, path: str) -> None:
         try:
@@ -739,46 +759,65 @@ class MpvBackend(QObject):
         return 0
 
     def set_subtitle_track(self, track_id: int | str) -> None:
-        self._mpv.sid = track_id
+        self._safe_set_prop("sid", track_id)
 
     def get_subtitle_tracks(self) -> list[dict[str, Any]]:
         return [t for t in self._get_track_list() if t.get("type") == "sub"]
 
     def add_external_subtitle(self, path: str) -> None:
-        self._mpv.sub_add(path, "select")
+        try:
+            if not getattr(self._mpv, "core_shutdown", False):
+                self._mpv.sub_add(path, "select")
+        except Exception as exc:
+            logger.warning("Failed to add external subtitle %s: %s", path, exc)
 
     def set_subtitle_visibility(self, visible: bool) -> None:
-        self._mpv.sub_visibility = bool(visible)
+        self._safe_set_prop("sub_visibility", bool(visible))
 
     def set_subtitle_delay(self, seconds: float) -> None:
-        self._mpv.sub_delay = float(seconds)
+        if math.isfinite(float(seconds)):
+            self._safe_set_prop("sub_delay", float(seconds))
 
     def get_subtitle_delay(self) -> float:
-        return float(self._mpv.sub_delay or 0.0)
+        try:
+            return float(self._mpv.sub_delay or 0.0)
+        except Exception:
+            return 0.0
 
     def set_subtitle_scale(self, size: int) -> None:
-        self._mpv.sub_font_size = max(15, min(120, int(size)))
+        self._safe_set_prop("sub_font_size", max(15, min(120, int(size))))
 
     def set_audio_delay(self, seconds: float) -> None:
-        self._mpv.audio_delay = float(seconds)
+        if math.isfinite(float(seconds)):
+            self._safe_set_prop("audio_delay", float(seconds))
 
     def get_audio_delay(self) -> float:
-        return float(self._mpv.audio_delay or 0.0)
+        try:
+            return float(self._mpv.audio_delay or 0.0)
+        except Exception:
+            return 0.0
 
     def set_aspect_ratio(self, ratio: str) -> None:
-        self._mpv.video_aspect_override = ratio
+        self._safe_set_prop("video_aspect_override", ratio)
 
     def set_rotation(self, degrees: int) -> None:
-        self._mpv.video_rotate = degrees % 360
+        self._safe_set_prop("video_rotate", int(degrees) % 360)
 
     def set_zoom_fill(self, fill: bool) -> None:
-        self._mpv.panscan = 1.0 if fill else 0.0
+        self._safe_set_prop("panscan", 1.0 if fill else 0.0)
 
     def set_audio_device(self, device: str) -> None:
         try:
             self._mpv.audio_device = device or "auto"
         except Exception as exc:
             logger.debug("Failed to set audio device %s: %s", device, exc)
+
+    @property
+    def has_cached_audio_devices(self) -> bool:
+        return self._audio_devices is not None
+
+    def cached_audio_devices(self) -> list[dict[str, str]]:
+        return list(self._audio_devices) if self._audio_devices is not None else []
 
     def get_audio_devices(self) -> list[dict[str, str]]:
         if self._audio_devices is not None:
@@ -828,7 +867,14 @@ class MpvBackend(QObject):
 
     def shutdown(self) -> None:
         self._pending_load = None
+        self._pending_load_meta = None
         self.detach_render_context()
+        try:
+            if not getattr(self._mpv, "core_shutdown", False):
+                self._mpv.pause = True
+                self._mpv.mute = True
+        except Exception:
+            pass
         try:
             self._mpv.terminate()
         except Exception:

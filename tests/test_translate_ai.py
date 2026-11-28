@@ -56,10 +56,12 @@ def test_ai_batch_sends_all_sentences_once_and_parses_json():
         assert sent_payload.get("max_tokens") == 4096
         sys_msg = sent_payload["messages"][0]["content"]
         assert "CSE" in sys_msg
-        assert "এন্ড টু এন্ড" in sys_msg
+        assert "এ পি আই" in sys_msg
+        assert "ক্যাওস ইঞ্জিনিয়ারিং" in sys_msg
         assert "{dst}" not in sys_msg
         assert "{src}" not in sys_msg
         assert "Bengali" in sys_msg
+        assert len(sys_msg) > 12000
         assert res == ["এটি একটি end to end pipeline.", "এখন আমরা API deploy করবো।"]
 
 
@@ -293,12 +295,47 @@ def test_system_prompt_contains_native_bangla_and_context_rules():
     prov = AITranslatorProvider(api_key="test-key")
     sys_msg, _, _ = prov._format_system_prompt("en", "bn")
     assert "CSE" in sys_msg
-    assert "এন্ড টু এন্ড" in sys_msg
+    assert "এ পি আই" in sys_msg
+    assert "ক্যাওস ইঞ্জিনিয়ারিং" in sys_msg
     assert "আপনি" in sys_msg
     assert "হলো" in sys_msg
     assert "Context Continuity" in sys_msg
     assert "চলিত" in sys_msg
     assert "গুছিয়ে কথা বলা" in sys_msg
+    assert "FINAL SILENT CHECK" in sys_msg
+    assert "মেইন ডট পি ওয়াই ফাইলটা চেক করে নিন।" in sys_msg
+
+
+def test_local_ollama_sets_num_ctx_above_7800_and_never_truncates_context():
+    prov = AITranslatorProvider(
+        ai_provider="custom",
+        base_url="http://localhost:11434/v1",
+        model="llama3.2",
+        api_key="",
+    )
+    prev_1 = ["প্রথম ব্যাচের লম্বা বাংলা অনুবাদ এখানে আছে।" * 10]
+    prev_2 = ["দ্বিতীয় ব্যাচের লম্বা বাংলা অনুবাদ এখানে আছে।" * 10]
+    prov.push_context(prev_1)
+    prov.push_context(prev_2)
+
+    fake_resp = MagicMock()
+    fake_resp.status_code = 200
+    fake_resp.raise_for_status.return_value = None
+    fake_resp.json.return_value = {"message": {"content": '{"translations": ["নতুন অনুবাদ।"]}'}}
+
+    with patch.object(prov._session, "post", return_value=fake_resp) as mock_post:
+        res = prov.translate(["New line to translate."], "en", "bn")
+        assert res == ["নতুন অনুবাদ।"]
+        called_url = mock_post.call_args.args[0]
+        assert called_url == "http://localhost:11434/api/chat"
+        payload = mock_post.call_args.kwargs["json"]
+        assert payload["options"]["num_ctx"] >= 7987
+        assert payload["options"]["num_ctx"] >= 8192
+        sent_sys = payload["messages"][0]["content"]
+        sent_user = payload["messages"][1]["content"]
+        assert "FINAL SILENT CHECK" in sent_sys
+        assert prev_1[0] in sent_user
+        assert prev_2[0] in sent_user
 
 
 def test_normalize_tts_text_cleans_markdown_and_dashes():
@@ -419,3 +456,724 @@ def test_asr_transcribe_aborts_immediately_on_same_language_and_punctuation_tts(
     assert res.language == "bn"
     assert res.words == []
     assert consumed is False
+
+
+def test_cancel_token_aborts_google_429_and_cached_retry_immediately(tmp_path: Path):
+    """Regression: Google 429 retry sleeps used to ignore cancellation and lock workers for 8+ minutes."""
+    import requests
+    from livedub.dub import translate as tr_mod
+    from livedub.dub.translate import GoogleTranslatorProvider
+    from livedub.utils.cancel import CancelledError
+
+    tr_mod._GOOGLE_COOLDOWN_UNTIL = 0.0
+    prov = GoogleTranslatorProvider(timeout_s=5)
+    cache = CacheManager(tmp_path, max_gb=0.5)
+    ct = CachedTranslator(prov, cache, retries=3)
+
+    resp_429 = MagicMock()
+    resp_429.status_code = 429
+    err_429 = requests.HTTPError("429 Too Many Requests", response=resp_429)
+    resp_429.raise_for_status.side_effect = err_429
+
+    tok = CancellationToken(1)
+    timer = threading.Timer(0.06, tok.cancel)
+    timer.start()
+    t0 = time.monotonic()
+    try:
+        with patch.object(prov._session, "get", return_value=resp_429):
+            try:
+                ct.translate_batch(["Hello world"], "en", "bn", cancel_token=tok)
+                assert False, "Expected CancelledError"
+            except CancelledError:
+                pass
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.6, f"Cancel took too long: {elapsed:.2f}s"
+    finally:
+        timer.cancel()
+        tr_mod._GOOGLE_COOLDOWN_UNTIL = 0.0
+        cache.close()
+
+
+def test_ai_partial_fallback_429_does_not_poison_ai_cooldown_or_drop_sound_tags():
+    """Regression: Google 429 inside fallback must NOT trigger AI 60s cooldown or translate [Music] tags."""
+    prov = AITranslatorProvider(
+        ai_provider="custom",
+        base_url="https://litellm.example.invalid/v1",
+        model="gpt-oss-120b",
+        api_key="test-key",
+    )
+    # AI returns valid translation for line 1 and intentional empty string for [Music]
+    fake_resp = _make_openai_resp(["হ্যালো সবাই।", ""])
+    with (
+        patch.object(prov._session, "post", return_value=fake_resp) as mock_post,
+        patch.object(prov._fallback, "translate", side_effect=RuntimeError("Google 429")) as mock_fb,
+    ):
+        res = prov.translate(["Hello everyone.", "[Music]"], "en", "bn")
+        assert res == ["হ্যালো সবাই।", ""]
+        assert mock_post.call_count == 1
+        # Intentional empty sound tag must NOT invoke Google fallback at all
+        assert mock_fb.call_count == 0
+        assert prov._cooldown_until == 0.0
+
+    # Partial AI response where a non-sound slot is empty and Google fallback hits 429:
+    # keeps already-translated slot, keeps source text for missing slot, never poisons AI cooldown.
+    partial_resp = _make_openai_resp(["প্রথম বাক্য।", ""])
+    with (
+        patch.object(prov._session, "post", return_value=partial_resp),
+        patch.object(prov._fallback, "translate", side_effect=RuntimeError("Google 429")),
+    ):
+        res_partial = prov.translate(["First sentence.", "Second sentence."], "en", "bn")
+        assert res_partial == ["প্রথম বাক্য।", "Second sentence."]
+        assert prov._cooldown_until == 0.0
+
+    # When AI returns malformed JSON (ValueError) and fallback also fails with 429:
+    # raises fallback error (so cache isn't polluted with English) WITHOUT poisoning AI cooldown.
+    bad_resp = MagicMock()
+    bad_resp.raise_for_status.return_value = None
+    bad_resp.json.return_value = {"choices": [{"message": {"content": '{"error": "bad json"}'}}]}
+    with (
+        patch.object(prov._session, "post", return_value=bad_resp),
+        patch.object(prov._fallback, "translate", side_effect=RuntimeError("Google 429")),
+    ):
+        try:
+            prov.translate(["Fallback line"], "en", "bn")
+            assert False, "Expected fallback RuntimeError"
+        except RuntimeError as exc:
+            assert "429" in str(exc)
+        assert prov._cooldown_until == 0.0
+
+
+def test_asr_transcribe_aborts_mid_stream_on_cancel_token():
+    from types import SimpleNamespace
+    import numpy as np
+    from livedub.dub.asr import ASREngine
+    from livedub.utils.cancel import CancelledError
+
+    eng = ASREngine()
+    tok = CancellationToken(5)
+    yielded = 0
+
+    def slow_iter():
+        nonlocal yielded
+        for i in range(5):
+            yielded += 1
+            if i == 1:
+                tok.cancel()
+            yield SimpleNamespace(text=f"seg {i}", start=float(i), end=float(i + 1), words=None)
+
+    fake_model = MagicMock()
+    fake_model.transcribe.return_value = (
+        slow_iter(),
+        SimpleNamespace(language="en", language_probability=0.99),
+    )
+    eng._model = fake_model
+
+    try:
+        eng.transcribe(np.ones(1600, dtype=np.float32), cancel_token=tok)
+        assert False, "Expected CancelledError"
+    except CancelledError:
+        pass
+    assert yielded <= 2
+
+
+def test_partial_dub_sidecar_ignored_until_complete_and_legacy_heuristic(tmp_path: Path):
+    import json
+
+    sidecar = tmp_path / "lesson.dub"
+    partial_segs = [
+        DubSegment(id=1, src_start=180.0, src_end=185.0, src_text="mid", dst_text="মাঝে"),
+    ]
+    assert DubPipeline._save_dub_sidecar(sidecar, "bn", "en", 600.0, partial_segs, complete=False)
+    # Partial sidecar must be rejected when require_complete=True
+    assert DubPipeline._load_dub_sidecar(sidecar, "bn", duration=600.0, require_complete=True) is None
+    # Complete sidecar must be accepted
+    assert DubPipeline._save_dub_sidecar(sidecar, "bn", "en", 600.0, partial_segs, complete=True)
+    loaded = DubPipeline._load_dub_sidecar(sidecar, "bn", duration=600.0, require_complete=True)
+    assert loaded is not None and len(loaded) == 1
+
+    # Legacy v3 file without `complete` key covering only middle slice of 600s video -> rejected
+    legacy_partial = {
+        "version": 3,
+        "target_language": "bn",
+        "source_language": "en",
+        "duration": 600.0,
+        "segments": [{"src_start": 180.0, "src_end": 210.0, "src_text": "mid", "dst_text": "মাঝে"}],
+    }
+    sidecar.write_text(json.dumps(legacy_partial), encoding="utf-8")
+    assert DubPipeline._load_dub_sidecar(sidecar, "bn", duration=600.0, require_complete=True) is None
+
+    # Legacy v3 file spanning whole video -> accepted
+    legacy_full = {
+        "version": 3,
+        "target_language": "bn",
+        "source_language": "en",
+        "duration": 600.0,
+        "segments": [
+            {"src_start": 2.0, "src_end": 10.0, "src_text": "start", "dst_text": "শুরু"},
+            {"src_start": 580.0, "src_end": 595.0, "src_text": "end", "dst_text": "শেষ"},
+        ],
+    }
+    sidecar.write_text(json.dumps(legacy_full), encoding="utf-8")
+    assert DubPipeline._load_dub_sidecar(sidecar, "bn", duration=600.0, require_complete=True) is not None
+
+
+def test_coverage_ledger_covered_end_from():
+    from livedub.dub.ledger import CoverageLedger
+
+    ledger = CoverageLedger()
+    ledger.add_interval(0.0, 45.0)
+    ledger.add_interval(180.0, 240.0)
+
+    assert ledger.covered_end_from(0.0) == 45.0
+    assert ledger.covered_end_from(20.0) == 45.0
+    assert ledger.covered_end_from(60.0) == 60.0
+    assert ledger.covered_end_from(180.0) == 240.0
+
+
+def test_asr_sanitizes_nan_and_skips_tiny_tail_slice():
+    import threading
+    import numpy as np
+    from livedub.dub.asr import ASREngine
+
+    called_pcm = []
+
+    class _FakeModel:
+        def transcribe(self, audio, **_kwargs):
+            called_pcm.append(audio)
+            return [], type("Info", (), {"language": "en", "language_probability": 0.99})()
+
+    engine = ASREngine.__new__(ASREngine)
+    engine._model = _FakeModel()
+    engine._lock = threading.Lock()
+    engine._model_size = "tiny"
+    engine._device = "cpu"
+    engine._compute_type = "int8"
+
+    tiny = np.zeros(800, dtype=np.float32)
+    res_tiny = engine.transcribe(tiny)
+    assert res_tiny.words == []
+    assert res_tiny.raw_segments == []
+    assert called_pcm == []
+
+    dirty = np.full(3200, 0.1, dtype=np.float32)
+    dirty[0] = np.nan
+    dirty[1] = np.inf
+    dirty[2] = -np.inf
+    engine.transcribe(dirty)
+    assert len(called_pcm) == 1
+    assert np.isfinite(called_pcm[0]).all()
+
+
+def test_mymemory_rejects_api_warning_banners(monkeypatch):
+    import deep_translator
+    import pytest
+    from livedub.dub.translate import MyMemoryTranslatorProvider
+
+    class _FakeMM:
+        def __init__(self, source, target):
+            self.source = source
+            self.target = target
+
+        def translate(self, _text):
+            return "MYMEMORY WARNING: YOU USED ALL AVAILABLE FREE TRANSLATIONS FOR TODAY."
+
+    monkeypatch.setattr(deep_translator, "MyMemoryTranslator", _FakeMM)
+    prov = MyMemoryTranslatorProvider()
+    with pytest.raises(RuntimeError, match="MyMemory"):
+        prov.translate(["Hello world"], "en-GB", "bn-IN")
+
+
+def test_ai_translator_retries_503_and_rejects_none_content(monkeypatch):
+    import requests
+    import pytest
+    from livedub.dub.translate import AITranslatorProvider
+
+    prov = AITranslatorProvider(
+        base_url="https://api.example.com/v1",
+        api_key="test-key",
+        model="gpt-test",
+    )
+
+    calls = {"n": 0}
+
+    class _FakeResp:
+        def __init__(self, status_code: int, payload: dict, text: str = ""):
+            self.status_code = status_code
+            self._payload = payload
+            self.text = text or str(payload)
+
+        def json(self):
+            return self._payload
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise requests.HTTPError(f"{self.status_code}", response=self)
+
+    def _post_503_then_ok(*_args, **_kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return _FakeResp(503, {}, text="Service Unavailable")
+        return _FakeResp(200, {"choices": [{"message": {"content": '{"translations": ["হ্যালো"]}'}}]})
+
+    monkeypatch.setattr(prov._session, "post", _post_503_then_ok)
+    monkeypatch.setattr("time.sleep", lambda *_a, **_kw: None)
+    out = prov._call_openai_compat("sys", "user")
+    assert '"translations"' in out
+    assert calls["n"] == 2
+
+    monkeypatch.setattr(
+        prov._session,
+        "post",
+        lambda *_a, **_kw: _FakeResp(200, {"choices": [{"message": {"content": None}}]}),
+    )
+    with pytest.raises(ValueError, match="empty"):
+        prov._call_openai_compat("sys", "user")
+
+
+def test_extract_audio_slice_timeout_kills_ffmpeg_and_403_invalidates_cache(monkeypatch):
+    import subprocess
+    import pytest
+    from livedub.dub import audio_extract
+    from livedub.dub.stream import StreamManager
+
+    killed = {"n": 0}
+
+    class _HungProc:
+        def communicate(self, timeout=None):
+            raise subprocess.TimeoutExpired(cmd="ffmpeg", timeout=timeout)
+
+        def kill(self):
+            killed["n"] += 1
+
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(audio_extract, "find_ffmpeg", lambda: "/usr/bin/ffmpeg")
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: _HungProc())
+    ticks = iter([0.0, 0.0, 100.0, 100.0])
+    monkeypatch.setattr(audio_extract.time, "monotonic", lambda: next(ticks, 100.0))
+
+    with pytest.raises(RuntimeError, match="timed out"):
+        audio_extract.extract_audio_slice("local.mp4", 0.0, 5.0)
+    assert killed["n"] == 1
+
+    invalidated = []
+    monkeypatch.setattr(StreamManager, "invalidate_cache", classmethod(lambda cls, url: invalidated.append(url)))
+    monkeypatch.setattr(StreamManager, "is_stream_url", classmethod(lambda cls, s: s.startswith("http")))
+    monkeypatch.setattr(StreamManager, "resolve_audio_source", classmethod(lambda cls, s: "https://cdn.example/fresh.mp4"))
+
+    attempts = {"n": 0}
+
+    class _403ThenOkProc:
+        def __init__(self, fail: bool):
+            self._fail = fail
+            self.returncode = 1 if fail else 0
+
+        def communicate(self, timeout=None):
+            if self._fail:
+                return b"", b"HTTP error 403 Forbidden"
+            return (b"\x00\x00" * 1600), b""
+
+        def kill(self):
+            pass
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+    def _popen_403(*_a, **_kw):
+        attempts["n"] += 1
+        return _403ThenOkProc(fail=(attempts["n"] == 1))
+
+    monkeypatch.setattr(subprocess, "Popen", _popen_403)
+    monkeypatch.setattr(audio_extract.time, "monotonic", lambda: 0.0)
+
+    pcm = audio_extract.extract_audio_slice("https://youtube.com/watch?v=abc", 0.0, 1.0)
+    assert invalidated == ["https://youtube.com/watch?v=abc"]
+    assert attempts["n"] == 2
+    assert pcm is not None and pcm.size == 800
+
+
+def test_edge_tts_cancels_immediately_and_sanitizes_params(tmp_path, monkeypatch):
+    import asyncio
+    import sys
+    import time
+    import types
+    import pytest
+    from livedub.dub.tts import EdgeTTSProvider
+    from livedub.utils.cancel import CancellationToken, CancelledError
+
+    provider = EdgeTTSProvider(concurrency=2)
+    try:
+        assert EdgeTTSProvider._sanitize_rate_vol("bad-rate") == "+0%"
+        assert EdgeTTSProvider._sanitize_rate_vol("+25%") == "+25%"
+        assert EdgeTTSProvider._sanitize_pitch("broken") == "+0Hz"
+        assert EdgeTTSProvider._sanitize_pitch("-10Hz") == "-10Hz"
+
+        class _SlowCommunicate:
+            def __init__(self, **_kwargs):
+                pass
+
+            async def save(self, _path):
+                await asyncio.sleep(30.0)
+
+        fake_edge = types.SimpleNamespace(Communicate=_SlowCommunicate)
+        monkeypatch.setitem(sys.modules, "edge_tts", fake_edge)
+
+        token = CancellationToken(1)
+        out = tmp_path / "clip.mp3"
+
+        import threading
+        t = threading.Timer(0.15, token.cancel)
+        t.start()
+        t0 = time.monotonic()
+        with pytest.raises(CancelledError):
+            provider.synthesize("Hello world", "en-US-AriaNeural", "bad", "bad", "bad", out, cancel_token=token)
+        elapsed = time.monotonic() - t0
+        t.join(timeout=1.0)
+        assert elapsed < 2.0
+        assert not out.exists()
+    finally:
+        provider.shutdown()
+
+
+def test_dub_sidecar_filters_corrupt_entries_and_fingerprint_handles_missing(tmp_path):
+    import json
+    from livedub.dub.audio_extract import compute_file_fingerprint
+    from livedub.dub.pipeline import DubPipeline
+
+    sidecar = tmp_path / "lesson.dub"
+    sidecar.write_text(
+        json.dumps(
+            {
+                "version": 3,
+                "complete": True,
+                "target_language": "bn",
+                "segments": [
+                    "bad-string-entry",
+                    {"src_start": 5.0, "src_end": 2.0, "src_text": "reversed"},
+                    {"src_start": "nan", "src_end": 3.0, "src_text": "nan"},
+                    {"src_start": 1.0, "src_end": 4.0, "src_text": "Hello", "dst_text": "হ্যালো"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    loaded = DubPipeline._load_dub_sidecar(sidecar, "bn", require_complete=True)
+    assert loaded is not None
+    assert len(loaded) == 1
+    assert loaded[0]["src_text"] == "Hello"
+
+    # Non-existent or vanished path must return a deterministic hash without raising
+    fp = compute_file_fingerprint(str(tmp_path / "does_not_exist.mp4"))
+    assert len(fp) == 40
+
+
+def test_export_dub_opus_skips_corrupt_clip_and_guards_nonfinite_duration(tmp_path, monkeypatch):
+    import subprocess
+    from livedub.dub import audio_export
+    from livedub.dub.timeline import DubSegment
+
+    bad_clip = tmp_path / "bad.mp3"
+    good_clip = tmp_path / "good.mp3"
+    bad_clip.write_bytes(b"bad")
+    good_clip.write_bytes(b"good")
+    out_opus = tmp_path / "out.dub.opus"
+
+    calls = []
+
+    def _fake_run(cmd, **_kwargs):
+        calls.append(cmd)
+        if str(bad_clip) in cmd:
+            raise subprocess.CalledProcessError(1, cmd)
+        if str(good_clip) in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"\x01\x00" * 400, stderr=b"")
+        # Final opus encode call
+        Path_out = cmd[-1]
+        from pathlib import Path
+        Path(Path_out).write_bytes(b"OggS")
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(audio_export, "find_ffmpeg", lambda: "/usr/bin/ffmpeg")
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    segs = [
+        DubSegment(id=1, src_start=0.0, src_end=1.0, src_text="bad", clip_path=bad_clip, clip_duration=1.0, status="ready"),
+        DubSegment(id=2, src_start=1.5, src_end=3.0, src_text="good", clip_path=good_clip, clip_duration=float("nan"), status="ready"),
+    ]
+    ok = audio_export.export_dub_opus(float("inf"), segs, out_opus)
+    assert ok is True
+    assert out_opus.exists()
+
+
+def test_pipeline_extends_window_until_full_stop_and_coalesces_legacy_sidecar(tmp_path, monkeypatch):
+    import json
+    import numpy as np
+    from livedub.config import AppConfig
+    from livedub.dub.asr import ASREngine, ASRResult
+    from livedub.dub.cache import CacheManager
+    from livedub.dub.pipeline import DubPipeline
+    from livedub.dub.sentences import Word
+    from livedub.dub.timeline import DubTimeline
+    import livedub.dub.pipeline as pipe_mod
+
+    # 1. Legacy .dub sidecar with comma-ended fragment coalesces cleanly up to full stop
+    sidecar = tmp_path / "legacy_comma.dub"
+    sidecar.write_text(
+        json.dumps(
+            {
+                "version": 3,
+                "complete": True,
+                "target_language": "bn",
+                "segments": [
+                    {"src_start": 0.5, "src_end": 6.0, "src_text": "If you run this command,", "dst_text": "আপনি যদি এই কমান্ডটি চালান,"},
+                    {"src_start": 6.2, "src_end": 11.0, "src_text": "the server starts cleanly.", "dst_text": "তাহলে সার্ভারটি সঠিকভাবে চালু হবে।"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = DubPipeline._load_dub_sidecar(sidecar, "bn", duration=20.0, require_complete=True)
+    assert loaded is not None
+    assert len(loaded) == 1
+    assert loaded[0]["src_text"] == "If you run this command, the server starts cleanly."
+    assert loaded[0]["dst_text"].endswith("।")
+
+    # 2. Live pipeline extends window past startup_window_seconds when no full stop appears yet
+    cfg = AppConfig()
+    cfg.dub.source_language = "en"
+    cfg.dub.target_language = "bn"
+    cfg.dub.startup_window_seconds = 10
+    cfg.dub.buffer_seconds = 15
+    cfg.dub.max_sentence_seconds = 12.0
+    cfg.dub.continuous_processing = True
+
+    cache = CacheManager(tmp_path / "cache")
+    timeline = DubTimeline()
+
+    class _FakeEdgeTTS:
+        def synthesize_cached(self, _cache, txt, *_a, **_kw):
+            clip = tmp_path / f"clip_{abs(hash(txt))}.mp3"
+            clip.write_bytes(b"mp3")
+            return clip, 2.0
+
+    class _FakeAutoTTS:
+        def __init__(self):
+            self.edge = _FakeEdgeTTS()
+            self._mithi = type("M", (), {"is_available": staticmethod(lambda _l: False)})()
+            self.last_engine_used = "edge"
+
+        def synthesize_cached(self, c, txt, *a, **_kw):
+            return self.edge.synthesize_cached(c, txt)
+
+    sent_to_translator: list[list[str]] = []
+
+    class _FakeTranslator:
+        name = "mock"
+        provider_name = "mock"
+
+        def translate(self, texts, _src, _dst, **_kw):
+            sent_to_translator.append(list(texts))
+            return [t.rstrip(".") + "।" for t in texts]
+
+    extracted_spans: list[tuple[float, float]] = []
+
+    def _fake_extract(_fp, start_s, dur_s, **_kw):
+        extracted_spans.append((round(start_s, 2), round(start_s + dur_s, 2)))
+        return np.zeros(3200, dtype=np.float32)
+
+    class _FakeASR:
+        is_loaded = True
+
+        def ensure_loaded(self, *a, **kw):
+            pass
+
+        def transcribe(self, _pcm, time_offset=0.0, **_kw):
+            # Track which span was extracted last
+            s, e = extracted_spans[-1]
+            if s == 0.0 and e <= 11.0:
+                # 0..10s: long comma sentence with NO full stop yet!
+                words = [
+                    Word("If", 0.5, 1.0),
+                    Word("we", 1.1, 1.5),
+                    Word("deploy", 1.6, 3.0),
+                    Word("this,", 3.1, 9.5),
+                ]
+            elif s == 0.0:
+                # Extended to 0..25s (< 35s duration): finishes full sentence at 16.0s + starts unfinished "Next"
+                words = [
+                    Word("If", 0.5, 1.0),
+                    Word("we", 1.1, 1.5),
+                    Word("deploy", 1.6, 3.0),
+                    Word("this,", 3.1, 9.5),
+                    Word("the", 9.8, 10.5),
+                    Word("system", 10.6, 12.0),
+                    Word("scales", 12.1, 14.0),
+                    Word("cleanly.", 14.1, 16.0),
+                    Word("Next", 17.0, 18.0),
+                ]
+            elif s == 16.0:
+                words = [
+                    Word("Next", 17.0, 18.0),
+                    Word("step", 18.1, 19.5),
+                    Word("is", 19.6, 20.5),
+                    Word("done.", 20.6, 22.0),
+                ]
+            else:
+                words = []
+            return ASRResult(words=words, language="en", language_probability=0.99, raw_segments=[])
+
+    monkeypatch.setattr(pipe_mod, "extract_audio_slice", _fake_extract)
+    monkeypatch.setattr(ASREngine, "instance", classmethod(lambda cls: _FakeASR()))
+    monkeypatch.setattr(pipe_mod, "build_translator", lambda *_a, **_kw: _FakeTranslator())
+
+    pipe = DubPipeline(cfg, cache, _FakeEdgeTTS(), timeline, tmp_path / "models")  # type: ignore[arg-type]
+    pipe._auto_tts = _FakeAutoTTS()  # type: ignore[assignment]
+    vid = tmp_path / "video.mp4"
+    vid.write_bytes(b"00")
+
+    from livedub.utils.cancel import CancellationToken
+    tok = CancellationToken(1)
+    pipe._generation = 1
+    pipe._cancel_token = tok
+    pipe._file_path = str(vid)
+    pipe._duration = 35.0
+    pipe._asr_worker(1, tok, 0.0)
+    pipe.shutdown()
+    cache.close()
+
+    # Must NEVER have sent "If we deploy this," or dangling "Next" by itself!
+    flat_sent = [item for batch in sent_to_translator for item in batch]
+    assert "If we deploy this," not in flat_sent
+    assert "Next" not in flat_sent
+    assert flat_sent == [
+        "If we deploy this, the system scales cleanly.",
+        "Next step is done.",
+    ]
+    # Window 0..10 extended automatically to 0..25 before committing, then resumed at 16.0
+    assert extracted_spans[0] == (0.0, 10.0)
+    assert extracted_spans[1] == (0.0, 25.0)
+    assert extracted_spans[2][0] == 16.0
+
+
+def test_tts_silence_trim_and_adaptive_rate_calibration(tmp_path, monkeypatch):
+    import subprocess
+    from livedub.dub import tts as tts_mod
+    from livedub.dub.tts import AutoTTSProvider, EdgeTTSProvider, _trim_mp3_silence
+
+    # 1. _trim_mp3_silence replaces file cleanly when ffmpeg produces valid trimmed audio >= 0.15s
+    sample = tmp_path / "clip.mp3"
+    sample.write_bytes(b"untrimmed-bytes")
+    durations = {str(sample): 3.2}
+
+    def _fake_run(cmd, **_kwargs):
+        trim_out = Path(cmd[-1])
+        trim_out.write_bytes(b"trimmed-bytes")
+        durations[str(trim_out)] = 2.1
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(tts_mod, "find_ffmpeg", lambda: "/usr/bin/ffmpeg")
+    monkeypatch.setattr(tts_mod, "measure_mp3_duration", lambda p: durations.get(str(p), 0.0))
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    _trim_mp3_silence(sample)
+    assert sample.read_bytes() == b"trimmed-bytes"
+
+    # 2. Adaptive rate estimation preserves natural voice when video fast-forward can close gaps,
+    # never drops below min_audio_speed, and speeds up for tight overflowing slots
+    edge = EdgeTTSProvider(concurrency=1)
+    try:
+        auto = AutoTTSProvider(edge, tmp_path / "models")
+        text = "এবার আমরা একটি উদাহরণ দেখে নেব এবং এটি ডিপ্লয় করব।"  # >6 chars
+        # 42 non-space chars at 12 cps -> est_dur ~ 3.5s
+        # Roomy 5.0s slot with 1.50x video fast-forward keeps voice at +0% (not sluggish!)
+        natural_rate = auto.estimate_adaptive_rate(
+            text,
+            target_duration_s=5.0,
+            base_rate="+0%",
+            voice_key="bn-BD-NabanitaNeural",
+            min_audio_speed=0.95,
+            max_audio_speed=1.40,
+            max_video_speed=1.50,
+        )
+        assert natural_rate == "+0%"
+
+        # Even huge gaps respect min_audio_speed floor (never -25% sluggish speech)
+        huge_gap_rate = auto.estimate_adaptive_rate(
+            text,
+            target_duration_s=12.0,
+            base_rate="+0%",
+            voice_key="bn-BD-NabanitaNeural",
+            min_audio_speed=0.95,
+            max_audio_speed=1.40,
+            max_video_speed=1.50,
+        )
+        assert int(huge_gap_rate.rstrip("%")) >= -6
+
+        # With video fast-forward disabled and lower min_audio_speed, allows gentle slowdown
+        slow_rate = auto.estimate_adaptive_rate(
+            text,
+            target_duration_s=5.0,
+            base_rate="+0%",
+            voice_key="bn-BD-NabanitaNeural",
+            min_audio_speed=0.78,
+            max_audio_speed=1.30,
+            max_video_speed=1.0,
+        )
+        assert slow_rate.startswith("-") and slow_rate.endswith("%")
+
+        fast_rate = auto.estimate_adaptive_rate(
+            text,
+            target_duration_s=2.6,
+            base_rate="+0%",
+            voice_key="bn-BD-NabanitaNeural",
+            min_audio_speed=0.95,
+            max_audio_speed=1.40,
+            max_video_speed=1.50,
+        )
+        assert fast_rate.startswith("+") and int(fast_rate.rstrip("%")) > 10
+
+        # Near-exact match keeps +0% base rate
+        near_rate = auto.estimate_adaptive_rate(text, target_duration_s=3.5, base_rate="+0%", voice_key="bn-BD-NabanitaNeural")
+        assert near_rate == "+0%"
+
+        # Rolling EMA updates per-voice speed accurately
+        auto.record_observed_duration(text, dur_s=2.0, applied_rate="+0%", voice_key="bn-BD-NabanitaNeural")
+        assert auto._voice_cps["bn-BD-NabanitaNeural"] > 12.0
+    finally:
+        edge.shutdown()
+
+
+def test_edge_tts_shutdown_and_timeline_bisect_performance(tmp_path):
+    import time
+    from pathlib import Path
+    from livedub.dub.timeline import DubSegment, DubTimeline
+    from livedub.dub.tts import EdgeTTSProvider
+
+    # 1. EdgeTTSProvider.shutdown() completes near-instantly (never stalls 2s waiting on stopped loop)
+    p = EdgeTTSProvider(concurrency=2)
+    t0 = time.monotonic()
+    p.shutdown()
+    assert (time.monotonic() - t0) < 0.35
+    assert p._closed is True
+
+    # 2. DubTimeline O(log N) binary-indexed lookups stay exact including overlaps & boundary padding
+    tl = DubTimeline()
+    clip = tmp_path / "c.mp3"
+    clip.write_bytes(b"mp3")
+    segs = [
+        DubSegment(id=i + 1, src_start=float(i * 4), src_end=float(i * 4 + 3), src_text="a", clip_path=clip, clip_duration=2.0, status="ready")
+        for i in range(500)
+    ]
+    # Add in reversed order to verify sort + bisect index consistency
+    tl.add_segments(list(reversed(segs)))
+    hit = tl.get_active_speech_span(1001.5)
+    assert hit is not None and hit.id == 251
+    assert tl.registry.get_segment_at(1001.5) is hit
+    assert tl.get_active_speech_span(1003.5) is None  # inside [1003..1004] gap outside +/-0.15 pad
+    assert len(tl.get_from(1990.0)) == 3
+    assert len(tl.registry.get_ready_from(1990.0)) == 3
+
+
+
+

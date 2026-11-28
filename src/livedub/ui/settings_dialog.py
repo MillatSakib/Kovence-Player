@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import os
 import re
 import tempfile
 from pathlib import Path
@@ -110,17 +111,21 @@ class SettingsDialog(QDialog):
 
         root = QVBoxLayout(self)
         self.tabs = QTabWidget()
+        self.tabs.setUpdatesEnabled(False)
         root.addWidget(self.tabs, 1)
 
-        self._build_general_tab()
-        self._build_playback_tab()
-        self._build_dubbing_tab()
-        self._build_sync_tab()
-        self._build_voice_tab()
-        self._build_model_tab()
-        self._build_translate_tab()
-        self._build_cache_tab()
-        self._build_shortcuts_tab()
+        try:
+            self._build_general_tab()
+            self._build_playback_tab()
+            self._build_dubbing_tab()
+            self._build_sync_tab()
+            self._build_voice_tab()
+            self._build_model_tab()
+            self._build_translate_tab()
+            self._build_cache_tab()
+            self._build_shortcuts_tab()
+        finally:
+            self.tabs.setUpdatesEnabled(True)
 
         self.tabs.setCurrentIndex(max(0, min(self.tabs.count() - 1, initial_tab)))
 
@@ -300,6 +305,12 @@ class SettingsDialog(QDialog):
         def _hint(txt: str) -> QLabel:
             return self._make_hint_label(txt)
 
+        self.spn_min_audio_speed = QDoubleSpinBox()
+        self.spn_min_audio_speed.setRange(0.50, 1.00)
+        self.spn_min_audio_speed.setSingleStep(0.05)
+        self.spn_min_audio_speed.setDecimals(2)
+        self.spn_min_audio_speed.setSuffix("×")
+
         self.spn_max_audio_speed = QDoubleSpinBox()
         self.spn_max_audio_speed.setRange(1.00, 2.00)
         self.spn_max_audio_speed.setSingleStep(0.05)
@@ -318,24 +329,34 @@ class SettingsDialog(QDialog):
         self.spn_tolerance.setSuffix(" s")
 
         self.spn_min_vid_speed = QDoubleSpinBox()
-        self.spn_min_vid_speed.setRange(0.25, 0.95)
+        self.spn_min_vid_speed.setRange(0.25, 1.00)
         self.spn_min_vid_speed.setSingleStep(0.05)
         self.spn_min_vid_speed.setDecimals(2)
         self.spn_min_vid_speed.setSuffix("×")
+
+        self.spn_max_vid_speed = QDoubleSpinBox()
+        self.spn_max_vid_speed.setRange(1.00, 2.50)
+        self.spn_max_vid_speed.setSingleStep(0.05)
+        self.spn_max_vid_speed.setDecimals(2)
+        self.spn_max_vid_speed.setSuffix("×")
 
         self.spn_offset_ms = QSpinBox()
         self.spn_offset_ms.setRange(-2000, 2000)
         self.spn_offset_ms.setSingleStep(50)
         self.spn_offset_ms.setSuffix(" ms")
 
-        form.addRow("Max Audio Speed:", self.spn_max_audio_speed)
-        form.addRow("", _hint("Maximum tempo speed-up of a dub clip to fit its time slot."))
+        form.addRow("Min Voice Speed:", self.spn_min_audio_speed)
+        form.addRow("", _hint("Lowest voice tempo for minor gap smoothing (0.95× avoids slow-sounding speech)."))
+        form.addRow("Max Voice Speed:", self.spn_max_audio_speed)
+        form.addRow("", _hint("Maximum tempo speed-up of a dub clip to fit inside tight time slots."))
+        form.addRow("Min Video Speed:", self.spn_min_vid_speed)
+        form.addRow("", _hint("Lowest video speed when waiting for overflowing dub audio in 'Slow video' mode."))
+        form.addRow("Max Video Speed:", self.spn_max_vid_speed)
+        form.addRow("", _hint("Video fast-forward limit to close sentence gaps without slowing down the voice."))
         form.addRow("Overflow Strategy:", self.cmb_overflow)
-        form.addRow("", _hint("Action when dub audio still lags beyond threshold even at max speed."))
+        form.addRow("", _hint("Action when dub audio still lags beyond threshold even at max voice speed."))
         form.addRow("Mismatch Threshold:", self.spn_tolerance)
         form.addRow("", _hint("Seconds of audio lag tolerated before applying pause/slow strategy."))
-        form.addRow("Min Video Speed:", self.spn_min_vid_speed)
-        form.addRow("", _hint("Lowest video speed in 'Slow video' mode; remaining lag uses a brief pause."))
         form.addRow("Dub Audio Offset:", self.spn_offset_ms)
         form.addRow("", _hint("Manual offset for Bluetooth or hardware audio latency (Ctrl+[ / Ctrl+])."))
         self._wrap_tab(w, "Sync")
@@ -688,10 +709,12 @@ class SettingsDialog(QDialog):
         self.chk_fallback_orig.setChecked(c.dub.fallback_to_original_on_failure)
         self.chk_continuous_proc.setChecked(c.dub.continuous_processing)
 
+        self.spn_min_audio_speed.setValue(c.dub.min_audio_speed)
         self.spn_max_audio_speed.setValue(c.dub.max_audio_speed)
         self.cmb_overflow.setCurrentIndex(max(0, self.cmb_overflow.findData(c.dub.overflow_strategy)))
         self.spn_tolerance.setValue(c.dub.sync_tolerance_seconds)
         self.spn_min_vid_speed.setValue(c.dub.min_video_speed)
+        self.spn_max_vid_speed.setValue(c.dub.max_video_speed)
         self.spn_offset_ms.setValue(c.dub.audio_offset_ms)
 
         self.cmb_mithi_voice.setCurrentIndex(max(0, self.cmb_mithi_voice.findData(c.tts.mithi_voice)))
@@ -774,10 +797,12 @@ class SettingsDialog(QDialog):
         c.dub.fallback_to_original_on_failure = self.chk_fallback_orig.isChecked()
         c.dub.continuous_processing = self.chk_continuous_proc.isChecked()
 
+        c.dub.min_audio_speed = self.spn_min_audio_speed.value()
         c.dub.max_audio_speed = self.spn_max_audio_speed.value()
         c.dub.overflow_strategy = self.cmb_overflow.currentData()
         c.dub.sync_tolerance_seconds = self.spn_tolerance.value()
         c.dub.min_video_speed = self.spn_min_vid_speed.value()
+        c.dub.max_video_speed = self.spn_max_vid_speed.value()
         c.dub.audio_offset_ms = self.spn_offset_ms.value()
 
         c.tts.engine = self.cmb_default_tts.currentData() or "edge"
@@ -868,10 +893,12 @@ class SettingsDialog(QDialog):
             self.chk_fallback_orig.isChecked(),
             self.chk_continuous_proc.isChecked(),
             # Sync
+            round(self.spn_min_audio_speed.value(), 4),
             round(self.spn_max_audio_speed.value(), 4),
             self.cmb_overflow.currentData(),
             round(self.spn_tolerance.value(), 4),
             round(self.spn_min_vid_speed.value(), 4),
+            round(self.spn_max_vid_speed.value(), 4),
             self.spn_offset_ms.value(),
             # Voice
             self.cmb_default_tts.currentData() or "edge",
@@ -948,6 +975,31 @@ class SettingsDialog(QDialog):
                 w.keySequenceChanged.connect(self._update_apply_state)
         self.model_mgr_widget.model_dir_changed.connect(self._update_apply_state)
 
+    def update_audio_devices(self, audio_devices: list[dict[str, str]]) -> None:
+        """Populate audio output devices asynchronously without resetting user edits or dirty state."""
+        if audio_devices == self._audio_devices:
+            return
+        try:
+            from shiboken6 import isValid
+            if not isValid(self) or not isValid(self.cmb_audio_dev):
+                return
+        except Exception:
+            pass
+        was_dirty = self._is_dirty()
+        cur_data = self.cmb_audio_dev.currentData() or self._cfg.player.audio_device
+        self._audio_devices = list(audio_devices)
+        self.cmb_audio_dev.blockSignals(True)
+        self.cmb_audio_dev.clear()
+        self.cmb_audio_dev.addItem("Auto (System Default)", "auto")
+        for d in self._audio_devices:
+            if d.get("name") and d["name"] != "auto":
+                self.cmb_audio_dev.addItem(d.get("description") or d["name"], d["name"])
+        idx = self.cmb_audio_dev.findData(cur_data)
+        self.cmb_audio_dev.setCurrentIndex(max(0, idx))
+        self.cmb_audio_dev.blockSignals(False)
+        if not was_dirty and self._baseline_snapshot is not None:
+            self._baseline_snapshot = self._current_ui_snapshot()
+
     def prepare_open(
         self,
         cfg: AppConfig,
@@ -985,15 +1037,25 @@ class SettingsDialog(QDialog):
             self._tts,
             self._cache.cache_dir,
             on_finished=self._on_voices_loaded,
+            on_error=lambda _err: None,
         )
 
     def _on_voices_loaded(self, voices: list[VoiceInfo]) -> None:
-        was_dirty = self._is_dirty()
-        self._all_voices = voices
-        self._populate_voice_combo()
-        if not was_dirty and self._baseline_snapshot is not None:
-            self._baseline_snapshot = self._current_ui_snapshot()
-        self._update_apply_state()
+        try:
+            from shiboken6 import isValid
+            if not isValid(self) or not isValid(self.cmb_voice):
+                return
+        except Exception:
+            pass
+        try:
+            was_dirty = self._is_dirty()
+            self._all_voices = voices
+            self._populate_voice_combo()
+            if not was_dirty and self._baseline_snapshot is not None:
+                self._baseline_snapshot = self._current_ui_snapshot()
+            self._update_apply_state()
+        except RuntimeError:
+            pass
 
     def _on_target_lang_changed(self) -> None:
         lang = self.cmb_target_lang.currentData()
@@ -1036,26 +1098,52 @@ class SettingsDialog(QDialog):
         self.btn_preview.setEnabled(False)
 
         def _work() -> Path:
-            out = Path(tempfile.gettempdir()) / "livedub_preview.mp3"
+            fd, tmp_str = tempfile.mkstemp(prefix="livedub_preview_", suffix=".mp3", dir=str(self._cache.cache_dir))
+            os.close(fd)
+            out = Path(tmp_str)
             self._tts.synthesize(text, voice, rate, pitch, vol, out)
             return out
 
         def _done(path: Path) -> None:
-            self.btn_preview.setEnabled(True)
-            self._dub_player.play(-1, path, tempo=1.0, volume=self.spn_dub_vol.value())
+            try:
+                from shiboken6 import isValid
+                if not isValid(self) or not isValid(self.btn_preview):
+                    return
+            except Exception:
+                pass
+            try:
+                self.btn_preview.setEnabled(True)
+                self._dub_player.play(-1, path, tempo=1.0, volume=self.spn_dub_vol.value())
+            except RuntimeError:
+                pass
 
         def _err(msg: str) -> None:
-            self.btn_preview.setEnabled(True)
-            QMessageBox.warning(self, "Voice Preview", f"Preview failed: {msg}")
+            try:
+                from shiboken6 import isValid
+                if not isValid(self) or not isValid(self.btn_preview):
+                    return
+            except Exception:
+                pass
+            try:
+                self.btn_preview.setEnabled(True)
+                QMessageBox.warning(self, "Voice Preview", f"Preview failed: {msg}")
+            except RuntimeError:
+                pass
 
         run_in_thread(_work, on_finished=_done, on_error=_err)
 
     def _refresh_cache_size_label(self) -> None:
-        sz = self._cache.get_cache_size_bytes()
-        self.lbl_cache_size.setText(f"{sz / (1024 * 1024):.1f} MB")
+        try:
+            sz = self._cache.get_cache_size_bytes()
+            self.lbl_cache_size.setText(f"{sz / (1024 * 1024):.1f} MB")
+        except Exception:
+            self.lbl_cache_size.setText("0.0 MB")
 
     def _on_clear_cache(self) -> None:
-        self._cache.clear_all()
+        try:
+            self._cache.clear_all()
+        except Exception as exc:
+            QMessageBox.warning(self, "Cache", f"Could not clear all cache files: {exc}")
         self._refresh_cache_size_label()
 
     def _reset_current_tab(self) -> None:

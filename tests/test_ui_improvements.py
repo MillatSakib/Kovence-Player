@@ -1188,3 +1188,724 @@ def test_mainwindow_settings_dialog_cached_reuse_and_scoped_filter(qapp, tmp_pat
         assert init_count == 2
 
     win.close()
+
+
+def test_eof_sets_play_resume_state_and_play_restarts_from_zero(qapp, tmp_path: Path):
+    from unittest.mock import patch
+    from livedub.ui.main_window import MainWindow
+
+    cfg = AppConfig()
+    cfg.dub.enabled = False
+    cfg.player.resume_position = False
+    cfg.player.autoplay_next = False
+    paths = AppPaths(config_override=tmp_path / "cfg_eof.json")
+    win = MainWindow(cfg=cfg, paths=paths, no_dub_cli=True, initial_files=[])
+
+    sample = tmp_path / "lesson.mp4"
+    sample.write_bytes(b"\x00" * 16)
+    win._current_source = str(sample)
+    win._current_duration = 174.0
+    win.control_bar.set_media_loaded(True)
+    win.control_bar.set_duration(174.0)
+    win.control_bar.set_paused(False)
+    win.mpv._paused = False
+    win.mpv._time_pos = 174.0
+    win.mpv._eof_reached = True
+
+    # 1. EOF reached -> video pauses cleanly and Play/Resume icon is shown (NOT Pause)
+    win._on_eof()
+    assert win.mpv.is_paused is True
+    assert win.control_bar._paused is True
+
+    # 2. Clicking Play / pressing Space at EOF seeks to 0.0 and resumes playback
+    with patch.object(win.mpv, "seek") as mock_seek, patch.object(win.mpv, "play") as mock_play:
+        win.action_toggle_play_pause()
+        mock_seek.assert_called_once_with(0.0, relative=False, precision="exact")
+        mock_play.assert_called_once()
+        assert win.control_bar._paused is False
+
+    # 3. With dubbing active, once dubbing finishes EOF (_on_dub_eof_completed), button also flips to Play
+    win.sync._active = True
+    win.sync._eof_pending = False
+    win.control_bar.set_paused(False)
+    win.mpv._paused = False
+    win.mpv._eof_reached = True
+    win._on_dub_eof_completed()
+    assert win.control_bar._paused is True
+
+    win.close()
+
+
+def test_seek_relative_clamps_at_eof_and_zero_without_accumulating_or_buffering(qapp, tmp_path: Path):
+    from unittest.mock import patch
+    from livedub.ui.main_window import MainWindow
+
+    cfg = AppConfig()
+    cfg.dub.enabled = False
+    cfg.player.resume_position = False
+    paths = AppPaths(config_override=tmp_path / "cfg_seek_eof.json")
+    win = MainWindow(cfg=cfg, paths=paths, no_dub_cli=True, initial_files=[])
+
+    sample = tmp_path / "eof_clip.mp4"
+    sample.write_bytes(b"\x00" * 16)
+    win._current_source = str(sample)
+    win._current_duration = 174.0
+    win.control_bar.set_media_loaded(True)
+    win.control_bar.set_duration(174.0)
+    win.mpv._time_pos = 174.0
+    win.mpv._eof_reached = True
+
+    # Holding Right arrow at EOF must NOT accumulate (+905s), must NOT seek, must NOT trigger dub buffering
+    with patch.object(win.mpv, "seek") as mock_seek, patch.object(win, "_notify_dub_seek") as mock_dub:
+        for _ in range(25):
+            win.seek_relative(5.0)
+        mock_seek.assert_not_called()
+        mock_dub.assert_not_called()
+        assert win.video_widget.osd_badge.isVisible() is False
+
+    # Pressing Left arrow at EOF cleanly steps backward from duration
+    with patch.object(win.mpv, "seek") as mock_seek:
+        win.seek_relative(-5.0)
+        mock_seek.assert_called_once_with(169.0, relative=False, precision="exact")
+        assert win.control_bar._pos == 169.0
+
+    # Holding Right arrow from 165s across 174s clamps accumulated OSD delta to +9s (never +100s)
+    win._reset_seek_state()
+    win.mpv._eof_reached = False
+    win.mpv._time_pos = 165.0
+    win._last_seek_input_ts = 0.0
+    with patch.object(win.mpv, "seek"):
+        for _ in range(20):
+            win.seek_relative(5.0)
+    assert win._seek_osd_accum == 9.0
+    assert win.video_widget.osd_label.text() == "+9s"
+    assert win.video_widget._osd_detail_lbl.text() == "02:54"
+
+    # At 0.0s, holding Left arrow must NOT accumulate or dispatch seeks
+    win._reset_seek_state()
+    win.video_widget.osd_badge.hide()
+    win.mpv._time_pos = 0.0
+    with patch.object(win.mpv, "seek") as mock_seek:
+        for _ in range(10):
+            win.seek_relative(-5.0)
+        mock_seek.assert_not_called()
+        assert win.video_widget.osd_badge.isVisible() is False
+
+    win.close()
+
+
+def test_professional_vector_osd_badge_has_svg_icon_and_no_emojis(qapp, tmp_path: Path):
+    from unittest.mock import patch
+    from livedub.ui.main_window import MainWindow
+
+    cfg = AppConfig()
+    cfg.dub.enabled = False
+    paths = AppPaths(config_override=tmp_path / "cfg_osd.json")
+    win = MainWindow(cfg=cfg, paths=paths, no_dub_cli=True, initial_files=[])
+
+    sample = tmp_path / "osd_clip.mp4"
+    sample.write_bytes(b"\x00" * 16)
+    win._current_source = str(sample)
+    win._current_duration = 200.0
+    win.mpv._time_pos = 50.0
+    win._last_seek_input_ts = 0.0
+
+    emojis = ("⏩", "⏪", "🔊", "🔇", "⚡", "↺")
+    with patch.object(win.mpv, "seek"):
+        win.seek_relative(5.0)
+        assert win.video_widget.osd_badge.isHidden() is False
+        assert not win.video_widget._osd_icon_lbl.pixmap().isNull()
+        assert win.video_widget.osd_label.text() == "+5s"
+        assert not any(e in win.video_widget.osd_label.text() for e in emojis)
+
+        win.adjust_volume(5)
+        assert not win.video_widget._osd_icon_lbl.pixmap().isNull()
+        assert win.video_widget.osd_label.text().endswith("%")
+        assert not any(e in win.video_widget.osd_label.text() for e in emojis)
+
+        win.action_toggle_mute()
+        assert win.video_widget.osd_label.text() == "Muted"
+        assert not win.video_widget._osd_icon_lbl.pixmap().isNull()
+
+        win.set_playback_speed(1.5)
+        assert win.video_widget.osd_label.text() == "1.5×"
+        assert not win.video_widget._osd_icon_lbl.pixmap().isNull()
+
+        win.action_replay_sentence()
+        assert win.video_widget.osd_label.text() == "Replay Sentence"
+        assert not win.video_widget._osd_icon_lbl.pixmap().isNull()
+
+    win.close()
+
+
+def test_single_instance_ipc_handoff_replaces_video_and_normalizes_uris(qapp, tmp_path: Path):
+    import uuid
+    from unittest.mock import patch
+    from livedub.ui.main_window import MainWindow
+    from livedub.utils.single_instance import SingleInstanceManager, normalize_open_args
+
+    # 1. Verify URI and relative path normalization across Linux/Windows/macOS formats
+    rel_file = tmp_path / "folder" / "video 1.mp4"
+    rel_file.parent.mkdir(parents=True, exist_ok=True)
+    rel_file.write_bytes(b"0")
+    normalized = normalize_open_args(
+        [
+            "folder/video 1.mp4",
+            f"file://{tmp_path}/My%20Lesson.mp4",
+            "https://www.youtube.com/watch?v=abc123",
+        ],
+        cwd=tmp_path,
+    )
+    assert normalized[0] == str(rel_file.resolve())
+    assert normalized[1].endswith("My Lesson.mp4")
+    assert normalized[2] == "https://www.youtube.com/watch?v=abc123"
+
+    # 2. Verify live QLocalServer/QLocalSocket handoff replaces playing video in the SAME window
+    srv_name = f"kovence-test-{uuid.uuid4().hex[:12]}"
+    primary = SingleInstanceManager(srv_name)
+    secondary = SingleInstanceManager(srv_name)
+    assert primary.start_server() is True
+
+    cfg = AppConfig()
+    cfg.dub.enabled = False
+    cfg.player.resume_position = False
+    paths = AppPaths(config_override=tmp_path / "cfg_single_inst.json")
+    win = MainWindow(cfg=cfg, paths=paths, no_dub_cli=True, initial_files=[])
+
+    v1 = tmp_path / "first.mp4"
+    v2 = tmp_path / "second.mp4"
+    v1.write_bytes(b"\x00" * 16)
+    v2.write_bytes(b"\x00" * 16)
+
+    received: list[list[str]] = []
+    primary.message_received.connect(lambda items: (received.append(items), win.open_external_sources(items)))
+
+    try:
+        with patch.object(win.mpv, "load") as mock_load:
+            win.open_sources([str(v1)])
+            assert win._current_source == str(v1)
+            assert win.playlist_panel.list_widget.count() == 1
+
+            # Simulate second process launched from file manager with v2
+            import threading
+
+            send_ok: list[bool] = []
+
+            def _send() -> None:
+                send_ok.append(secondary.try_send_to_existing([str(v2)], timeout_ms=2000))
+
+            t = threading.Thread(target=_send)
+            t.start()
+            for _ in range(80):
+                qapp.processEvents()
+                if not t.is_alive() and received:
+                    break
+                import time
+                time.sleep(0.01)
+            t.join(timeout=2.0)
+
+            assert send_ok == [True]
+            assert received == [[str(v2)]]
+            # Previous video replaced cleanly in the SAME window & playlist
+            assert win._current_source == str(v2)
+            assert win.playlist_panel.list_widget.count() == 1
+            assert mock_load.call_count == 2
+    finally:
+        primary.stop()
+        secondary.stop()
+        win.close()
+        qapp.processEvents()
+
+
+def test_windows_fullscreen_smooth_exit_border_hint_and_deferred_mouse_toggle(qapp, tmp_path: Path, monkeypatch):
+    import ctypes
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from livedub.ui.main_window import MainWindow
+    from livedub.utils.win_shell import set_windows_fullscreen_border_hint
+
+    # 1. Verify Windows border hint sets WS_BORDER + DWMWA_COLOR_NONE on enter and restores default on exit
+    style_state = {"val": 0x10000000}
+    set_pos_calls: list[int] = []
+    dwm_colors: list[int] = []
+
+    class _GetLong:
+        argtypes = None
+        restype = None
+
+        def __call__(self, _hwnd, _idx):
+            return style_state["val"]
+
+    class _SetLong:
+        argtypes = None
+        restype = None
+
+        def __call__(self, _hwnd, _idx, val):
+            prev = style_state["val"]
+            style_state["val"] = int(val)
+            return prev
+
+    class _SetPos:
+        argtypes = None
+        restype = None
+
+        def __call__(self, _hwnd, _ins, _x, _y, _cx, _cy, flags):
+            set_pos_calls.append(int(flags))
+            return 1
+
+    class _DwmSetAttr:
+        argtypes = None
+        restype = None
+
+        def __call__(self, _hwnd, attr, val_ptr, _size):
+            assert attr == 34
+            val = ctypes.cast(val_ptr, ctypes.POINTER(ctypes.c_uint32)).contents.value
+            dwm_colors.append(int(val))
+            return 0
+
+    fake_windll = SimpleNamespace(
+        user32=SimpleNamespace(
+            GetWindowLongPtrW=_GetLong(),
+            SetWindowLongPtrW=_SetLong(),
+            SetWindowPos=_SetPos(),
+        ),
+        dwmapi=SimpleNamespace(DwmSetWindowAttribute=_DwmSetAttr()),
+    )
+
+    # Non-Windows is a clean no-op
+    monkeypatch.setattr("sys.platform", "linux")
+    assert set_windows_fullscreen_border_hint(12345, True) is False
+
+    # Windows enter + exit applies borderless DWM composition hint cleanly
+    monkeypatch.setattr("sys.platform", "win32")
+    monkeypatch.setattr(ctypes, "windll", fake_windll, raising=False)
+    assert set_windows_fullscreen_border_hint(12345, True) is True
+    assert bool(style_state["val"] & 0x00800000) is True
+    assert len(set_pos_calls) == 1
+    assert dwm_colors[-1] == 0xFFFFFFFE
+
+    assert set_windows_fullscreen_border_hint(12345, False) is True
+    assert dwm_colors[-1] == 0xFFFFFFFF
+
+    # 2. Verify mouse-triggered toggle defers cleanly on Windows and exits fullscreen in one atomic pass
+    monkeypatch.setattr("sys.platform", "linux")
+    paths = AppPaths(config_override=tmp_path / "cfg_win_fs.json")
+    win = MainWindow(cfg=AppConfig(), paths=paths, no_dub_cli=True)
+    win.show()
+    assert win.video_widget.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent) is True
+
+    monkeypatch.setattr("sys.platform", "win32")
+    with patch.object(win, "_apply_windows_fullscreen_border_hint") as mock_hint:
+        win.action_toggle_fullscreen()
+        assert win.isFullScreen() is True
+        assert mock_hint.call_args_list[-1].args == (True,)
+
+        # Simulate Windows mouse click while LeftButton is already released -> defers to next tick
+        monkeypatch.setattr(QApplication, "mouseButtons", staticmethod(lambda: Qt.MouseButton.NoButton))
+        win._toggle_fullscreen_from_mouse()
+        assert win._fullscreen_mouse_pending is True
+        assert win.isFullScreen() is True  # did NOT shrink synchronously mid-mouse-event
+
+        for _ in range(10):
+            qapp.processEvents()
+            if not win.isFullScreen():
+                break
+
+        assert win.isFullScreen() is False
+        assert win.updatesEnabled() is True
+        assert win.menuBar().isVisible() is True
+        assert win.status_bar.isVisible() is True
+        assert mock_hint.call_args_list[-1].args == (False,)
+
+    win.close()
+
+
+def test_multimonitor_intelligent_screen_resolution_and_clamping():
+    from PySide6.QtCore import QPoint, QRect
+    from livedub.config import WindowConfig
+    from livedub.utils.window_placement import compute_restored_rect, resolve_target_screen
+
+    class _FakeScreen:
+        def __init__(self, name: str, serial: str, manufacturer: str, model: str, geom: QRect, avail: QRect | None = None):
+            self._name = name
+            self._serial = serial
+            self._manufacturer = manufacturer
+            self._model = model
+            self._geom = geom
+            self._avail = avail or geom
+
+        def name(self) -> str:
+            return self._name
+
+        def serialNumber(self) -> str:
+            return self._serial
+
+        def manufacturer(self) -> str:
+            return self._manufacturer
+
+        def model(self) -> str:
+            return self._model
+
+        def geometry(self) -> QRect:
+            return self._geom
+
+        def availableGeometry(self) -> QRect:
+            return self._avail
+
+    s1 = _FakeScreen("\\\\.\\DISPLAY1", "SER-LAPTOP", "BOE", "Panel", QRect(0, 0, 1920, 1080), QRect(0, 0, 1920, 1040))
+    s2 = _FakeScreen("\\\\.\\DISPLAY2", "SER-DELL-27", "Dell", "U2720Q", QRect(1920, 0, 2560, 1440), QRect(1920, 0, 2560, 1400))
+    s_left = _FakeScreen("HDMI-1", "", "LG", "24MP", QRect(-1920, 0, 1920, 1080), QRect(-1920, 0, 1920, 1040))
+
+    # 1. Hardware serial match survives Windows DISPLAY1 <-> DISPLAY2 renumbering!
+    s2_renumbered = _FakeScreen("\\\\.\\DISPLAY1", "SER-DELL-27", "Dell", "U2720Q", QRect(1920, 0, 2560, 1440), QRect(1920, 0, 2560, 1400))
+    s1_renumbered = _FakeScreen("\\\\.\\DISPLAY2", "SER-LAPTOP", "BOE", "Panel", QRect(0, 0, 1920, 1080), QRect(0, 0, 1920, 1040))
+    wcfg = WindowConfig(
+        remember_geometry=True,
+        screen_name="\\\\.\\DISPLAY2",
+        screen_serial="SER-DELL-27",
+        screen_model="Dell U2720Q",
+        screen_geometry=[1920, 0, 2560, 1440],
+        window_rect=[2100, 120, 1280, 760],
+    )
+    chosen, matched = resolve_target_screen([s1_renumbered, s2_renumbered], wcfg, primary_screen=s1_renumbered)
+    assert chosen is s2_renumbered
+    assert matched is True
+    rect = compute_restored_rect(chosen, wcfg.window_rect, wcfg.screen_geometry, matched_saved=True)
+    assert rect == QRect(2100, 120, 1280, 760)
+
+    # 2. Negative-coordinate left monitor matched by output name when serial is blank (Linux/macOS)
+    wcfg_left = WindowConfig(
+        remember_geometry=True,
+        screen_name="HDMI-1",
+        screen_serial="",
+        screen_geometry=[-1920, 0, 1920, 1080],
+        window_rect=[-1700, 80, 1200, 700],
+    )
+    chosen_l, matched_l = resolve_target_screen([s1, s_left], wcfg_left, primary_screen=s1)
+    assert chosen_l is s_left
+    assert matched_l is True
+    rect_l = compute_restored_rect(chosen_l, wcfg_left.window_rect, wcfg_left.screen_geometry, matched_saved=True)
+    assert rect_l == QRect(-1700, 80, 1200, 700)
+
+    # 3. Monitor moved from right (+1920) to left (-2560): preserves relative offset inside monitor!
+    s2_moved_left = _FakeScreen("DP-2", "SER-DELL-27", "Dell", "U2720Q", QRect(-2560, 0, 2560, 1440), QRect(-2560, 0, 2560, 1400))
+    chosen_m, matched_m = resolve_target_screen([s1, s2_moved_left], wcfg, primary_screen=s1)
+    assert chosen_m is s2_moved_left and matched_m is True
+    rect_m = compute_restored_rect(chosen_m, wcfg.window_rect, wcfg.screen_geometry, matched_saved=True)
+    assert s2_moved_left.availableGeometry().contains(rect_m)
+    assert rect_m.width() == 1280 and rect_m.height() == 760
+
+    # 4. Saved monitor disconnected -> intelligently opens centered on cursor's active monitor & clamps oversized window!
+    wcfg_unplugged = WindowConfig(
+        remember_geometry=True,
+        screen_name="DP-99",
+        screen_serial="UNPLUGGED-4K",
+        screen_model="Samsung 4K",
+        screen_geometry=[3840, 0, 3840, 2160],
+        window_rect=[4000, 100, 2400, 1400],
+    )
+    chosen_fb, matched_fb = resolve_target_screen(
+        [s1, s2], wcfg_unplugged, cursor_pos=QPoint(2200, 500), primary_screen=s1
+    )
+    assert chosen_fb is s2
+    assert matched_fb is False
+    rect_fb = compute_restored_rect(chosen_fb, wcfg_unplugged.window_rect, wcfg_unplugged.screen_geometry, matched_saved=False)
+    assert s2.availableGeometry().contains(rect_fb)
+
+    # Oversized 4K window clamped safely onto smaller 1920x1040 laptop monitor
+    rect_small = compute_restored_rect(s1, wcfg_unplugged.window_rect, wcfg_unplugged.screen_geometry, matched_saved=False)
+    assert rect_small.width() <= 1920 and rect_small.height() <= 1040
+    assert s1.availableGeometry().contains(rect_small)
+
+
+def test_mainwindow_remembers_monitor_across_close_even_in_fullscreen(qapp, tmp_path: Path):
+    from livedub.config import load_config
+    from livedub.ui.main_window import MainWindow
+
+    cfg_path = tmp_path / "cfg_monitor_persist.json"
+    paths = AppPaths(config_override=cfg_path)
+    cfg = AppConfig()
+    cfg.window.remember_geometry = True
+
+    win = MainWindow(cfg=cfg, paths=paths, no_dub_cli=True)
+    win.show()
+    win.resize(1200, 720)
+    win.action_toggle_fullscreen()
+    assert win.isFullScreen() is True
+
+    # Closing while still in fullscreen must STILL persist monitor + normal window_rect!
+    win.close()
+
+    reloaded = load_config(cfg_path)
+    assert len(reloaded.window.window_rect) == 4
+    assert reloaded.window.window_rect[2] >= 720
+    assert reloaded.window.window_rect[3] >= 480
+    assert len(reloaded.window.screen_geometry) == 4
+
+
+def test_unified_kovence_orange_palette_has_no_clashing_blue_accents(qapp):
+    from PySide6.QtGui import QPalette
+    from livedub.ui.control_bar import ControlBar
+    from livedub.ui.dub_status_chip import DubStatusChip
+    from livedub.ui.loading_overlay import LoadingOverlay
+    from livedub.ui.theme import DARK_QSS, LIGHT_QSS, _build_palette
+
+    clashing_blues = ("#2563eb", "#3b82f6", "#60a5fa", "#1d4ed8", "#1e3a8a", "#dbeafe", "37, 99, 235", "59, 130, 246")
+    for qss in (DARK_QSS, LIGHT_QSS):
+        for blue in clashing_blues:
+            assert blue not in qss.lower(), f"Found clashing blue {blue} in stylesheet"
+        assert "#ea580c" in qss.lower()
+        assert "QProgressBar::chunk" in qss
+
+    # QPalette highlight matches brand orange in both modes
+    assert _build_palette(True).color(QPalette.ColorRole.Highlight).name().lower() == "#ea580c"
+    assert _build_palette(False).color(QPalette.ColorRole.Highlight).name().lower() == "#ea580c"
+
+    # ControlBar Enable Dubbing button, DubStatusChip loading state, LoadingOverlay use brand orange
+    bar = ControlBar()
+    bar.set_dub_enabled(False)
+    for blue in clashing_blues:
+        assert blue not in bar.btn_dub_toggle.styleSheet().lower()
+    assert "#f97316" in bar.btn_dub_toggle.styleSheet().lower() or "#ea580c" in bar.btn_dub_toggle.styleSheet().lower()
+
+    chip = DubStatusChip()
+    chip.set_state("loading")
+    assert "#f97316" in chip.styleSheet().lower()
+
+    ov = LoadingOverlay()
+    assert "249, 115, 22" in ov.styleSheet()
+
+
+def test_window_placement_handles_corrupt_rects_and_none_screen():
+    from livedub.config import WindowConfig
+    from livedub.utils.window_placement import compute_restored_rect
+
+    # Must not crash when target_screen is None or config rects contain corrupt strings
+    wcfg = WindowConfig(window_rect=["bad", 10, 800, 600], screen_geometry=["x", 0, 1920, 1080])  # type: ignore[list-item]
+    rect = compute_restored_rect(None, wcfg.window_rect, wcfg.screen_geometry, matched_saved=True)
+    assert rect.width() > 0 and rect.height() > 0
+
+
+def test_playlist_shuffle_avoids_immediate_repeat_and_preserves_current_on_delete(qapp):
+    from livedub.ui.playlist_panel import PlaylistPanel
+
+    panel = PlaylistPanel()
+    panel.add_items(["a.mp4", "b.mp4", "c.mp4"], play_first=True)
+    assert panel._current_row == 0
+
+    # Selecting "c.mp4" (row 2) and deleting leaves "a.mp4" as current row 0
+    panel.list_widget.clearSelection()
+    panel.list_widget.item(2).setSelected(True)
+    panel.remove_selected()
+    assert panel.list_widget.count() == 2
+    assert panel._current_row == 0
+
+    # Adding back third item and deleting row 0 shifts current row cleanly when row 1 is active
+    panel.add_items(["c.mp4"], play_first=False)
+    panel.set_current_source("b.mp4")
+    assert panel._current_row == 1
+    panel.list_widget.clearSelection()
+    panel.list_widget.item(0).setSelected(True)
+    panel.remove_selected()
+    assert panel._current_row == 0  # "b.mp4" shifted from 1 -> 0
+
+    # Shuffle with >1 items never picks current track twice in a row
+    panel.set_shuffle_mode(True)
+    for _ in range(10):
+        prev = panel._current_row
+        nxt_src = panel.next_source(auto_advance=True)
+        assert nxt_src is not None
+        assert panel._current_row != prev
+
+
+def test_mainwindow_close_continues_teardown_on_save_error(qapp, tmp_path: Path, monkeypatch):
+    from livedub.ui.main_window import MainWindow
+
+    paths = AppPaths(config_override=tmp_path / "ro_cfg.json")
+    win = MainWindow(cfg=AppConfig(), paths=paths, no_dub_cli=True)
+    win.show()
+
+    monkeypatch.setattr("livedub.ui.main_window.save_config", lambda *_a, **_k: (_ for _ in ()).throw(PermissionError("read-only")))
+    win.close()
+    assert win.tts._closed is True
+
+
+def test_checkbox_checked_renders_white_tick_and_combo_arrow(qapp):
+    from PySide6.QtWidgets import QCheckBox, QComboBox
+    from livedub.ui.theme import DARK_QSS, LIGHT_QSS, apply_theme
+
+    for qss in (DARK_QSS, LIGHT_QSS):
+        assert "checkbox_check_white.svg" in qss
+        assert "QComboBox::down-arrow" in qss
+
+    for mode in ("dark", "light"):
+        apply_theme(qapp, mode, "en")
+        chk = QCheckBox("Enabled option")
+        chk.setChecked(True)
+        chk.resize(180, 28)
+        chk.show()
+        qapp.processEvents()
+        img = chk.grab().toImage()
+        orange_px = 0
+        white_tick_px = 0
+        # Inspect indicator box area on the left side
+        for y in range(img.height()):
+            for x in range(min(26, img.width())):
+                c = img.pixelColor(x, y)
+                if c.red() > 210 and 70 <= c.green() <= 130 and c.blue() < 40:
+                    orange_px += 1
+                if c.red() > 235 and c.green() > 235 and c.blue() > 235:
+                    white_tick_px += 1
+        assert orange_px > 50
+        assert white_tick_px >= 10
+        chk.close()
+
+        cb = QComboBox()
+        cb.addItem("Test")
+        assert "QComboBox::down-arrow" in qapp.styleSheet()
+        cb.close()
+
+
+def test_qt_message_filter_suppresses_wayland_and_opentype_spam_only():
+    from livedub.__main__ import _apply_pre_qt_platform_fixes
+    from livedub.app import _should_suppress_qt_message
+    import os
+
+    assert (
+        _should_suppress_qt_message(
+            "qt.qpa.wayland.textinput",
+            "virtual void QtWaylandClient::QWaylandTextInputv3::disableSurface(wl_surface*) Trying to disable 0x2ee3da00 but 0x0 is focused",
+        )
+        is True
+    )
+    assert (
+        _should_suppress_qt_message(
+            "qt.text.font.db",
+            'OpenType support missing for "Ubuntu Sans", script 12',
+        )
+        is True
+    )
+    # Real Qt warnings/errors must NOT be hidden
+    assert _should_suppress_qt_message("qt.text.font.db", "Critical font database corruption") is False
+    assert _should_suppress_qt_message("qt.qpa.wayland", "Fatal compositor protocol error") is False
+    assert _should_suppress_qt_message("default", "Could not parse stylesheet of object") is False
+
+    # Pre-Qt Linux platform fix sets Wayland textinput warning rule cleanly
+    prev_rules = os.environ.get("QT_LOGGING_RULES")
+    try:
+        os.environ.pop("QT_LOGGING_RULES", None)
+        if os.name != "nt":
+            _apply_pre_qt_platform_fixes()
+            if os.uname().sysname.lower() == "linux":
+                assert "qt.qpa.wayland.textinput.warning=false" in os.environ.get("QT_LOGGING_RULES", "")
+    finally:
+        if prev_rules is None:
+            os.environ.pop("QT_LOGGING_RULES", None)
+        else:
+            os.environ["QT_LOGGING_RULES"] = prev_rules
+
+
+def test_settings_sync_tab_min_max_speed_controls_roundtrip(tmp_path):
+    from unittest.mock import patch
+
+    qapp = QApplication.instance() or QApplication([])
+    cfg = AppConfig()
+    paths = MagicMock(spec=AppPaths)
+    paths.default_screenshot_dir.return_value = tmp_path
+    cache = MagicMock(spec=CacheManager)
+    cache.cache_dir = tmp_path / "cache"
+    cache.get_cache_size_bytes.return_value = 0
+    model_mgr = MagicMock(spec=ModelManager)
+    model_mgr.is_installed.return_value = False
+    model_mgr.get_status.return_value = "not_installed"
+    tts = MagicMock(spec=EdgeTTSProvider)
+    dub_player = MagicMock(spec=DubAudioPlayer)
+
+    with patch("livedub.ui.settings_dialog.run_in_thread"):
+        dlg = SettingsDialog(
+            cfg=cfg,
+            paths=paths,
+            cache=cache,
+            model_manager=model_mgr,
+            tts=tts,
+            dub_player=dub_player,
+            audio_devices=[],
+        )
+
+    assert dlg.spn_min_audio_speed.value() == pytest.approx(0.95)
+    assert dlg.spn_max_audio_speed.value() == pytest.approx(1.40)
+    assert dlg.spn_min_vid_speed.value() == pytest.approx(0.80)
+    assert dlg.spn_max_vid_speed.value() == pytest.approx(1.50)
+    assert dlg._btn_apply.isEnabled() is False
+
+    applied: list[AppConfig] = []
+    dlg.settings_applied.connect(applied.append)
+
+    dlg.spn_min_audio_speed.setValue(0.90)
+    dlg.spn_max_audio_speed.setValue(1.55)
+    dlg.spn_min_vid_speed.setValue(0.75)
+    dlg.spn_max_vid_speed.setValue(1.80)
+    assert dlg._btn_apply.isEnabled() is True
+
+    dlg._on_apply()
+    assert len(applied) == 1
+    assert applied[0].dub.min_audio_speed == pytest.approx(0.90)
+    assert applied[0].dub.max_audio_speed == pytest.approx(1.55)
+    assert applied[0].dub.min_video_speed == pytest.approx(0.75)
+    assert applied[0].dub.max_video_speed == pytest.approx(1.80)
+    assert dlg._btn_apply.isEnabled() is False
+    dlg.close()
+
+
+def test_mainwindow_fast_close_and_async_audio_devices_update(qapp, tmp_path: Path):
+    import time
+    from unittest.mock import patch
+    from livedub.ui.main_window import MainWindow
+
+    cfg_path = tmp_path / "cfg_fast_close.json"
+    paths = AppPaths(config_override=cfg_path)
+    win = MainWindow(cfg=AppConfig(), paths=paths, no_dub_cli=True)
+    win.show()
+
+    # Fast close should complete well under 0.5s (vs old 2.0s EdgeTTS deadlock)
+    t0 = time.monotonic()
+    win.close()
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.50
+    assert win.tts._closed is True
+
+    # SettingsDialog async audio-device update preserves clean baseline & dirty user edits
+    cfg = AppConfig()
+    dlg = SettingsDialog(
+        cfg=cfg,
+        paths=paths,
+        cache=win.cache,
+        model_manager=win.model_manager,
+        tts=EdgeTTSProvider(concurrency=1),
+        dub_player=DubAudioPlayer(),
+        audio_devices=[],
+    )
+    try:
+        assert dlg._btn_apply.isEnabled() is False
+        dlg.update_audio_devices([{"name": "pulse/out1", "description": "Built-in Speaker"}])
+        assert dlg.cmb_audio_dev.findData("pulse/out1") >= 0
+        assert dlg._btn_apply.isEnabled() is False
+
+        dlg.spn_player_vol.setValue(95)
+        assert dlg._btn_apply.isEnabled() is True
+        dlg.update_audio_devices([
+            {"name": "pulse/out1", "description": "Built-in Speaker"},
+            {"name": "alsa/hdmi", "description": "HDMI Out"},
+        ])
+        assert dlg.cmb_audio_dev.findData("alsa/hdmi") >= 0
+        assert dlg._btn_apply.isEnabled() is True
+    finally:
+        dlg._tts.shutdown()
+        dlg._dub_player.shutdown()
+        dlg.close()
+
+
+
+
+
+
