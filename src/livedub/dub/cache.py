@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import logging
 import math
@@ -29,8 +30,8 @@ def make_asr_key(
     startup_window_seconds: int,
     window_start: float,
 ) -> str:
-    # v2: invalidates pre-fix comma-split / mid-sentence ASR cache entries
-    raw = f"v2|{file_fingerprint}|{model_id}|{src_lang}|{buffer_seconds}|{startup_window_seconds}|{window_start:.3f}"
+    # v4: invalidates pre-fix boundary-cut ASR windows so cross-window continuity applies cleanly
+    raw = f"v4|{file_fingerprint}|{model_id}|{src_lang}|{buffer_seconds}|{startup_window_seconds}|{window_start:.3f}"
     return _sha1_hex(raw)
 
 
@@ -43,8 +44,33 @@ def make_tts_key(text: str, voice: str, rate: str, pitch: str, volume: str) -> s
     return _sha1_hex(f"v2|{text}|{voice}|{rate}|{pitch}|{volume}")
 
 
-def measure_mp3_duration(path: Path) -> float:
-    """Measure MP3 duration in seconds using mutagen; returns 0.0 on corrupt/invalid."""
+def make_dub_state_key(
+    file_fingerprint: str,
+    target_lang: str,
+    audio_track: int,
+    source_lang_cfg: str = "auto",
+) -> str:
+    return _sha1_hex(f"ds1|{file_fingerprint}|{target_lang}|{int(audio_track)}|{source_lang_cfg}")
+
+
+def measure_mp3_bytes_duration(data: bytes) -> float:
+    """Measure in-memory MP3 duration in seconds using mutagen; returns 0.0 on corrupt/invalid."""
+    if not data:
+        return 0.0
+    try:
+        from mutagen.mp3 import MP3
+        info = MP3(fileobj=io.BytesIO(data)).info
+        dur = float(getattr(info, "length", 0.0) or 0.0)
+        return dur if (math.isfinite(dur) and dur > 0.0) else 0.0
+    except Exception:
+        return 0.0
+
+
+def measure_mp3_duration(source: Path | bytes) -> float:
+    """Measure MP3 duration in seconds from either Path or raw bytes; returns 0.0 on corrupt/invalid."""
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        return measure_mp3_bytes_duration(bytes(source))
+    path = Path(source)
     if not path.exists() or path.stat().st_size <= 0:
         return 0.0
     try:
@@ -62,18 +88,54 @@ class CacheManager:
     def __init__(self, cache_dir: Path, max_gb: float = 2.0) -> None:
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
+        # Legacy directory attribute kept for compatibility; real clips now live inside the single DB file.
         self.tts_dir = self.cache_dir / "tts_clips"
-        self.tts_dir.mkdir(parents=True, exist_ok=True)
+        self._cleanup_stale_temp_files()
         self.max_bytes = max(10 * 1024 * 1024, int(max_gb * 1024 * 1024 * 1024))
         self._lock = threading.RLock()
         self._db_path = self.cache_dir / "livedub_cache.db"
         self._conn: sqlite3.Connection | None = None
         self._open_and_init_db()
 
+    def _cleanup_stale_temp_files(self) -> None:
+        """Remove any leftover transient temp files (.*.part / .*.mp3) without disturbing cached assets."""
+        try:
+            for d in (self.cache_dir, self.tts_dir):
+                if not d.exists():
+                    continue
+                with os.scandir(d) as it:
+                    for ent in it:
+                        name = ent.name
+                        if (
+                            name.startswith("livedub_preview_")
+                            or (name.startswith(".") and (name.endswith(".part") or name.endswith(".mp3") or name.endswith(".tmp")))
+                        ):
+                            try:
+                                Path(ent.path).unlink(missing_ok=True)
+                            except OSError:
+                                pass
+        except OSError:
+            pass
+
+    @staticmethod
+    def _configure_single_file_pragmas(conn: sqlite3.Connection) -> None:
+        """Keep SQLite strictly in single-file mode (no -wal / -shm / -journal files on disk)."""
+        try:
+            mode_row = conn.execute("PRAGMA journal_mode").fetchone()
+            if mode_row and str(mode_row[0]).lower() == "wal":
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except Exception:
+            pass
+        conn.execute("PRAGMA journal_mode=MEMORY")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        conn.execute("PRAGMA synchronous=NORMAL")
+
     def _open_and_init_db(self) -> None:
         try:
             self._conn = sqlite3.connect(str(self._db_path), timeout=10.0, check_same_thread=False)
-            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._configure_single_file_pragmas(self._conn)
+            for suffix in ("-wal", "-shm", "-journal"):
+                Path(f"{self._db_path}{suffix}").unlink(missing_ok=True)
             self._init_db()
         except sqlite3.DatabaseError as exc:
             logger.warning("Corrupt SQLite cache (%s); resetting %s", exc, self._db_path)
@@ -85,10 +147,10 @@ class CacheManager:
                     self._db_path.replace(corrupt_bak)
             except OSError:
                 self._db_path.unlink(missing_ok=True)
-            for suffix in ("-wal", "-shm"):
+            for suffix in ("-wal", "-shm", "-journal"):
                 Path(f"{self._db_path}{suffix}").unlink(missing_ok=True)
             self._conn = sqlite3.connect(str(self._db_path), timeout=10.0, check_same_thread=False)
-            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._configure_single_file_pragmas(self._conn)
             self._init_db()
 
     def set_max_gb(self, max_gb: float) -> None:
@@ -99,7 +161,7 @@ class CacheManager:
         # Return the single persistent connection. Reconnect if it was closed.
         if self._conn is None:
             self._conn = sqlite3.connect(str(self._db_path), timeout=10.0, check_same_thread=False)
-            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._configure_single_file_pragmas(self._conn)
         return self._conn
 
     def close(self) -> None:
@@ -141,7 +203,21 @@ class CacheManager:
                     filename TEXT NOT NULL,
                     duration REAL NOT NULL,
                     size_bytes INTEGER NOT NULL,
-                    last_used REAL NOT NULL
+                    last_used REAL NOT NULL,
+                    audio_data BLOB
+                )
+                """
+            )
+            cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(tts_index)").fetchall()}
+            if "audio_data" not in cols:
+                conn.execute("ALTER TABLE tts_index ADD COLUMN audio_data BLOB")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS dub_state (
+                    state_key TEXT PRIMARY KEY,
+                    payload TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL,
+                    updated_at REAL NOT NULL
                 )
                 """
             )
@@ -209,19 +285,138 @@ class CacheManager:
             )
             conn.commit()
 
-    # --- TTS clip cache ---
+    # --- Persistent Dub Session State (single container DB) ---
+
+    def get_dub_state(self, state_key: str) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT payload FROM dub_state WHERE state_key = ?", (state_key,)).fetchone()
+            if not row:
+                return None
+            try:
+                data = json.loads(row[0])
+                return data if isinstance(data, dict) else None
+            except Exception:
+                conn.execute("DELETE FROM dub_state WHERE state_key = ?", (state_key,))
+                conn.commit()
+                return None
+
+    def put_dub_state(self, state_key: str, payload: dict[str, Any]) -> None:
+        raw = json.dumps(payload, ensure_ascii=False)
+        now = time.time()
+        size = len(raw.encode("utf-8"))
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO dub_state (state_key, payload, size_bytes, updated_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (state_key, raw, size, now),
+            )
+            conn.commit()
+
+    def delete_dub_state(self, state_key: str) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM dub_state WHERE state_key = ?", (state_key,))
+            conn.commit()
+
+    # --- TTS clip cache (single-file BLOB store + legacy path compatibility) ---
 
     def tts_clip_path(self, key: str) -> Path:
+        self.tts_dir.mkdir(parents=True, exist_ok=True)
         return self.tts_dir / f"{key}.mp3"
 
-    def get_tts_clip(self, key: str) -> tuple[Path, float] | None:
-        """Return (path, duration) if cached clip exists and is valid; delete if corrupt."""
-        path = self.tts_clip_path(key)
+    def has_tts_bytes(self, key: str) -> bool:
+        """Return True if a valid TTS clip exists for `key` (in single DB or legacy file)."""
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT duration, size_bytes, (audio_data IS NOT NULL), filename FROM tts_index WHERE key = ?",
+                (key,),
+            ).fetchone()
+            if row and float(row[0] or 0.0) > 0.25 and bool(row[2]) and int(row[1] or 0) > 0:
+                return True
+            fname = str(row[3]) if (row and row[3]) else f"{key}.mp3"
+        legacy = self.tts_dir / fname
+        return legacy.exists() and legacy.stat().st_size > 0 and measure_mp3_duration(legacy) > 0.25
+
+    def get_tts_bytes(self, key: str) -> tuple[bytes, float] | None:
+        """Return `(mp3_bytes, duration)` from single DB (lazily migrating any legacy external MP3)."""
         now = time.time()
         with self._lock, self._connect() as conn:
-            row = conn.execute("SELECT duration FROM tts_index WHERE key = ?", (key,)).fetchone()
-            if not path.exists() or path.stat().st_size <= 0:
+            row = conn.execute(
+                "SELECT audio_data, duration, filename FROM tts_index WHERE key = ?",
+                (key,),
+            ).fetchone()
+            if row and row[0] is not None:
+                data = bytes(row[0])
+                dur = float(row[1] or 0.0) or measure_mp3_bytes_duration(data)
+                if not data or dur <= 0.25:
+                    conn.execute("DELETE FROM tts_index WHERE key = ?", (key,))
+                    conn.commit()
+                    return None
+                conn.execute("UPDATE tts_index SET last_used = ? WHERE key = ?", (now, key))
+                conn.commit()
+                return data, dur
+            fname = str(row[2]) if (row and row[2]) else f"{key}.mp3"
+            legacy_path = self.tts_dir / fname
+            if not legacy_path.exists() or legacy_path.stat().st_size <= 0:
                 if row:
+                    conn.execute("DELETE FROM tts_index WHERE key = ?", (key,))
+                    conn.commit()
+                legacy_path.unlink(missing_ok=True)
+                return None
+            try:
+                data = legacy_path.read_bytes()
+            except OSError:
+                return None
+            dur = (float(row[1]) if row else 0.0) or measure_mp3_bytes_duration(data)
+            if not data or dur <= 0.25:
+                conn.execute("DELETE FROM tts_index WHERE key = ?", (key,))
+                conn.commit()
+                legacy_path.unlink(missing_ok=True)
+                return None
+            # Fold legacy on-disk clip into the single SQLite DB container and remove external file
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO tts_index (key, filename, duration, size_bytes, last_used, audio_data)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (key, "", dur, len(data), now, sqlite3.Binary(data)),
+            )
+            conn.commit()
+            legacy_path.unlink(missing_ok=True)
+            return data, dur
+
+    def put_tts_bytes(self, key: str, data: bytes, duration: float) -> None:
+        """Persist synthesized MP3 clip bytes directly inside the single DB container."""
+        if not data or duration <= 0.25:
+            return
+        size = len(data)
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO tts_index (key, filename, duration, size_bytes, last_used, audio_data)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (key, "", float(duration), size, now, sqlite3.Binary(data)),
+            )
+            conn.commit()
+        try:
+            legacy = self.tts_dir / f"{key}.mp3"
+            if legacy.exists():
+                legacy.unlink(missing_ok=True)
+        except OSError:
+            pass
+        self.evict_if_needed()
+
+    def get_tts_clip(self, key: str) -> tuple[Path, float] | None:
+        """Return `(path, duration)` for legacy external-file callers; deletes invalid files."""
+        path = self.tts_dir / f"{key}.mp3"
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT duration, (audio_data IS NOT NULL) FROM tts_index WHERE key = ?", (key,)).fetchone()
+            if not path.exists() or path.stat().st_size <= 0:
+                if row and not row[1]:
                     conn.execute("DELETE FROM tts_index WHERE key = ?", (key,))
                     conn.commit()
                 if path.exists():
@@ -230,7 +425,6 @@ class CacheManager:
 
             dur = float(row[0]) if row else measure_mp3_duration(path)
             if dur <= 0.25:
-                # Corrupt entry or micro-clip (e.g. broken G2P single-phoneme pop): delete and force regenerate
                 conn.execute("DELETE FROM tts_index WHERE key = ?", (key,))
                 conn.commit()
                 path.unlink(missing_ok=True)
@@ -238,7 +432,7 @@ class CacheManager:
 
             if not row:
                 conn.execute(
-                    "INSERT OR REPLACE INTO tts_index (key, filename, duration, size_bytes, last_used) VALUES (?, ?, ?, ?, ?)",
+                    "INSERT OR REPLACE INTO tts_index (key, filename, duration, size_bytes, last_used, audio_data) VALUES (?, ?, ?, ?, ?, NULL)",
                     (key, path.name, dur, path.stat().st_size, now),
                 )
             else:
@@ -254,8 +448,8 @@ class CacheManager:
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
-                INSERT OR REPLACE INTO tts_index (key, filename, duration, size_bytes, last_used)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT OR REPLACE INTO tts_index (key, filename, duration, size_bytes, last_used, audio_data)
+                VALUES (?, ?, ?, ?, ?, NULL)
                 """,
                 (key, path.name, float(duration), size, now),
             )
@@ -269,7 +463,9 @@ class CacheManager:
         if self._db_path.exists():
             total += self._db_path.stat().st_size
         with self._lock, self._connect() as conn:
-            row = conn.execute("SELECT COALESCE(SUM(size_bytes), 0) FROM tts_index").fetchone()
+            row = conn.execute(
+                "SELECT COALESCE(SUM(size_bytes), 0) FROM tts_index WHERE audio_data IS NULL AND filename != ''"
+            ).fetchone()
             if row and row[0]:
                 total += int(row[0])
         return total
@@ -280,25 +476,38 @@ class CacheManager:
             if current <= self.max_bytes:
                 return
 
-            target = int(self.max_bytes * 0.85)
+            evicted_blob = False
             with self._connect() as conn:
-                # Evict oldest TTS clips first (largest consumers)
+                payload_row = conn.execute(
+                    "SELECT "
+                    "(SELECT COALESCE(SUM(size_bytes), 0) FROM tts_index) + "
+                    "(SELECT COALESCE(SUM(size_bytes), 0) FROM asr_cache) + "
+                    "(SELECT COALESCE(SUM(size_bytes), 0) FROM translate_cache)"
+                ).fetchone()
+                removable_bytes = int(payload_row[0] or 0) if payload_row else 0
+                fixed_db_bytes = max(0, current - removable_bytes)
+                target = min(
+                    self.max_bytes,
+                    fixed_db_bytes + int(max(0, self.max_bytes - fixed_db_bytes) * 0.85),
+                )
                 rows = conn.execute(
-                    "SELECT key, filename, size_bytes FROM tts_index ORDER BY last_used ASC"
+                    "SELECT key, filename, size_bytes, (audio_data IS NOT NULL) FROM tts_index ORDER BY last_used ASC"
                 ).fetchall()
-                for key, fname, sz in rows:
+                for key, fname, sz, has_blob in rows:
                     if current <= target:
                         break
-                    p = self.tts_dir / fname
-                    try:
-                        if p.exists():
-                            p.unlink()
-                    except OSError:
-                        pass
+                    if not has_blob and fname:
+                        p = self.tts_dir / fname
+                        try:
+                            if p.exists():
+                                p.unlink()
+                        except OSError:
+                            pass
+                    else:
+                        evicted_blob = True
                     conn.execute("DELETE FROM tts_index WHERE key = ?", (key,))
                     current -= int(sz or 0)
 
-                # Evict oldest ASR entries if still above target
                 if current > target:
                     asr_rows = conn.execute(
                         "SELECT key, size_bytes FROM asr_cache ORDER BY last_used ASC"
@@ -309,7 +518,6 @@ class CacheManager:
                         conn.execute("DELETE FROM asr_cache WHERE key = ?", (key,))
                         current -= int(sz or 0)
 
-                # Evict oldest translations if still above target
                 if current > target:
                     tr_rows = conn.execute(
                         "SELECT key, size_bytes FROM translate_cache ORDER BY last_used ASC"
@@ -321,16 +529,22 @@ class CacheManager:
                         current -= int(sz or 0)
 
                 conn.commit()
+            if evicted_blob:
+                try:
+                    with self._connect() as conn:
+                        conn.execute("VACUUM")
+                except Exception:
+                    pass
 
     def clear_all(self) -> None:
         with self._lock:
             if self.tts_dir.exists():
                 shutil.rmtree(self.tts_dir, ignore_errors=True)
-            self.tts_dir.mkdir(parents=True, exist_ok=True)
             with self._connect() as conn:
                 conn.execute("DELETE FROM asr_cache")
                 conn.execute("DELETE FROM translate_cache")
                 conn.execute("DELETE FROM tts_index")
+                conn.execute("DELETE FROM dub_state")
                 conn.commit()
             try:
                 with self._connect() as conn:

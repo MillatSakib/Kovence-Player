@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import math
 import os
+import random
 import re
 import subprocess
 import tempfile
@@ -21,7 +23,8 @@ from ..constants import FALLBACK_VOICES, MITHI_SUPPORTED_LANGUAGES, SUPPORTED_LA
 from ..utils.cancel import CancellationToken, CancelledError
 from ..utils.net import apply_ssl_env_for_windows
 from .audio_extract import find_ffmpeg
-from .cache import CacheManager, make_tts_key, measure_mp3_duration
+from .cache import CacheManager, make_tts_key, measure_mp3_bytes_duration, measure_mp3_duration
+from .sentences import is_sentence_terminator
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +36,92 @@ _TRIM_SILENCE_FILTER = (
     "silenceremove=start_periods=1:start_silence=0.03:start_threshold=-42dB:detection=peak,"
     "areverse"
 )
+
+
+def _trim_mp3_bytes_silence(mp3_bytes: bytes, min_valid_s: float = 0.15) -> bytes:
+    """Trim dead leading/trailing silence in memory via ffmpeg pipe (0 temp files)."""
+    if not mp3_bytes:
+        return mp3_bytes
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        return mp3_bytes
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        res = subprocess.run(
+            [
+                ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+                "-i", "pipe:0",
+                "-af", _TRIM_SILENCE_FILTER,
+                "-f", "mp3", "-b:a", "48k",
+                "pipe:1",
+            ],
+            input=mp3_bytes,
+            capture_output=True,
+            timeout=10,
+            creationflags=creationflags,
+        )
+        if res.returncode == 0 and res.stdout:
+            trimmed_dur = measure_mp3_bytes_duration(res.stdout)
+            if trimmed_dur >= min_valid_s:
+                return res.stdout
+    except Exception:
+        pass
+    return mp3_bytes
+
+
+def _concat_mp3_bytes_parts(
+    ffmpeg: str,
+    parts: list[bytes],
+    *,
+    inter_pause_s: float = 0.10,
+) -> bytes:
+    """Trim & join MP3 buffers in memory via ffmpeg pipes (0 temp files)."""
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    pcm_buf = bytearray()
+    pause = max(0.0, float(inter_pause_s))
+    gap_bytes = b"\x00" * (int(round(24000 * pause)) * 2) if pause > 0.01 else b""
+    for idx, part in enumerate(parts):
+        cleaned_part = _trim_mp3_bytes_silence(part, min_valid_s=0.08)
+        dec = subprocess.run(
+            [
+                ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+                "-i", "pipe:0",
+                "-ac", "1", "-ar", "24000", "-f", "s16le",
+                "pipe:1",
+            ],
+            input=cleaned_part,
+            capture_output=True,
+            timeout=20,
+            creationflags=creationflags,
+        )
+        if dec.returncode != 0 or not dec.stdout:
+            err = (dec.stderr or b"").decode("utf-8", "replace")
+            raise RuntimeError(f"ffmpeg part decode failed ({dec.returncode}): {err[:200]}")
+        usable = (len(dec.stdout) // 2) * 2
+        if usable <= 0:
+            continue
+        if pcm_buf and gap_bytes:
+            pcm_buf.extend(gap_bytes)
+        pcm_buf.extend(dec.stdout[:usable])
+    if not pcm_buf:
+        raise RuntimeError("Decoded MP3 parts produced empty PCM audio")
+    enc = subprocess.run(
+        [
+            ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+            "-f", "s16le", "-ar", "24000", "-ac", "1",
+            "-i", "pipe:0",
+            "-f", "mp3", "-b:a", "48k",
+            "pipe:1",
+        ],
+        input=bytes(pcm_buf),
+        capture_output=True,
+        timeout=35,
+        creationflags=creationflags,
+    )
+    if enc.returncode != 0 or not enc.stdout:
+        err = (enc.stderr or b"").decode("utf-8", "replace")
+        raise RuntimeError(f"ffmpeg in-memory concat failed ({enc.returncode}): {err[:200]}")
+    return enc.stdout
 
 
 def _trim_mp3_silence(mp3_path: Path, min_valid_s: float = 0.15) -> None:
@@ -124,12 +213,345 @@ class TTSProvider(ABC):
         """Return available voices."""
 
 
+_EDGE_SIBLING_VOICES: dict[str, str] = {
+    "bn-bd-pradeepneural": "bn-IN-BashkarNeural",
+    "bn-bd-nabanitaneural": "bn-IN-TanishaaNeural",
+    "bn-in-bashkarneural": "bn-BD-PradeepNeural",
+    "bn-in-tanishaaneural": "bn-BD-NabanitaNeural",
+}
+
+
+def fallback_sibling_edge_voice(voice: str | None) -> str | None:
+    """Return a gender-matched sibling Edge voice when a regional voice drops audio."""
+    return _EDGE_SIBLING_VOICES.get((voice or "").strip().lower())
+
+
+def _is_edge_no_audio_error(exc: Exception) -> bool:
+    return (
+        type(exc).__name__ == "NoAudioReceived"
+        or "no audio was received" in str(exc).lower()
+    )
+
+
+def _adaptive_edge_timeout(text: str, base_timeout_s: float) -> float:
+    """Scale per-attempt timeout with text length so legitimate long segments never time out at 14s."""
+    base = max(5.0, float(base_timeout_s))
+    scaled = min(45.0, 10.0 + len(text) / 14.0)
+    return max(base, scaled)
+
+
+def _split_tts_sentences(text: str) -> list[str]:
+    """Split text cleanly at sentence boundaries (dari '।', '?', '!', or non-decimal '.')."""
+    cleaned = re.sub(r"\s+", " ", text).strip()
+    if not cleaned:
+        return []
+    tokens = cleaned.split()
+    sentences: list[str] = []
+    buf: list[str] = []
+    for i, w in enumerate(tokens):
+        buf.append(w)
+        nxt = tokens[i + 1] if i + 1 < len(tokens) else None
+        if is_sentence_terminator(w, nxt):
+            cand = " ".join(buf).strip()
+            if normalize_tts_text(cand):
+                sentences.append(cand)
+            buf.clear()
+    if buf:
+        tail = " ".join(buf).strip()
+        if normalize_tts_text(tail):
+            sentences.append(tail)
+        elif sentences:
+            sentences[-1] = f"{sentences[-1]} {tail}".strip()
+
+    if len(sentences) >= 2 and all(bool(normalize_tts_text(s)) for s in sentences):
+        return sentences
+    return []
+
+
+def _split_tts_clauses(text: str, max_chars: int = 85) -> list[str]:
+    """Split a single long/multi-clause sentence into sub-clauses when Edge rejects it whole."""
+    cleaned = re.sub(r"\s+", " ", text).strip()
+    if len(cleaned) <= max_chars and len(cleaned.encode("utf-8")) <= 200:
+        return []
+
+    raw_parts = [
+        p.strip()
+        for p in re.split(r"(?<=[।?!—,;])\s+", cleaned)
+        if p.strip()
+    ]
+    pieces: list[str] = []
+    for part in raw_parts:
+        if len(part) <= 110 and len(part.encode("utf-8")) <= 260:
+            pieces.append(part)
+            continue
+        words = part.split()
+        buf: list[str] = []
+        buf_len = 0
+        for w in words:
+            add_len = len(w) + (1 if buf else 0)
+            if buf and (buf_len + add_len) > max_chars:
+                pieces.append(" ".join(buf))
+                buf = [w]
+                buf_len = len(w)
+            else:
+                buf.append(w)
+                buf_len += add_len
+        if buf:
+            pieces.append(" ".join(buf))
+
+    merged: list[str] = []
+    for piece in pieces:
+        if not normalize_tts_text(piece):
+            continue
+        if merged and (len(piece) < 12 or len(merged[-1]) < 12):
+            merged[-1] = f"{merged[-1]} {piece}".strip()
+        else:
+            merged.append(piece)
+
+    if len(merged) >= 2 and all(bool(normalize_tts_text(m)) for m in merged):
+        return merged
+    return []
+
+
+def _concat_mp3_parts(
+    ffmpeg: str,
+    parts: list[Path],
+    out_path: Path,
+    *,
+    inter_pause_s: float = 0.10,
+) -> None:
+    """Trim per-part dead padding and concatenate MP3 segments cleanly with crisp pauses."""
+    for part in parts:
+        _trim_mp3_silence(part, min_valid_s=0.08)
+
+    cmd: list[str] = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
+    for p in parts:
+        cmd.extend(["-i", str(p)])
+    pause = max(0.0, float(inter_pause_s))
+    if pause > 0.01 and len(parts) >= 2:
+        chains = [
+            f"[{i}:a]apad=pad_dur={pause:.3f}[p{i}]"
+            for i in range(len(parts) - 1)
+        ]
+        last_idx = len(parts) - 1
+        chains.append(f"[{last_idx}:a]acopy[p{last_idx}]")
+        joined = "".join(f"[p{i}]" for i in range(len(parts)))
+        flt = f"{';'.join(chains)};{joined}concat=n={len(parts)}:v=0:a=1[aout]"
+    else:
+        streams = "".join(f"[{i}:a]" for i in range(len(parts)))
+        flt = f"{streams}concat=n={len(parts)}:v=0:a=1[aout]"
+    cmd.extend([
+        "-filter_complex", flt,
+        "-map", "[aout]",
+        "-f", "mp3", "-b:a", "48k",
+        str(out_path),
+    ])
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    res = subprocess.run(cmd, capture_output=True, timeout=35, creationflags=creationflags)
+    if res.returncode != 0 or not out_path.exists():
+        err = (res.stderr or b"").decode("utf-8", "replace")
+        raise RuntimeError(f"ffmpeg concat failed ({res.returncode}): {err[:200]}")
+
+
+def _invoke_concat_mp3_parts(
+    ffmpeg: str,
+    parts: list[Path],
+    out_path: Path,
+    *,
+    inter_pause_s: float = 0.10,
+) -> None:
+    """Invoke `_concat_mp3_parts`, passing `inter_pause_s` only if accepted by its signature."""
+    try:
+        params = inspect.signature(_concat_mp3_parts).parameters
+        accepts_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if accepts_kw or "inter_pause_s" in params:
+            _concat_mp3_parts(ffmpeg, parts, out_path, inter_pause_s=inter_pause_s)
+            return
+    except (TypeError, ValueError):
+        pass
+    _concat_mp3_parts(ffmpeg, parts, out_path)
+
+
+def _fit_mp3_to_target_duration(
+    mp3_path: Path,
+    cur_dur: float,
+    target_duration_s: float | None,
+    *,
+    max_speed: float = 1.40,
+) -> float:
+    """Gently time-fit an overflowing clip (e.g. Mithi fallback or long split) toward target slot."""
+    if target_duration_s is None or target_duration_s < 1.0 or cur_dur <= 0.4:
+        return cur_dur
+    target_s = float(target_duration_s)
+    if cur_dur <= target_s * 1.04:
+        return cur_dur
+    max_spd = max(1.0, min(1.80, float(max_speed)))
+    needed_tempo = cur_dur / target_s
+    tempo = min(max_spd, needed_tempo)
+    if tempo <= 1.03:
+        return cur_dur
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg or not mp3_path.exists():
+        return cur_dur
+    fit_tmp = mp3_path.with_name(f".{mp3_path.name}.{threading.get_ident()}.fit.mp3")
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        res = subprocess.run(
+            [
+                ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                "-i", str(mp3_path),
+                "-filter:a", f"atempo={tempo:.3f}",
+                "-f", "mp3", "-b:a", "48k",
+                str(fit_tmp),
+            ],
+            capture_output=True,
+            timeout=25,
+            creationflags=creationflags,
+        )
+        if res.returncode == 0 and fit_tmp.exists():
+            new_dur = measure_mp3_duration(fit_tmp)
+            if new_dur >= 0.15:
+                fit_tmp.replace(mp3_path)
+                return new_dur
+    except Exception:
+        pass
+    finally:
+        fit_tmp.unlink(missing_ok=True)
+    return cur_dur
+
+
+def _fit_mp3_bytes_to_target_duration(
+    mp3_bytes: bytes,
+    cur_dur: float,
+    target_duration_s: float | None,
+    *,
+    max_speed: float = 1.40,
+) -> tuple[bytes, float]:
+    """Gently time-fit an overflowing MP3 buffer in memory toward target slot."""
+    if not mp3_bytes or target_duration_s is None or target_duration_s < 1.0 or cur_dur <= 0.4:
+        return mp3_bytes, cur_dur
+    target_s = float(target_duration_s)
+    if cur_dur <= target_s * 1.04:
+        return mp3_bytes, cur_dur
+    max_spd = max(1.0, min(1.80, float(max_speed)))
+    tempo = min(max_spd, cur_dur / target_s)
+    if tempo <= 1.03:
+        return mp3_bytes, cur_dur
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        return mp3_bytes, cur_dur
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        res = subprocess.run(
+            [
+                ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+                "-i", "pipe:0",
+                "-filter:a", f"atempo={tempo:.3f}",
+                "-f", "mp3", "-b:a", "48k",
+                "pipe:1",
+            ],
+            input=mp3_bytes,
+            capture_output=True,
+            timeout=25,
+            creationflags=creationflags,
+        )
+        if res.returncode == 0 and res.stdout:
+            new_dur = measure_mp3_bytes_duration(res.stdout)
+            if new_dur >= 0.15:
+                return res.stdout, new_dur
+    except Exception:
+        pass
+    return mp3_bytes, cur_dur
+
+
+def maybe_fit_cached_tts_bytes(
+    cache: CacheManager,
+    key: str,
+    mp3_bytes: bytes,
+    dur: float,
+    target_duration_s: float | None,
+    max_audio_speed: float = 1.40,
+) -> tuple[bytes, float]:
+    """Compress overflowing MP3 bytes toward target slot and update the single DB container."""
+    if target_duration_s is None:
+        return mp3_bytes, dur
+    threshold = max(1.0, float(target_duration_s)) * max(1.04, float(max_audio_speed))
+    if dur <= threshold:
+        return mp3_bytes, dur
+    max_fit_spd = min(1.65, max(float(max_audio_speed), dur / max(0.5, float(target_duration_s))))
+    fitted_bytes, fitted_dur = _fit_mp3_bytes_to_target_duration(
+        mp3_bytes,
+        dur,
+        target_duration_s,
+        max_speed=max_fit_spd,
+    )
+    if fitted_dur != dur:
+        cache.put_tts_bytes(key, fitted_bytes, fitted_dur)
+    return fitted_bytes, fitted_dur
+
+
+def maybe_fit_cached_tts_clip(
+    cache: CacheManager,
+    key: str,
+    clip_path: Path,
+    dur: float,
+    target_duration_s: float | None,
+    max_audio_speed: float = 1.40,
+) -> float:
+    """Compress overflowing synthesized clip toward target slot and sync cache metadata."""
+    if target_duration_s is None:
+        return dur
+    threshold = max(1.0, float(target_duration_s)) * max(1.04, float(max_audio_speed))
+    if dur <= threshold:
+        return dur
+    max_fit_spd = min(1.65, max(float(max_audio_speed), dur / max(0.5, float(target_duration_s))))
+    fitted_dur = _fit_mp3_to_target_duration(
+        clip_path,
+        dur,
+        target_duration_s,
+        max_speed=max_fit_spd,
+    )
+    if fitted_dur != dur:
+        cache.put_tts_clip(key, clip_path, fitted_dur)
+    return fitted_dur
+
+
+def _build_edge_communicate(
+    edge_tts_mod,
+    *,
+    text: str,
+    voice: str,
+    rate: str,
+    pitch: str,
+    volume: str,
+    boundary: str = "WordBoundary",
+):
+    """Instantiate `edge_tts.Communicate` with WordBoundary when supported by its signature."""
+    cls = edge_tts_mod.Communicate
+    kwargs: dict[str, str] = {
+        "text": text,
+        "voice": voice,
+        "rate": rate,
+        "pitch": pitch,
+        "volume": volume,
+    }
+    try:
+        params = inspect.signature(cls).parameters
+        accepts_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if accepts_kw or "boundary" in params:
+            kwargs["boundary"] = boundary
+    except (TypeError, ValueError):
+        kwargs["boundary"] = boundary
+    return cls(**kwargs)
+
+
 class EdgeTTSProvider(TTSProvider):
     """Edge TTS running on a dedicated background asyncio event loop thread."""
 
     _RETRY_DELAYS = (0.5, 1.5, 3.0)
     _RATE_VOL_RE = re.compile(r"^[+-]\d+%$")
     _PITCH_RE = re.compile(r"^[+-]\d+Hz$")
+    _MIN_CONNECT_GAP_S = 0.09
 
     def __init__(self, concurrency: int = 3) -> None:
         apply_ssl_env_for_windows()
@@ -139,6 +561,8 @@ class EdgeTTSProvider(TTSProvider):
         self._loop_stopped = threading.Event()
         self._closed = False
         self._sem: asyncio.Semaphore | None = None
+        self._pace_lock: asyncio.Lock | None = None
+        self._last_connect_ts: float = 0.0
         self._thread = threading.Thread(
             target=self._run_loop, name="EdgeTTSLoop", daemon=True
         )
@@ -147,11 +571,26 @@ class EdgeTTSProvider(TTSProvider):
     def _run_loop(self) -> None:
         asyncio.set_event_loop(self._loop)
         self._sem = asyncio.Semaphore(self._concurrency)
+        self._pace_lock = asyncio.Lock()
         self._loop_ready.set()
         try:
             self._loop.run_forever()
         finally:
             self._loop_stopped.set()
+
+    async def _pace_connect(self, cancel_token: CancellationToken | None) -> None:
+        if self._concurrency <= 1:
+            return
+        if self._pace_lock is None:
+            self._pace_lock = asyncio.Lock()
+        async with self._pace_lock:
+            if self._closed or (cancel_token is not None and cancel_token.is_cancelled):
+                raise CancelledError("EdgeTTS synthesis cancelled")
+            now = time.monotonic()
+            wait_s = (self._last_connect_ts + self._MIN_CONNECT_GAP_S) - now
+            if wait_s > 0.0:
+                await asyncio.sleep(wait_s)
+            self._last_connect_ts = time.monotonic()
 
     def _submit(self, coro) -> Future:
         if self._closed:
@@ -209,6 +648,375 @@ class EdgeTTSProvider(TTSProvider):
         s = (value or "+0Hz").strip()
         return s if cls._PITCH_RE.match(s) else "+0Hz"
 
+    async def _collect_comm_bytes(self, comm, part_timeout_s: float) -> bytes:
+        """Stream EdgeTTS audio bytes directly into RAM (0 temp files); .save() fallback only for mocks."""
+        if callable(getattr(comm, "stream", None)):
+            async def _read_stream() -> bytes:
+                buf = bytearray()
+                async for chunk in comm.stream():
+                    if isinstance(chunk, dict) and chunk.get("type") == "audio":
+                        chunk_data = chunk.get("data")
+                        if chunk_data:
+                            buf.extend(chunk_data)
+                return bytes(buf)
+
+            return await asyncio.wait_for(_read_stream(), timeout=part_timeout_s)
+        with tempfile.TemporaryDirectory() as td:
+            tmp_f = Path(td) / "mock_part.mp3"
+            await asyncio.wait_for(comm.save(str(tmp_f)), timeout=part_timeout_s)
+            return tmp_f.read_bytes() if tmp_f.exists() else b""
+
+    async def _save_edge_part_bytes(
+        self,
+        edge_tts_mod,
+        *,
+        text: str,
+        voice: str,
+        rate: str,
+        pitch: str,
+        volume: str,
+        part_timeout_s: float,
+        cancel_token: CancellationToken | None,
+    ) -> bytes:
+        """Synthesize one Edge TTS piece directly to MP3 bytes with WordBoundary and 1 quick local retry."""
+        last_exc: Exception | None = None
+        for sub_try in range(2):
+            if self._closed or (cancel_token is not None and cancel_token.is_cancelled):
+                raise CancelledError("EdgeTTS synthesis cancelled")
+            try:
+                await self._pace_connect(cancel_token)
+                comm = _build_edge_communicate(
+                    edge_tts_mod,
+                    text=text,
+                    voice=voice,
+                    rate=rate,
+                    pitch=pitch,
+                    volume=volume,
+                    boundary="WordBoundary",
+                )
+                data = await self._collect_comm_bytes(comm, part_timeout_s)
+                if not data:
+                    raise RuntimeError("Generated Edge part MP3 is empty")
+                return data
+            except (CancelledError, asyncio.CancelledError) as c_exc:
+                if isinstance(c_exc, CancelledError) or (
+                    cancel_token is not None and cancel_token.is_cancelled
+                ) or self._closed:
+                    raise
+                last_exc = c_exc
+            except Exception as exc:
+                last_exc = exc
+            if sub_try == 0 and (
+                _is_edge_no_audio_error(last_exc)
+                or isinstance(last_exc, (TimeoutError, asyncio.TimeoutError))
+            ):
+                await asyncio.sleep(0.35 + random.uniform(0.05, 0.25))
+            else:
+                break
+        assert last_exc is not None
+        raise last_exc
+
+    @staticmethod
+    def _plan_edge_split(
+        text: str,
+        attempt: int,
+        last_exc: Exception | None,
+        tried_sentence_split: bool,
+        tried_clause_split: bool,
+    ) -> tuple[list[str], bool]:
+        if attempt >= 1 and last_exc is not None:
+            sent_cands = _split_tts_sentences(text) if not tried_sentence_split else []
+            if len(sent_cands) >= 2:
+                return sent_cands, True
+            if not tried_clause_split:
+                return _split_tts_clauses(text), False
+        return [], False
+
+    async def _synth_bytes_async(
+        self,
+        text: str,
+        voice: str,
+        rate: str,
+        pitch: str,
+        volume: str,
+        cancel_token: CancellationToken | None = None,
+        *,
+        max_attempts: int | None = None,
+        attempt_timeout_s: float = 25.0,
+    ) -> tuple[bytes, float]:
+        import edge_tts
+
+        if self._sem is None:
+            self._sem = asyncio.Semaphore(self._concurrency)
+        safe_rate = self._sanitize_rate_vol(rate)
+        safe_pitch = self._sanitize_pitch(pitch)
+        safe_vol = self._sanitize_rate_vol(volume)
+
+        total_attempts = (
+            max(1, int(max_attempts))
+            if max_attempts is not None
+            else (len(self._RETRY_DELAYS) + 1)
+        )
+        per_try_timeout = _adaptive_edge_timeout(text, attempt_timeout_s)
+        retry_delays = (0.45, 1.1, 2.2) if max_attempts is not None else self._RETRY_DELAYS
+
+        last_exc: Exception | None = None
+        tried_sentence_split = False
+        tried_clause_split = False
+        for attempt in range(total_attempts):
+            if self._closed or (cancel_token is not None and cancel_token.is_cancelled):
+                raise CancelledError("EdgeTTS synthesis cancelled")
+            try:
+                split_parts, is_sentence_mode = self._plan_edge_split(
+                    text, attempt, last_exc, tried_sentence_split, tried_clause_split
+                )
+                ffmpeg = find_ffmpeg() if split_parts else None
+                if split_parts and ffmpeg:
+                    if is_sentence_mode:
+                        tried_sentence_split = True
+                    else:
+                        tried_clause_split = True
+                    part_chunks: list[bytes] = []
+                    async with self._sem:
+                        for seg_part in split_parts:
+                            part_to = _adaptive_edge_timeout(seg_part, attempt_timeout_s)
+                            try:
+                                b_part = await self._save_edge_part_bytes(
+                                    edge_tts,
+                                    text=seg_part,
+                                    voice=voice,
+                                    rate=safe_rate,
+                                    pitch=safe_pitch,
+                                    volume=safe_vol,
+                                    part_timeout_s=part_to,
+                                    cancel_token=cancel_token,
+                                )
+                                part_chunks.append(b_part)
+                            except Exception as part_exc:
+                                sub_clauses = _split_tts_clauses(seg_part) if is_sentence_mode else []
+                                if sub_clauses:
+                                    logger.debug(
+                                        "EdgeTTS single sentence failed (%s); breaking into %d clauses.",
+                                        part_exc,
+                                        len(sub_clauses),
+                                    )
+                                    for sub_c in sub_clauses:
+                                        part_chunks.append(
+                                            await self._save_edge_part_bytes(
+                                                edge_tts,
+                                                text=sub_c,
+                                                voice=voice,
+                                                rate=safe_rate,
+                                                pitch=safe_pitch,
+                                                volume=safe_vol,
+                                                part_timeout_s=_adaptive_edge_timeout(
+                                                    sub_c, attempt_timeout_s
+                                                ),
+                                                cancel_token=cancel_token,
+                                            )
+                                        )
+                                else:
+                                    raise
+                    pause_gap = 0.10 if is_sentence_mode else 0.0
+                    raw_mp3 = await asyncio.to_thread(
+                        _concat_mp3_bytes_parts, ffmpeg, part_chunks, inter_pause_s=pause_gap
+                    )
+                else:
+                    async with self._sem:
+                        if self._closed or (cancel_token is not None and cancel_token.is_cancelled):
+                            raise CancelledError("EdgeTTS synthesis cancelled")
+                        await self._pace_connect(cancel_token)
+                        comm = _build_edge_communicate(
+                            edge_tts,
+                            text=text,
+                            voice=voice,
+                            rate=safe_rate,
+                            pitch=safe_pitch,
+                            volume=safe_vol,
+                            boundary="WordBoundary",
+                        )
+                        raw_mp3 = await self._collect_comm_bytes(comm, per_try_timeout)
+
+                if self._closed or (cancel_token is not None and cancel_token.is_cancelled):
+                    raise CancelledError("EdgeTTS synthesis cancelled")
+                raw_mp3 = await asyncio.to_thread(_trim_mp3_bytes_silence, raw_mp3)
+                if self._closed or (cancel_token is not None and cancel_token.is_cancelled):
+                    raise CancelledError("EdgeTTS synthesis cancelled")
+                dur = measure_mp3_bytes_duration(raw_mp3)
+                if dur <= 0.0:
+                    raise RuntimeError("Generated MP3 is empty or corrupt")
+                return raw_mp3, dur
+            except (CancelledError, asyncio.CancelledError):
+                raise
+            except Exception as exc:
+                last_exc = exc
+                if attempt + 1 < total_attempts:
+                    delay = retry_delays[min(attempt, len(retry_delays) - 1)]
+                    if _is_edge_no_audio_error(exc):
+                        delay += random.uniform(0.10, 0.35)
+                    logger.warning(
+                        "EdgeTTS attempt %d/%d failed (%s); retrying in %.1fs",
+                        attempt + 1, total_attempts, exc, delay,
+                    )
+                    steps = max(1, int(delay / 0.1))
+                    for _ in range(steps):
+                        if self._closed or (cancel_token is not None and cancel_token.is_cancelled):
+                            raise CancelledError("EdgeTTS retry cancelled")
+                        await asyncio.sleep(0.1)
+        assert last_exc is not None
+        raise last_exc
+
+    def synthesize_bytes(
+        self,
+        text: str,
+        voice: str,
+        rate: str,
+        pitch: str,
+        volume: str,
+        cancel_token: CancellationToken | None = None,
+        *,
+        max_attempts: int | None = None,
+        attempt_timeout_s: float = 25.0,
+    ) -> tuple[bytes, float]:
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
+        cleaned = normalize_tts_text(text)
+        if not cleaned:
+            raise ValueError("Empty text after normalization")
+        fut = self._submit(
+            self._synth_bytes_async(
+                cleaned,
+                voice,
+                rate,
+                pitch,
+                volume,
+                cancel_token=cancel_token,
+                max_attempts=max_attempts,
+                attempt_timeout_s=attempt_timeout_s,
+            )
+        )
+        eff_attempts = max(1, int(max_attempts)) if max_attempts is not None else (len(self._RETRY_DELAYS) + 1)
+        eff_timeout = _adaptive_edge_timeout(cleaned, attempt_timeout_s)
+        total_budget = (
+            max(90.0, eff_timeout * 3.0)
+            if max_attempts is None
+            else (eff_attempts * (eff_timeout + 6.0) + 12.0)
+        )
+        deadline = time.monotonic() + total_budget
+        while True:
+            if cancel_token is not None and cancel_token.is_cancelled:
+                fut.cancel()
+                cancel_token.raise_if_cancelled()
+            if self._closed:
+                fut.cancel()
+                raise RuntimeError("EdgeTTSProvider has been shut down")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                fut.cancel()
+                raise TimeoutError("EdgeTTS synthesis timed out")
+            try:
+                mp3_bytes, dur = fut.result(timeout=min(0.25, remaining))
+                return bytes(mp3_bytes), float(dur)
+            except Exception as exc:
+                from concurrent.futures import TimeoutError as FuturesTimeoutError
+
+                if isinstance(exc, FuturesTimeoutError):
+                    continue
+                raise
+
+    def synthesize_cached_bytes(
+        self,
+        cache: CacheManager,
+        text: str,
+        voice: str,
+        rate: str,
+        pitch: str,
+        volume: str,
+        cancel_token: CancellationToken | None = None,
+        *,
+        max_attempts: int | None = None,
+        attempt_timeout_s: float = 25.0,
+    ) -> tuple[str, bytes, float]:
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
+        cleaned = normalize_tts_text(text)
+        if not cleaned:
+            raise ValueError("Empty text after normalization")
+        safe_rate = self._sanitize_rate_vol(rate)
+        safe_pitch = self._sanitize_pitch(pitch)
+        safe_vol = self._sanitize_rate_vol(volume)
+        key = make_tts_key(cleaned, voice, safe_rate, safe_pitch, safe_vol)
+        cached = cache.get_tts_bytes(key)
+        if cached is not None:
+            return key, cached[0], cached[1]
+        data, dur = self.synthesize_bytes(
+            cleaned,
+            voice,
+            safe_rate,
+            safe_pitch,
+            safe_vol,
+            cancel_token=cancel_token,
+            max_attempts=max_attempts,
+            attempt_timeout_s=attempt_timeout_s,
+        )
+        cache.put_tts_bytes(key, data, dur)
+        return key, data, dur
+
+    async def _save_edge_part(
+        self,
+        edge_tts_mod,
+        *,
+        text: str,
+        voice: str,
+        rate: str,
+        pitch: str,
+        volume: str,
+        part_path: Path,
+        part_timeout_s: float,
+        cancel_token: CancellationToken | None,
+    ) -> None:
+        """Synthesize one Edge TTS piece with WordBoundary and 1 quick local retry."""
+        last_exc: Exception | None = None
+        for sub_try in range(2):
+            if self._closed or (cancel_token is not None and cancel_token.is_cancelled):
+                part_path.unlink(missing_ok=True)
+                raise CancelledError("EdgeTTS synthesis cancelled")
+            try:
+                await self._pace_connect(cancel_token)
+                comm = _build_edge_communicate(
+                    edge_tts_mod,
+                    text=text,
+                    voice=voice,
+                    rate=rate,
+                    pitch=pitch,
+                    volume=volume,
+                    boundary="WordBoundary",
+                )
+                await asyncio.wait_for(comm.save(str(part_path)), timeout=part_timeout_s)
+                if not part_path.exists() or part_path.stat().st_size <= 0:
+                    raise RuntimeError("Generated Edge part MP3 is empty")
+                return
+            except (CancelledError, asyncio.CancelledError) as c_exc:
+                # asyncio.wait_for raises TimeoutError (subclass/alias depending on Python); never treat timeout as cancel
+                if isinstance(c_exc, CancelledError) or (
+                    cancel_token is not None and cancel_token.is_cancelled
+                ) or self._closed:
+                    part_path.unlink(missing_ok=True)
+                    raise
+                last_exc = c_exc
+            except Exception as exc:
+                last_exc = exc
+            part_path.unlink(missing_ok=True)
+            if sub_try == 0 and (
+                _is_edge_no_audio_error(last_exc)
+                or isinstance(last_exc, (TimeoutError, asyncio.TimeoutError))
+            ):
+                await asyncio.sleep(0.35 + random.uniform(0.05, 0.25))
+            else:
+                break
+        assert last_exc is not None
+        raise last_exc
+
     async def _synth_async(
         self,
         text: str,
@@ -218,6 +1026,9 @@ class EdgeTTSProvider(TTSProvider):
         volume: str,
         out_path: Path,
         cancel_token: CancellationToken | None = None,
+        *,
+        max_attempts: int | None = None,
+        attempt_timeout_s: float = 25.0,
     ) -> float:
         import edge_tts
 
@@ -230,23 +1041,118 @@ class EdgeTTSProvider(TTSProvider):
         safe_pitch = self._sanitize_pitch(pitch)
         safe_vol = self._sanitize_rate_vol(volume)
 
+        total_attempts = (
+            max(1, int(max_attempts))
+            if max_attempts is not None
+            else (len(self._RETRY_DELAYS) + 1)
+        )
+        per_try_timeout = _adaptive_edge_timeout(text, attempt_timeout_s)
+        retry_delays = (0.45, 1.1, 2.2) if max_attempts is not None else self._RETRY_DELAYS
+
         last_exc: Exception | None = None
-        for attempt in range(len(self._RETRY_DELAYS) + 1):
+        tried_sentence_split = False
+        tried_clause_split = False
+        for attempt in range(total_attempts):
             if self._closed or (cancel_token is not None and cancel_token.is_cancelled):
                 tmp_path.unlink(missing_ok=True)
                 raise CancelledError("EdgeTTS synthesis cancelled")
             try:
-                async with self._sem:
-                    if self._closed or (cancel_token is not None and cancel_token.is_cancelled):
-                        raise CancelledError("EdgeTTS synthesis cancelled")
-                    comm = edge_tts.Communicate(
-                        text=text,
-                        voice=voice,
-                        rate=safe_rate,
-                        pitch=safe_pitch,
-                        volume=safe_vol,
-                    )
-                    await asyncio.wait_for(comm.save(str(tmp_path)), timeout=25.0)
+                split_parts: list[str] = []
+                is_sentence_mode = False
+                if attempt >= 1 and last_exc is not None:
+                    sent_cands = _split_tts_sentences(text) if not tried_sentence_split else []
+                    if len(sent_cands) >= 2:
+                        split_parts = sent_cands
+                        is_sentence_mode = True
+                    elif not tried_clause_split:
+                        split_parts = _split_tts_clauses(text)
+
+                ffmpeg = find_ffmpeg() if split_parts else None
+                if split_parts and ffmpeg:
+                    if is_sentence_mode:
+                        tried_sentence_split = True
+                    else:
+                        tried_clause_split = True
+                    part_paths: list[Path] = []
+                    part_seq = 0
+                    try:
+                        async with self._sem:
+                            for seg_part in split_parts:
+                                part_to = _adaptive_edge_timeout(seg_part, attempt_timeout_s)
+                                p_path = out_path.with_name(
+                                    f".{out_path.name}.{task_tag}.p{part_seq}.mp3"
+                                )
+                                part_seq += 1
+                                try:
+                                    await self._save_edge_part(
+                                        edge_tts,
+                                        text=seg_part,
+                                        voice=voice,
+                                        rate=safe_rate,
+                                        pitch=safe_pitch,
+                                        volume=safe_vol,
+                                        part_path=p_path,
+                                        part_timeout_s=part_to,
+                                        cancel_token=cancel_token,
+                                    )
+                                    part_paths.append(p_path)
+                                except Exception as part_exc:
+                                    # If one single sentence inside a multi-sentence split is still too big/rejected,
+                                    # fall back to sub-clauses for only that sentence before giving up.
+                                    sub_clauses = _split_tts_clauses(seg_part) if is_sentence_mode else []
+                                    if sub_clauses:
+                                        logger.debug(
+                                            "EdgeTTS single sentence failed (%s); breaking into %d clauses.",
+                                            part_exc,
+                                            len(sub_clauses),
+                                        )
+                                        for sub_c in sub_clauses:
+                                            sub_p = out_path.with_name(
+                                                f".{out_path.name}.{task_tag}.p{part_seq}.mp3"
+                                            )
+                                            part_seq += 1
+                                            await self._save_edge_part(
+                                                edge_tts,
+                                                text=sub_c,
+                                                voice=voice,
+                                                rate=safe_rate,
+                                                pitch=safe_pitch,
+                                                volume=safe_vol,
+                                                part_path=sub_p,
+                                                part_timeout_s=_adaptive_edge_timeout(
+                                                    sub_c, attempt_timeout_s
+                                                ),
+                                                cancel_token=cancel_token,
+                                            )
+                                            part_paths.append(sub_p)
+                                    else:
+                                        raise
+                        pause_gap = 0.10 if is_sentence_mode else 0.0
+                        await asyncio.to_thread(
+                            _invoke_concat_mp3_parts,
+                            ffmpeg,
+                            part_paths,
+                            tmp_path,
+                            inter_pause_s=pause_gap,
+                        )
+                    finally:
+                        for p in part_paths:
+                            p.unlink(missing_ok=True)
+                else:
+                    async with self._sem:
+                        if self._closed or (cancel_token is not None and cancel_token.is_cancelled):
+                            raise CancelledError("EdgeTTS synthesis cancelled")
+                        await self._pace_connect(cancel_token)
+                        comm = _build_edge_communicate(
+                            edge_tts,
+                            text=text,
+                            voice=voice,
+                            rate=safe_rate,
+                            pitch=safe_pitch,
+                            volume=safe_vol,
+                            boundary="WordBoundary",
+                        )
+                        await asyncio.wait_for(comm.save(str(tmp_path)), timeout=per_try_timeout)
 
                 if self._closed or (cancel_token is not None and cancel_token.is_cancelled):
                     raise CancelledError("EdgeTTS synthesis cancelled")
@@ -264,11 +1170,13 @@ class EdgeTTSProvider(TTSProvider):
             except Exception as exc:
                 last_exc = exc
                 tmp_path.unlink(missing_ok=True)
-                if attempt < len(self._RETRY_DELAYS):
-                    delay = self._RETRY_DELAYS[attempt]
+                if attempt + 1 < total_attempts:
+                    delay = retry_delays[min(attempt, len(retry_delays) - 1)]
+                    if _is_edge_no_audio_error(exc):
+                        delay += random.uniform(0.10, 0.35)
                     logger.warning(
-                        "EdgeTTS attempt %d failed (%s); retrying in %.1fs",
-                        attempt + 1, exc, delay,
+                        "EdgeTTS attempt %d/%d failed (%s); retrying in %.1fs",
+                        attempt + 1, total_attempts, exc, delay,
                     )
                     steps = max(1, int(delay / 0.1))
                     for _ in range(steps):
@@ -287,6 +1195,9 @@ class EdgeTTSProvider(TTSProvider):
         volume: str,
         out_path: Path,
         cancel_token: CancellationToken | None = None,
+        *,
+        max_attempts: int | None = None,
+        attempt_timeout_s: float = 25.0,
     ) -> float:
         if cancel_token is not None:
             cancel_token.raise_if_cancelled()
@@ -294,9 +1205,26 @@ class EdgeTTSProvider(TTSProvider):
         if not cleaned:
             raise ValueError("Empty text after normalization")
         fut = self._submit(
-            self._synth_async(cleaned, voice, rate, pitch, volume, out_path, cancel_token=cancel_token)
+            self._synth_async(
+                cleaned,
+                voice,
+                rate,
+                pitch,
+                volume,
+                out_path,
+                cancel_token=cancel_token,
+                max_attempts=max_attempts,
+                attempt_timeout_s=attempt_timeout_s,
+            )
         )
-        deadline = time.monotonic() + 90.0
+        eff_attempts = max(1, int(max_attempts)) if max_attempts is not None else (len(self._RETRY_DELAYS) + 1)
+        eff_timeout = _adaptive_edge_timeout(cleaned, attempt_timeout_s)
+        total_budget = (
+            max(90.0, eff_timeout * 3.0)
+            if max_attempts is None
+            else (eff_attempts * (eff_timeout + 6.0) + 12.0)
+        )
+        deadline = time.monotonic() + total_budget
         while True:
             if cancel_token is not None and cancel_token.is_cancelled:
                 fut.cancel()
@@ -326,6 +1254,9 @@ class EdgeTTSProvider(TTSProvider):
         pitch: str,
         volume: str,
         cancel_token: CancellationToken | None = None,
+        *,
+        max_attempts: int | None = None,
+        attempt_timeout_s: float = 25.0,
     ) -> tuple[Path, float]:
         if cancel_token is not None:
             cancel_token.raise_if_cancelled()
@@ -341,7 +1272,15 @@ class EdgeTTSProvider(TTSProvider):
             return cached
         out_path = cache.tts_clip_path(key)
         dur = self.synthesize(
-            cleaned, voice, safe_rate, safe_pitch, safe_vol, out_path, cancel_token=cancel_token
+            cleaned,
+            voice,
+            safe_rate,
+            safe_pitch,
+            safe_vol,
+            out_path,
+            cancel_token=cancel_token,
+            max_attempts=max_attempts,
+            attempt_timeout_s=attempt_timeout_s,
         )
         cache.put_tts_clip(key, out_path, dur)
         return out_path, dur
@@ -509,12 +1448,100 @@ class MithiProvider:
         except Exception:
             return False
 
+    def synthesize_bytes(
+        self,
+        text: str,
+        lang_code: str,
+        voice: str,
+        *,
+        _allow_chunk: bool = True,
+    ) -> tuple[bytes, float]:
+        """Synthesize `text` strictly in memory to `(mp3_bytes, duration)` (0 temp files)."""
+        cleaned = normalize_tts_text(text)
+        if not cleaned:
+            raise ValueError("Empty text after normalization")
+        ffmpeg = find_ffmpeg()
+        if not ffmpeg:
+            raise RuntimeError("ffmpeg required to encode Mithi output")
+
+        base_lang = lang_code.split("-")[0].lower()
+        if base_lang not in self.SUPPORTED_LANGUAGES:
+            raise OfflineTTSUnavailableError(
+                f"Mithi v1 Flash does not support language '{lang_code}'."
+            )
+
+        inference_py = self._model_dir / "inference.py"
+        if not inference_py.exists():
+            raise OfflineTTSUnavailableError(
+                "Mithi v1 Flash not downloaded. Download from Tools → Model Manager."
+            )
+        if not self._torch_available():
+            raise OfflineTTSUnavailableError(
+                "PyTorch not installed. Run:\n"
+                "  .venv/bin/pip install torch --index-url https://download.pytorch.org/whl/cpu"
+            )
+
+        mithi_voice = voice if voice in ("satvik", "charvi") else self.DEFAULT_VOICE
+        if _allow_chunk and len(cleaned) > 320:
+            chunks = _split_tts_sentences(cleaned) or _split_tts_clauses(cleaned, max_chars=220)
+            if len(chunks) >= 2:
+                part_chunks: list[bytes] = []
+                for ch_txt in chunks:
+                    part_b, _ = self.synthesize_bytes(
+                        ch_txt, lang_code, mithi_voice, _allow_chunk=False
+                    )
+                    part_chunks.append(part_b)
+                joined = _concat_mp3_bytes_parts(ffmpeg, part_chunks, inter_pause_s=0.10)
+                joined = _trim_mp3_bytes_silence(joined)
+                dur_join = measure_mp3_bytes_duration(joined)
+                if dur_join <= 0.0:
+                    raise RuntimeError("Mithi joined MP3 is invalid")
+                return joined, dur_join
+
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            model = self._ensure_loaded()
+            with self._lock:
+                audio = model.synthesize(cleaned, lang=base_lang, voice=mithi_voice)
+
+            res = subprocess.run(
+                [
+                    ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+                    "-f", "f32le", "-ar", "24000", "-ac", "1", "-i", "pipe:0",
+                    "-f", "mp3", "-b:a", "64k", "pipe:1",
+                ],
+                input=audio.astype("float32").tobytes(),
+                capture_output=True,
+                timeout=60,
+                creationflags=creationflags,
+            )
+            if res.returncode != 0 or not res.stdout:
+                err = (res.stderr or b"").decode("utf-8", "replace")
+                raise RuntimeError(f"ffmpeg encoding failed: {err[:300]}")
+            mp3_bytes = res.stdout
+            dur = measure_mp3_bytes_duration(mp3_bytes)
+            if dur <= 0.0:
+                raise RuntimeError("Mithi generated invalid MP3")
+            if dur <= 0.25 and len(cleaned.strip()) > 1:
+                raise OfflineTTSUnavailableError(
+                    f"Mithi generated suspiciously short audio ({dur:.2f}s) for '{cleaned[:30]}'"
+                )
+            mp3_bytes = _trim_mp3_bytes_silence(mp3_bytes)
+            dur = measure_mp3_bytes_duration(mp3_bytes) or dur
+            return mp3_bytes, dur
+        except OfflineTTSUnavailableError:
+            raise
+        except Exception as exc:
+            raise OfflineTTSUnavailableError(f"Mithi synthesis failed: {exc}") from exc
+
     def synthesize(
         self,
         text: str,
         lang_code: str,
         voice: str,
         out_path: Path,
+        *,
+        _allow_chunk: bool = True,
     ) -> float:
         """Synthesize `text` to `out_path` (MP3). Uses in-process cached model (~0.6s) with subprocess fallback."""
         cleaned = normalize_tts_text(text)
@@ -543,6 +1570,31 @@ class MithiProvider:
 
         mithi_voice = voice if voice in ("satvik", "charvi") else self.DEFAULT_VOICE
         out_path.parent.mkdir(parents=True, exist_ok=True)
+        # Chunk ultra-long text cleanly along sentence/clause boundaries so Mithi fallback stays reliable
+        if _allow_chunk and len(cleaned) > 320:
+            chunks = _split_tts_sentences(cleaned) or _split_tts_clauses(cleaned, max_chars=220)
+            if len(chunks) >= 2:
+                part_paths: list[Path] = []
+                try:
+                    for idx, ch_txt in enumerate(chunks):
+                        part_p = out_path.with_name(f".{out_path.name}.{threading.get_ident()}.m{idx}.mp3")
+                        self.synthesize(ch_txt, lang_code, mithi_voice, part_p, _allow_chunk=False)
+                        part_paths.append(part_p)
+                    tmp_join = out_path.with_name(f".{out_path.name}.{threading.get_ident()}.mjoin.mp3")
+                    try:
+                        _invoke_concat_mp3_parts(ffmpeg, part_paths, tmp_join, inter_pause_s=0.10)
+                        _trim_mp3_silence(tmp_join)
+                        dur_join = measure_mp3_duration(tmp_join)
+                        if dur_join <= 0.0:
+                            raise RuntimeError("Mithi joined MP3 is invalid")
+                        tmp_join.replace(out_path)
+                        return dur_join
+                    finally:
+                        tmp_join.unlink(missing_ok=True)
+                finally:
+                    for p in part_paths:
+                        p.unlink(missing_ok=True)
+
         tmp_mp3 = out_path.with_name(f".{out_path.name}.{threading.get_ident()}.part")
 
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -756,8 +1808,8 @@ class AutoTTSProvider:
 
         # Quantize to 2% steps for cache hit reuse while never dragging voice below min_audio_speed
         target_pct = int(round(target_pct / 2.0) * 2)
-        min_pct = max(-35, int(math.ceil((min_a * base_mult - 1.0) * 100.0)))
-        max_pct = min(50, int(math.floor((max_a * base_mult - 1.0) * 100.0)))
+        min_pct = max(-35, int(math.ceil(round((min_a * base_mult - 1.0) * 100.0, 6))))
+        max_pct = min(50, int(math.floor(round((max_a * base_mult - 1.0) * 100.0, 6))))
         if min_pct > max_pct:
             min_pct = max_pct
         target_pct = max(min_pct, min(max_pct, target_pct))
@@ -779,6 +1831,103 @@ class AutoTTSProvider:
             prev = self._voice_cps.get(voice_key, self._DEFAULT_CPS)
             self._voice_cps[voice_key] = 0.7 * prev + 0.3 * obs_cps
 
+    def synthesize_cached_bytes(
+        self,
+        cache: CacheManager,
+        text: str,
+        voice: str,
+        rate: str,
+        pitch: str,
+        volume: str,
+        engine: str = "auto",
+        lang_code: str = "bn",
+        mithi_voice: str = "charvi",
+        cancel_token: CancellationToken | None = None,
+        target_duration_s: float | None = None,
+        min_audio_speed: float = 0.95,
+        max_audio_speed: float = 1.40,
+        max_video_speed: float = 1.50,
+        *,
+        max_attempts: int | None = None,
+        attempt_timeout_s: float = 25.0,
+        adaptive_rate: bool = True,
+    ) -> tuple[str, bytes, float]:
+        """Synthesize and store audio directly inside the single DB container (0 external files)."""
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
+        cleaned = normalize_tts_text(text)
+        if not cleaned:
+            raise ValueError("Empty text after normalization")
+
+        use_mithi = engine in ("auto", "mithi") and self.mithi.is_available(lang_code)
+        if use_mithi:
+            key = make_tts_key(cleaned, f"mithi:{lang_code}:{mithi_voice}", "+0%", "+0Hz", "+0%")
+            cached = cache.get_tts_bytes(key)
+            if cached is not None:
+                data, dur = maybe_fit_cached_tts_bytes(
+                    cache, key, cached[0], cached[1], target_duration_s, max_audio_speed=max_audio_speed
+                )
+                self.last_engine_used = "mithi"
+                return key, data, dur
+            try:
+                data, dur = self.mithi.synthesize_bytes(cleaned, lang_code, mithi_voice)
+                cache.put_tts_bytes(key, data, dur)
+                data, dur = maybe_fit_cached_tts_bytes(
+                    cache, key, data, dur, target_duration_s, max_audio_speed=max_audio_speed
+                )
+                self.last_engine_used = "mithi"
+                return key, data, dur
+            except Exception as exc:
+                raise OfflineTTSUnavailableError(str(exc)) from exc
+        elif engine == "mithi":
+            reason = self.mithi.unavailable_reason(lang_code)
+            raise OfflineTTSUnavailableError(
+                reason or "Mithi v1 Flash is not available. Download the model from Tools → Model Manager."
+            )
+        elif engine == "auto":
+            reason = self.mithi.unavailable_reason(lang_code)
+            if reason and not self._notified_offline_missing:
+                self._notified_offline_missing = True
+                raise OfflineTTSUnavailableError(
+                    f"Mithi v1 Flash unavailable — using Edge TTS instead.\nReason: {reason}"
+                )
+
+        self.last_engine_used = "edge"
+        eff_rate = (
+            self.estimate_adaptive_rate(
+                cleaned,
+                target_duration_s,
+                rate,
+                voice,
+                min_audio_speed=min_audio_speed,
+                max_audio_speed=max_audio_speed,
+                max_video_speed=max_video_speed,
+            )
+            if adaptive_rate
+            else rate
+        )
+        key, data, dur = self.edge.synthesize_cached_bytes(
+            cache,
+            cleaned,
+            voice,
+            eff_rate,
+            pitch,
+            volume,
+            cancel_token=cancel_token,
+            max_attempts=max_attempts,
+            attempt_timeout_s=attempt_timeout_s,
+        )
+        data, dur = maybe_fit_cached_tts_bytes(
+            cache,
+            key,
+            data,
+            dur,
+            target_duration_s,
+            max_audio_speed=max_audio_speed,
+        )
+        self.record_observed_duration(cleaned, dur, eff_rate, voice)
+        return key, data, dur
+
     def synthesize_cached(
         self,
         cache: CacheManager,
@@ -795,6 +1944,10 @@ class AutoTTSProvider:
         min_audio_speed: float = 0.95,
         max_audio_speed: float = 1.40,
         max_video_speed: float = 1.50,
+        *,
+        max_attempts: int | None = None,
+        attempt_timeout_s: float = 25.0,
+        adaptive_rate: bool = True,
     ) -> tuple[Path, float]:
         if cancel_token is not None:
             cancel_token.raise_if_cancelled()
@@ -807,12 +1960,19 @@ class AutoTTSProvider:
             key = make_tts_key(cleaned, f"mithi:{lang_code}:{mithi_voice}", "+0%", "+0Hz", "+0%")
             cached = cache.get_tts_clip(key)
             if cached is not None:
+                clip_path, dur = cached
+                dur = maybe_fit_cached_tts_clip(
+                    cache, key, clip_path, dur, target_duration_s, max_audio_speed=max_audio_speed
+                )
                 self.last_engine_used = "mithi"
-                return cached
+                return clip_path, dur
             out_path = cache.tts_clip_path(key)
             try:
                 dur = self.mithi.synthesize(cleaned, lang_code, mithi_voice, out_path)
                 cache.put_tts_clip(key, out_path, dur)
+                dur = maybe_fit_cached_tts_clip(
+                    cache, key, out_path, dur, target_duration_s, max_audio_speed=max_audio_speed
+                )
                 self.last_engine_used = "mithi"
                 return out_path, dur
             except Exception as exc:
@@ -834,17 +1994,37 @@ class AutoTTSProvider:
                 )
 
         self.last_engine_used = "edge"
-        eff_rate = self.estimate_adaptive_rate(
-            cleaned,
-            target_duration_s,
-            rate,
-            voice,
-            min_audio_speed=min_audio_speed,
-            max_audio_speed=max_audio_speed,
-            max_video_speed=max_video_speed,
+        eff_rate = (
+            self.estimate_adaptive_rate(
+                cleaned,
+                target_duration_s,
+                rate,
+                voice,
+                min_audio_speed=min_audio_speed,
+                max_audio_speed=max_audio_speed,
+                max_video_speed=max_video_speed,
+            )
+            if adaptive_rate
+            else rate
         )
         clip_path, dur = self.edge.synthesize_cached(
-            cache, cleaned, voice, eff_rate, pitch, volume, cancel_token=cancel_token
+            cache,
+            cleaned,
+            voice,
+            eff_rate,
+            pitch,
+            volume,
+            cancel_token=cancel_token,
+            max_attempts=max_attempts,
+            attempt_timeout_s=attempt_timeout_s,
+        )
+        dur = maybe_fit_cached_tts_clip(
+            cache,
+            make_tts_key(cleaned, voice, eff_rate, pitch, volume),
+            clip_path,
+            dur,
+            target_duration_s,
+            max_audio_speed=max_audio_speed,
         )
         self.record_observed_duration(cleaned, dur, eff_rate, voice)
         return clip_path, dur

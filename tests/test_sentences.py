@@ -8,6 +8,7 @@ from livedub.dub.sentences import (
     filter_hallucinations,
     group_into_sentences,
     is_sentence_terminator,
+    reconcile_cross_window_boundary,
 )
 
 
@@ -163,3 +164,58 @@ def test_coalesce_short_fragments_natural_breath():
     assert len(sents) == 2
     assert sents[0].text == "So. Look at this graph. Right?"
     assert sents[1].text == "Next. We train the model."
+
+
+def test_coalesce_dangling_ellipsis_and_cross_window_boundary():
+    # 1. Dangling grammatical ellipsis ('as a...' + lowercase 'data scientist...') merges seamlessly
+    words = [
+        Word("Imagine", 0.0, 0.4),
+        Word("working", 0.45, 0.8),
+        Word("as", 0.85, 1.0),
+        Word("a...", 1.05, 1.3),
+        Word("data", 1.35, 1.6),
+        Word("scientist.", 1.65, 2.2),
+    ]
+    merged = group_into_sentences(words, max_sentence_seconds=12.0)
+    assert len(merged) == 1
+    assert merged[0].text == "Imagine working as a data scientist."
+
+    # 2. boundary_guard_s steps back from a cut edge so the trailing sentence keeps lookahead audio
+    a = Sentence("First complete line.", 0.0, 12.0, ends_with_terminator=True)
+    b = Sentence("Edge line.", 12.5, 19.8, ends_with_terminator=True)
+    commit, nxt, is_last = compute_window_commit(
+        [a, b], start_t=0.0, end_t=20.0, duration=100.0, boundary_guard_s=1.6
+    )
+    assert commit == [a]
+    assert nxt == 12.0
+    assert is_last is False
+
+    # Dangling ellipsis at window tail is also held back when an earlier full-stop sentence exists
+    dang = Sentence("Working as a...", 12.2, 15.0, ends_with_terminator=True)
+    c2, n2, _ = compute_window_commit([a, dang], start_t=0.0, end_t=20.0, duration=100.0)
+    assert c2 == [a]
+    assert n2 == 12.0
+
+    # 3. Cross-window echo drop ('website.' + 'site.')
+    prev_web = Sentence("Open the Netflix website.", 10.0, 12.0, ends_with_terminator=True)
+    echo_site = Sentence("site.", 12.0, 12.25, ends_with_terminator=True)
+    next_clean = Sentence("Users click the API.", 13.5, 16.0, ends_with_terminator=True)
+    res_echo = reconcile_cross_window_boundary(prev_web, [echo_site, next_clean])
+    assert [s.text for s in res_echo] == ["Open the Netflix website.", "Users click the API."]
+    assert res_echo[0].end == 12.25
+
+    # 4. Cross-window lowercase and decimal continuation healing
+    prev_see = Sentence("Now let's see.", 1.0, 2.0, ends_with_terminator=True)
+    nxt_what = Sentence("what happens next.", 2.0, 4.0, ends_with_terminator=True)
+    res_lower = reconcile_cross_window_boundary(prev_see, [nxt_what])
+    assert [s.text for s in res_lower] == ["Now let's see what happens next."]
+
+    prev_num = Sentence("Provide 10.", 5.0, 6.0, ends_with_terminator=True)
+    nxt_num = Sentence("1, maybe 5, 2.", 6.0, 8.0, ends_with_terminator=True)
+    res_dec = reconcile_cross_window_boundary(prev_num, [nxt_num])
+    assert [s.text for s in res_dec] == ["Provide 10.1, maybe 5, 2."]
+
+    # Independent capitalized sentences stay distinct
+    distinct = Sentence("Completely new topic.", 2.6, 5.0, ends_with_terminator=True)
+    res_sep = reconcile_cross_window_boundary(prev_see, [distinct])
+    assert [s.text for s in res_sep] == ["Now let's see.", "Completely new topic."]

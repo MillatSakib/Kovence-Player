@@ -52,7 +52,7 @@ class DubSegmentRegistry:
             idx = bisect.bisect_left(self._starts, min_start)
             return [
                 s for s in self._segments[idx:]
-                if s.src_end > position and s.status == "ready" and s.clip_path is not None
+                if s.src_end > position and s.status == "ready" and s.has_audio()
             ]
 
     def get_segment_at(self, position: float, pad: float = 0.15) -> DubSegment | None:
@@ -71,7 +71,11 @@ class DubSegmentRegistry:
 
     def get_all_ready(self) -> list[DubSegment]:
         with self._lock:
-            return [s for s in self._segments if s.status == "ready" and s.clip_path is not None]
+            return [s for s in self._segments if s.status == "ready" and s.has_audio()]
+
+    def get_all(self) -> list[DubSegment]:
+        with self._lock:
+            return list(self._segments)
 
     def export_sidecar_payload(self, duration: float, target_lang: str, src_lang: str) -> dict:
         with self._lock:

@@ -124,7 +124,7 @@ class MainWindow(QMainWindow):
         cache_dir = Path(cfg.cache.dir) if cfg.cache.dir else paths.cache_dir
         self.cache = CacheManager(cache_dir, max_gb=cfg.cache.max_gb)
         self.model_manager = ModelManager(paths.models_dir)
-        self.tts = EdgeTTSProvider(concurrency=max(4, cfg.tts.concurrency))
+        self.tts = EdgeTTSProvider(concurrency=max(2, min(3, int(cfg.tts.concurrency or 3))))
         self.timeline = DubTimeline(self)
 
         # Central UI layout
@@ -181,7 +181,7 @@ class MainWindow(QMainWindow):
             parent=self,
         )
         self.video_widget.bind_mpv(self.mpv)
-        self.dub_player = DubAudioPlayer(self)
+        self.dub_player = DubAudioPlayer(self, cache=self.cache)
         self.mpv.set_audio_device(cfg.player.audio_device)
         self.dub_player.set_device(cfg.player.audio_device)
         self.mpv.set_subtitle_visibility(cfg.player.subtitle_visible)
@@ -742,6 +742,16 @@ class MainWindow(QMainWindow):
         if self.mpv.media_title:
             self._set_title_if_changed(f"{self.mpv.media_title} — {APP_NAME}")
 
+        if self._current_source and not self._dub_starting_for_file:
+            if self.pipeline.restore_saved_state_preview(
+                self._current_source,
+                self._current_duration or self.mpv.duration or 0.0,
+                self.mpv.get_current_audio_track_index(),
+                self.mpv.time_pos,
+            ):
+                self._refresh_dub_coverage_bar()
+                self._update_preserved_caption(self.mpv.time_pos)
+
         if not self._dub_starting_for_file:
             return
         self._dub_starting_for_file = False
@@ -1217,12 +1227,10 @@ class MainWindow(QMainWindow):
             self.control_bar.set_dub_enabled(False)
             self.control_bar.dub_chip.set_state("off")
             self._using_pregenerated_opus = False
-            self._pregenerated_captions.clear()
-            self._pregen_starts.clear()
-            self.video_widget.set_caption("", "")
             self.sync.stop()
             self._pre_dub_seek_pos = None
             self._refresh_dub_coverage_bar()
+            self._update_preserved_caption(self.mpv.time_pos)
             self.video_widget.loading_overlay.hide_overlay()
             # Restore original internal audio track in mpv so user can hear the original main stream audio
             atracks = self.mpv.get_audio_tracks()
@@ -1235,8 +1243,8 @@ class MainWindow(QMainWindow):
             self.mpv.set_volume(self.cfg.player.volume)
             if was_internal_pause:
                 self.mpv.play()
-            self.video_widget.show_toast("Dubbing disabled — playing original audio", 1500)
-            self.status_bar.showMessage("Dubbing disabled — playing original audio", 3000)
+            self.video_widget.show_toast("Dubbing disabled — state & subtitles preserved", 1800)
+            self.status_bar.showMessage("Dubbing disabled — playing original audio (state preserved)", 3000)
 
     def _play_without_dub(self) -> None:
         self.cfg.dub.enabled = False
@@ -1588,11 +1596,11 @@ class MainWindow(QMainWindow):
         DiagnosticsDialog(self.mpv.mpv_version, self.cfg, self.model_manager, self.tts, self).exec()
 
     # ------------------------------------------------------------------ Event handlers
-    def _on_time_pos(self, pos: float) -> None:
-        if self._seek_scrubbing or self._seek_settle_timer.isActive():
+    def _update_preserved_caption(self, pos: float) -> None:
+        """Display existing Whisper/translated captions at `pos` when pregenerated or dubbing is paused/off."""
+        if self.sync.is_active:
             return
-        self.control_bar.set_position(pos)
-        if self._using_pregenerated_opus and self._pregenerated_captions:
+        if self._pregenerated_captions:
             dst, src = "", ""
             hi = bisect.bisect_right(self._pregen_starts, pos)
             for idx in range(hi - 1, max(-1, hi - 4), -1):
@@ -1600,12 +1608,38 @@ class MainWindow(QMainWindow):
                 if s_t <= pos <= e_t + 0.3:
                     dst = d_txt if self.cfg.dub.show_dub_captions else ""
                     src = s_txt if self.cfg.dub.show_source_captions else ""
+                    if not dst and not src and self.cfg.dub.show_dub_captions and s_txt:
+                        src = s_txt
                     break
             self.video_widget.set_caption(dst, src)
+            return
+        if self._current_source and self.pipeline.has_preserved_state_for(self._current_source):
+            seg = self.timeline.registry.get_segment_at(pos, pad=0.25)
+            if seg is not None:
+                dst = (seg.dst_text or "") if self.cfg.dub.show_dub_captions else ""
+                src = (seg.src_text or "") if self.cfg.dub.show_source_captions else ""
+                if not dst and not src and self.cfg.dub.show_dub_captions and seg.src_text:
+                    src = seg.src_text
+                self.video_widget.set_caption(dst, src)
+            else:
+                self.video_widget.set_caption("", "")
+
+    def _on_time_pos(self, pos: float) -> None:
+        if self._seek_scrubbing or self._seek_settle_timer.isActive():
+            return
+        self.control_bar.set_position(pos)
+        self._update_preserved_caption(pos)
 
     def _on_duration(self, dur: float) -> None:
         self._current_duration = dur
         self.control_bar.set_duration(dur)
+        if self._current_source and not self.sync.is_active and not self._dub_starting_for_file:
+            self.pipeline.restore_saved_state_preview(
+                self._current_source,
+                dur,
+                self.mpv.get_current_audio_track_index(),
+                self.mpv.time_pos,
+            )
         self._refresh_dub_coverage_bar()
 
     def _on_pause_changed(self, paused: bool) -> None:
@@ -1784,9 +1818,14 @@ class MainWindow(QMainWindow):
                 dur > 0.0, [(0.0, dur)] if dur > 0.0 else [], []
             )
             return
-        if self.sync.is_active:
+        if self.sync.is_active or (
+            self._current_source and self.pipeline.has_preserved_state_for(self._current_source)
+        ):
             ready_ranges, trans_ranges = self.pipeline.get_dub_progress_intervals()
-            self.control_bar.seek_bar.set_dub_coverage(True, ready_ranges, trans_ranges)
+            has_any = bool(ready_ranges or trans_ranges)
+            self.control_bar.seek_bar.set_dub_coverage(
+                self.sync.is_active or has_any, ready_ranges, trans_ranges
+            )
             return
         self.control_bar.seek_bar.set_dub_coverage(False, [], [])
 

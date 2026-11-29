@@ -213,14 +213,15 @@ class VideoWidget(QWidget):
         else:
             self.video_surface = self._create_native_surface()
 
-        # Dub caption label (85% wide dynamic cinema subtitle, 70% transparent background, minimal padding)
+        # Dub / Whisper cinema subtitle pill: ~71% dark scrim keeps text legible even over solid white video frames.
         self.caption_label = QLabel(self)
         self.caption_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.caption_label.setWordWrap(True)
         self.caption_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.caption_label.setStyleSheet(
-            "background-color: rgba(0, 0, 0, 77); color: #ffffff; "
-            "padding: 4px 10px; border-radius: 5px; font-size: 20px; font-weight: 600;"
+            "background-color: rgba(8, 10, 14, 180); color: #f8fafc; "
+            "border: 1px solid rgba(255, 255, 255, 24); "
+            "padding: 8px 12px; border-radius: 8px; font-size: 20px; font-weight: 600;"
         )
         self.caption_label.hide()
 
@@ -463,8 +464,8 @@ class VideoWidget(QWidget):
                 Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignCenter,
                 self.caption_label.text(),
             )
-            target_w = max(120, min(cap_w, rect.width() + 24))
-            target_h = max(28, rect.height() + 10)
+            target_w = max(120, min(cap_w, rect.width() + 28))
+            target_h = max(36, rect.height() + 18)
             self.caption_label.setFixedSize(target_w, target_h)
             bottom_margin = 72 if self.loading_overlay.isVisible() else 22
             self.caption_label.move((w - target_w) // 2, max(10, h - target_h - bottom_margin))

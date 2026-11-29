@@ -194,3 +194,21 @@ def extract_audio_slice(
         return np.frombuffer(stdout_data[:usable], dtype=np.float32).copy()
 
     return np.zeros(0, dtype=np.float32)
+
+
+def has_audible_signal(
+    pcm: np.ndarray,
+    min_rms: float = 0.0012,
+    min_peak: float = 0.015,
+) -> bool:
+    """Return True if float32 mono PCM contains audible energy above digital silence."""
+    if pcm.size < 400:
+        return False
+    arr = pcm if pcm.dtype == np.float32 else pcm.astype(np.float32, copy=False)
+    if not np.all(np.isfinite(arr)):
+        arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
+    peak = float(np.max(np.abs(arr)))
+    if peak < min_peak:
+        return False
+    rms = float(np.sqrt(np.mean(np.square(arr, dtype=np.float64))))
+    return rms >= min_rms or peak >= (min_peak * 2.5)

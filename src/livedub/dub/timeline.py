@@ -51,6 +51,11 @@ class DubSegment:
     clip_duration: float | None = None
     status: Literal["pending", "translated", "ready", "failed"] = "pending"
     plan: ClipPlan | None = None
+    clip_key: str | None = None
+    clip_bytes: bytes | None = None
+
+    def has_audio(self) -> bool:
+        return self.clip_path is not None or self.clip_key is not None or self.clip_bytes is not None
 
 
 class DubTimeline(QObject):
@@ -113,6 +118,23 @@ class DubTimeline(QObject):
         self.ready_until_changed.emit(self._ready_until)
         self.timeline_updated.emit()
 
+    def reposition_preserving_progress(self, position: float, covered_until: float | None = None) -> None:
+        """
+        Reposition the active timeline window to `position` while keeping ALL preserved
+        Whisper/translation/TTS segments intact (used for resume after disable/re-enable or restart).
+        """
+        pos = max(0.0, float(position))
+        with self._lock:
+            self._rebuild_index_locked()
+            self._window_start = pos
+            self._asr_until = max(pos, float(covered_until)) if covered_until is not None else pos
+            self._finished = False
+            self._forward_finished = False
+            self._recompute_ready_until_locked()
+            ru = self._ready_until
+        self.ready_until_changed.emit(ru)
+        self.timeline_updated.emit()
+
     def clear_from(self, position: float, covered_until: float | None = None) -> None:
         """
         Reposition the active timeline window to `position` (e.g. on seek/re-anchor):
@@ -125,7 +147,7 @@ class DubTimeline(QObject):
         with self._lock:
             self._segments = [
                 s for s in self._segments
-                if s.status == "ready" and s.clip_path is not None
+                if s.status == "ready" and s.has_audio()
             ]
             self._rebuild_index_locked()
             self._window_start = pos
@@ -279,7 +301,7 @@ class DubTimeline(QObject):
             idx = bisect.bisect_left(self._starts, position - 0.05)
             return [
                 s for s in self._segments[idx:]
-                if s.src_start >= position - 0.05 and s.status == "ready" and s.clip_path is not None
+                if s.src_start >= position - 0.05 and s.status == "ready" and s.has_audio()
             ]
 
     def is_inside_ready_region(self, position: float) -> bool:

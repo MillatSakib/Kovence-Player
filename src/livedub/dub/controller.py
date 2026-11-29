@@ -403,7 +403,7 @@ class SyncController(QObject):
         cur_wall = pos / spd
         all_ready = [
             s for s in self._timeline.get_from(pos - 0.1)
-            if s.status == "ready" and s.clip_path is not None and s.id not in self._played_ids
+            if s.status == "ready" and s.has_audio() and s.id not in self._played_ids
             and (self._active_seg is None or s.id != self._active_seg.id)
         ]
         cfg = self._planner_cfg()
@@ -428,7 +428,7 @@ class SyncController(QObject):
             return
         newly_ready = [
             s for s in segs
-            if s.status == "ready" and s.clip_path is not None and s.id not in self._played_ids
+            if s.status == "ready" and s.has_audio() and s.id not in self._played_ids
         ]
         if not newly_ready:
             if self._eof_pending and self._dub_player.is_idle and not self._queue and self._timeline.is_forward_finished:
@@ -437,6 +437,19 @@ class SyncController(QObject):
             return
 
         eff_pos = self._effective_media_pos()
+        if (
+            self._pending_seek_pos is None
+            and not self._mpv.is_paused
+            and not self._waiting_for_startup
+            and not self._buffering
+            and not self._holding_video
+            and not self._eof_pending
+        ):
+            # If an Error-Pool segment recovers mid-sentence well after English audio already started,
+            # avoid talking late over it right now (seeking back later will clear _played_ids and play it).
+            for s in newly_ready:
+                if s.src_start < eff_pos - 1.5 and s.src_end > eff_pos:
+                    self._played_ids.add(s.id)
         self._replan_remaining(from_pos=eff_pos)
 
         # If waiting for chunk (startup or buffering) and we now have a playable clip in queue:
@@ -525,7 +538,16 @@ class SyncController(QObject):
         if not self._active or not self._pipeline.is_degraded:
             self._retry_timer.stop()
             return
-        # Re-anchor at current playhead to retry failed segments
+        asr_t = getattr(self._pipeline, "_asr_thread", None)
+        ep = getattr(self._pipeline, "_error_pool", None)
+        pool_active = ep is not None and ep.has_active_items()
+        asr_alive = asr_t is not None and asr_t.is_alive()
+        if asr_alive or pool_active:
+            # Never wipe an active pipeline/error pool with full reanchor; nudge recovery instead
+            if ep is not None:
+                ep.on_network_healthy()
+            return
+        # Pipeline stopped while degraded -> re-anchor at current playhead
         pos = self._effective_media_pos()
         self.reanchor(self._pipeline._file_path, self._pipeline._duration, self._pipeline._audio_track)
         logger.info("Retrying dubbed segments after network degraded at %.1fs", pos)
@@ -571,14 +593,29 @@ class SyncController(QObject):
             self.eof_completed.emit()
 
     def _start_clip(self, seg: DubSegment) -> None:
-        if seg.clip_path is None or seg.plan is None:
+        if not seg.has_audio() or seg.plan is None:
             return
         self._active_seg = seg
         self._played_ids.add(seg.id)
         if seg in self._queue:
             self._queue.remove(seg)
         self._caption_hide_timer.stop()
-        self._dub_player.play(seg.id, seg.clip_path, tempo=seg.plan.tempo, volume=self._effective_dub_volume())
+        if seg.clip_bytes is not None or seg.clip_key is not None:
+            self._dub_player.play(
+                seg.id,
+                seg.clip_path,
+                tempo=seg.plan.tempo,
+                volume=self._effective_dub_volume(),
+                audio_bytes=seg.clip_bytes,
+                clip_key=seg.clip_key,
+            )
+        else:
+            self._dub_player.play(
+                seg.id,
+                seg.clip_path,
+                tempo=seg.plan.tempo,
+                volume=self._effective_dub_volume(),
+            )
 
         dst = seg.dst_text if self._cfg.dub.show_dub_captions else ""
         src = seg.src_text if self._cfg.dub.show_source_captions else ""
@@ -729,11 +766,13 @@ class SyncController(QObject):
             span is not None
             and span.status == "failed"
             and self._cfg.dub.fallback_to_original_on_failure
+            and bool((span.src_text or "").strip())
         )
         should_duck = (
             not is_failed_span
             and (not self._dub_player.is_idle or (span is not None and span.status == "ready"))
         )
+        self._duck.set_fallback_unmute(is_failed_span and self._dub_player.is_idle and not self._user_muted)
         self._duck.set_ducked(should_duck)
 
         # 5. Status detail for chip tooltip (throttle to avoid 25Hz no-op signal churn)

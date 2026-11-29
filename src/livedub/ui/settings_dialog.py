@@ -1178,14 +1178,11 @@ class SettingsDialog(QDialog):
         vol = f"{self.sld_tts_vol.value():+d}%"
         self.btn_preview.setEnabled(False)
 
-        def _work() -> Path:
-            fd, tmp_str = tempfile.mkstemp(prefix="livedub_preview_", suffix=".mp3", dir=str(self._cache.cache_dir))
-            os.close(fd)
-            out = Path(tmp_str)
-            self._tts.synthesize(text, voice, rate, pitch, vol, out)
-            return out
+        def _work() -> bytes:
+            data, _dur = self._tts.synthesize_bytes(text, voice, rate, pitch, vol)
+            return data
 
-        def _done(path: Path) -> None:
+        def _done(data: bytes) -> None:
             try:
                 from shiboken6 import isValid
                 if not isValid(self) or not isValid(self.btn_preview):
@@ -1194,7 +1191,7 @@ class SettingsDialog(QDialog):
                 pass
             try:
                 self.btn_preview.setEnabled(True)
-                self._dub_player.play(-1, path, tempo=1.0, volume=self.spn_dub_vol.value())
+                self._dub_player.play(-1, audio_bytes=data, tempo=1.0, volume=self.spn_dub_vol.value())
             except RuntimeError:
                 pass
 

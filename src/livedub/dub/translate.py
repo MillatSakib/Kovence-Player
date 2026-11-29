@@ -255,6 +255,7 @@ class AITranslatorProvider(Translator):
     MIN_CONTEXT_TOKENS = 7987
     OLLAMA_NUM_CTX = 8192
     MAX_OUTPUT_TOKENS = 4096
+    DEFAULT_REQUEST_GAP_S = 0.7
 
     def __init__(
         self,
@@ -271,6 +272,7 @@ class AITranslatorProvider(Translator):
         fallback_model: str = "",
         fallback_api_key: str = "",
         recovery_check_s: int = 45,
+        min_request_gap_s: float = DEFAULT_REQUEST_GAP_S,
     ) -> None:
         self._primary = _AIEndpoint(
             ai_provider=ai_provider,
@@ -301,6 +303,9 @@ class AITranslatorProvider(Translator):
         self._context_window_size = max(0, int(context_window_size))
         self._context_lock = threading.Lock()
         self._state_lock = threading.Lock()
+        self._rate_lock = threading.Lock()
+        self._min_request_gap_s = max(0.0, float(min_request_gap_s))
+        self._next_request_at: float = 0.0
         self._local = threading.local()
         self._context_window: deque[list[str]] = deque(maxlen=self._context_window_size)
         self._session = create_session(self._timeout_s)
@@ -511,6 +516,19 @@ class AITranslatorProvider(Translator):
         root = base_url[:-3] if lower.endswith("/v1") else base_url
         return f"{root.rstrip('/')}/api/chat"
 
+    def _reserve_ai_request_slot(self, cancel_token: CancellationToken | None) -> None:
+        """Enforce >= min_request_gap_s (default 700ms) spacing between AI request starts."""
+        gap = self._min_request_gap_s
+        if gap <= 0.0:
+            return
+        with self._rate_lock:
+            now = time.monotonic()
+            wait_s = max(0.0, self._next_request_at - now)
+            base = max(now, self._next_request_at)
+            self._next_request_at = base + gap
+        if wait_s > 0.0:
+            _sleep_or_cancel(wait_s, cancel_token)
+
     def _call_anthropic(
         self,
         sys_prompt: str,
@@ -539,6 +557,7 @@ class AITranslatorProvider(Translator):
         for attempt in range(3):
             if cancel_token is not None:
                 cancel_token.raise_if_cancelled()
+            self._reserve_ai_request_slot(cancel_token)
             resp = self._session.post(url, headers=headers, json=payload, timeout=req_timeout)
             if resp.status_code == 429 or (resp.status_code in (500, 502, 503, 504) and attempt == 0):
                 wait_s = 2.0 * (attempt + 1)
@@ -592,6 +611,7 @@ class AITranslatorProvider(Translator):
             for attempt in range(3):
                 if cancel_token is not None:
                     cancel_token.raise_if_cancelled()
+                self._reserve_ai_request_slot(cancel_token)
                 resp = self._session.post(
                     ollama_native_url, headers=headers, json=native_payload, timeout=req_timeout
                 )
@@ -620,6 +640,7 @@ class AITranslatorProvider(Translator):
         for attempt in range(3):
             if cancel_token is not None:
                 cancel_token.raise_if_cancelled()
+            self._reserve_ai_request_slot(cancel_token)
             resp = self._session.post(url, headers=headers, json=payload, timeout=req_timeout)
             if resp.status_code == 429 or (resp.status_code in (500, 502, 503, 504) and attempt == 0):
                 wait_s = 2.0 * (attempt + 1)

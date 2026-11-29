@@ -177,14 +177,25 @@ class ASREngine:
                 return ASRResult(words=[], language=language or "en", language_probability=0.0, raw_segments=[])
 
             lang_arg = None if (not language or language == "auto") else language
-            segments_iter, info = self._model.transcribe(
-                pcm,
-                language=lang_arg,
-                beam_size=max(1, int(beam_size)),
-                vad_filter=bool(vad_filter),
-                word_timestamps=True,
-                condition_on_previous_text=False,
-            )
+            transcribe_kw: dict = {
+                "language": lang_arg,
+                "beam_size": max(1, int(beam_size)),
+                "vad_filter": bool(vad_filter),
+                "word_timestamps": True,
+                "condition_on_previous_text": False,
+            }
+            if vad_filter:
+                transcribe_kw["vad_parameters"] = {
+                    "threshold": 0.32,
+                    "min_speech_duration_ms": 120,
+                    "min_silence_duration_ms": 500,
+                    "speech_pad_ms": 250,
+                }
+            try:
+                segments_iter, info = self._model.transcribe(pcm, **transcribe_kw)
+            except TypeError:
+                transcribe_kw.pop("vad_parameters", None)
+                segments_iter, info = self._model.transcribe(pcm, **transcribe_kw)
 
             det_lang = str(getattr(info, "language", language or "en") or "en")
             det_prob = float(getattr(info, "language_probability", 0.0) or 0.0)

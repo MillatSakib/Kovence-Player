@@ -18,6 +18,7 @@ class DuckController(QObject):
         self._otherwise_pct: int = 100
         self._ducked: bool = False
         self._dub_active: bool = False
+        self._fallback_unmute: bool = False
 
         self._current_factor: float = 1.0
         self._target_factor: float = 1.0
@@ -53,9 +54,18 @@ class DuckController(QObject):
         self._ducked = ducked
         self._update_target()
 
+    def set_fallback_unmute(self, enabled: bool) -> None:
+        """Temporarily play original audio at full user volume on a failed dub span."""
+        val = bool(enabled)
+        if self._fallback_unmute == val:
+            return
+        self._fallback_unmute = val
+        self._apply_current()
+
     def reset(self) -> None:
         self._ducked = False
         self._dub_active = False
+        self._fallback_unmute = False
         self._target_factor = 1.0
         self._current_factor = 1.0
         self._timer.stop()
@@ -95,10 +105,15 @@ class DuckController(QObject):
 
     def _apply_current(self) -> None:
         if self._dub_active:
+            if self._fallback_unmute:
+                self._mpv.set_mute(False)
+                self._mpv.set_volume(float(self._user_volume))
+                return
             if self._during_speech_pct == 0 and self._otherwise_pct == 0:
                 self._mpv.set_volume(0.0)
                 self._mpv.set_mute(True)
                 return
+            self._mpv.set_mute(False)
             if not self._ducked:
                 target_pct = min(self._otherwise_pct, 10) if self._during_speech_pct == 0 else self._otherwise_pct
                 self._mpv.set_volume(self._user_volume * (target_pct / 100.0))

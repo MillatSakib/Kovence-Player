@@ -25,6 +25,90 @@ _NON_SPEECH_RE = re.compile(
 _HAS_LETTER_OR_DIGIT_RE = re.compile(r"[^\W_]", re.UNICODE)
 _TRAILING_CLOSERS = "\"')]}»”’"
 
+_DANGLING_TAIL_WORDS = frozenset({
+    "a", "an", "the", "as", "of", "to", "for", "with", "and", "or", "but",
+    "in", "on", "at", "by", "from", "into", "their", "whole", "our", "your",
+    "my", "his", "her", "this", "that", "these", "those", "which", "who",
+    "whom", "whose", "is", "are", "was", "were", "be", "been", "being",
+    "have", "has", "had", "will", "would", "can", "could", "should", "may",
+    "might", "must", "shall", "very", "more", "most", "some", "any", "no",
+    "all", "both", "each", "every", "such", "than", "like", "about",
+})
+
+
+def _alpha_tokens(text: str) -> list[str]:
+    return re.findall(r"[^\W_]+", text.lower(), flags=re.UNICODE)
+
+
+def _ends_with_dangling_ellipsis(text: str) -> bool:
+    stripped = _strip_trailing_closers(text.strip())
+    if not stripped.endswith("..."):
+        return False
+    toks = _alpha_tokens(stripped[:-3])
+    return bool(toks and toks[-1] in _DANGLING_TAIL_WORDS)
+
+
+def _ends_with_digit_dot(text: str) -> bool:
+    stripped = _strip_trailing_closers(text.strip())
+    return len(stripped) >= 2 and stripped.endswith(".") and not stripped.endswith("...") and stripped[-2].isdigit()
+
+
+def _starts_continuation(text: str, *, allow_digit: bool = False) -> bool:
+    s = text.lstrip("\"'([{«“‘ ")
+    if not s:
+        return False
+    if s[0].isalpha() and s[0].islower():
+        return True
+    if allow_digit and s[0].isdigit():
+        return True
+    return False
+
+
+def _merge_split_sentences(left: Sentence, right: Sentence) -> Sentence:
+    """Merge a falsely/boundary-split left sentence into right, healing '...' or '10.'+'1'."""
+    left_txt = left.text.strip()
+    right_txt = right.text.strip()
+    digit_join = _ends_with_digit_dot(left_txt) and bool(right_txt[:1].isdigit())
+
+    merged_words = list(left.words) + list(right.words)
+    if left_txt.endswith("..."):
+        base_left = left_txt[:-3].rstrip()
+        text = f"{base_left} {right_txt}".strip() if base_left else right_txt
+        if merged_words and left.words:
+            lw = left.words[-1]
+            clean_lw = lw.text.rstrip()
+            if clean_lw.endswith("..."):
+                merged_words[len(left.words) - 1] = Word(
+                    clean_lw[:-3], lw.start, lw.end, lw.probability
+                )
+    elif digit_join:
+        text = f"{left_txt}{right_txt}"
+    elif (
+        left_txt.endswith(".")
+        and not left_txt.endswith("...")
+        and _starts_continuation(right_txt, allow_digit=False)
+    ):
+        base_left = left_txt[:-1].rstrip()
+        text = f"{base_left} {right_txt}".strip() if base_left else right_txt
+        if merged_words and left.words:
+            lw = left.words[-1]
+            clean_lw = lw.text.rstrip()
+            if clean_lw.endswith(".") and not clean_lw.endswith("..."):
+                merged_words[len(left.words) - 1] = Word(
+                    clean_lw[:-1], lw.start, lw.end, lw.probability
+                )
+    else:
+        text = _join_words(merged_words) if merged_words else f"{left_txt} {right_txt}".strip()
+
+    text = re.sub(r"\s+", " ", text).strip()
+    return Sentence(
+        text=text,
+        start=left.start,
+        end=max(left.end, right.end),
+        words=merged_words,
+        ends_with_terminator=right.ends_with_terminator,
+    )
+
 
 @dataclass
 class Word:
@@ -294,6 +378,113 @@ def _coalesce_short_fragments(
     return out
 
 
+def _coalesce_continuation_splits(
+    sentences: list[Sentence],
+    max_sentence_seconds: float,
+) -> list[Sentence]:
+    """Rejoin mid-thought '...' breaks and lowercase/decimal false splits within a window."""
+    if len(sentences) < 2:
+        return sentences
+
+    max_merged_s = max(float(max_sentence_seconds), 45.0)
+    out: list[Sentence] = [sentences[0]]
+    for nxt in sentences[1:]:
+        cur = out[-1]
+        gap = nxt.start - cur.end
+        cur_txt = cur.text.rstrip()
+        is_ellipsis_break = cur_txt.endswith("...") and (
+            _ends_with_dangling_ellipsis(cur_txt)
+            or _starts_continuation(nxt.text, allow_digit=True)
+        )
+        is_false_dot_break = (
+            cur_txt.endswith(".")
+            and not cur_txt.endswith("...")
+            and _starts_continuation(nxt.text, allow_digit=_ends_with_digit_dot(cur_txt))
+        )
+        if (
+            (is_ellipsis_break or is_false_dot_break)
+            and -0.25 <= gap <= 1.2
+            and (nxt.end - cur.start) <= max_merged_s
+        ):
+            out[-1] = _merge_split_sentences(cur, nxt)
+        else:
+            out.append(nxt)
+    return out
+
+
+def reconcile_cross_window_boundary(
+    prev_sent: Sentence,
+    cur_sents: list[Sentence],
+    max_sentence_seconds: float = 12.0,
+) -> list[Sentence]:
+    """Deduplicate boundary word echoes or stitch a sentence split across adjacent ASR windows."""
+    if not cur_sents:
+        return [prev_sent]
+
+    nxt = cur_sents[0]
+    gap = nxt.start - prev_sent.end
+    max_merged_s = max(float(max_sentence_seconds), 45.0)
+
+    # 1. Drop tiny boundary echo fragments cut mid-word across windows (e.g. 'website.' + 'site.', 'system.' + 'systems.')
+    prev_toks = _alpha_tokens(prev_sent.text)
+    nxt_toks = _alpha_tokens(nxt.text)
+    if (
+        prev_toks
+        and nxt_toks
+        and -0.25 <= gap <= 0.30
+        and len(nxt_toks) <= 2
+        and nxt.duration <= 0.75
+    ):
+        pw = prev_toks[-1]
+        nw = nxt_toks[0]
+        is_echo = (
+            pw == nw
+            or (
+                len(nw) >= 3
+                and len(pw) >= 3
+                and (pw.endswith(nw) or nw.startswith(pw) or pw.startswith(nw))
+            )
+        )
+        if is_echo:
+            expanded = Sentence(
+                text=prev_sent.text,
+                start=prev_sent.start,
+                end=max(prev_sent.end, nxt.end),
+                words=list(prev_sent.words),
+                ends_with_terminator=prev_sent.ends_with_terminator,
+            )
+            return [expanded, *cur_sents[1:]]
+
+    # 2. Stitch dangling '...', lowercase continuation, decimal split ('10.' + '1'), or tiny starter
+    cur_txt = prev_sent.text.rstrip()
+    is_ellipsis_split = cur_txt.endswith("...") and (
+        _ends_with_dangling_ellipsis(cur_txt)
+        or _starts_continuation(nxt.text, allow_digit=True)
+    )
+    is_false_dot_split = (
+        cur_txt.endswith(".")
+        and not cur_txt.endswith("...")
+        and _starts_continuation(nxt.text, allow_digit=_ends_with_digit_dot(cur_txt))
+    )
+    prev_words_cnt = len(prev_sent.words) if prev_sent.words else len(prev_sent.text.split())
+    is_tiny_starter = (
+        prev_sent.ends_with_terminator
+        and nxt.ends_with_terminator
+        and not nxt.text.strip().endswith("?")
+        and prev_words_cnt <= 2
+        and prev_sent.duration <= 1.2
+        and gap <= 0.45
+    )
+    if (
+        (is_ellipsis_split or is_false_dot_split or is_tiny_starter)
+        and -0.25 <= gap <= 1.2
+        and (nxt.end - prev_sent.start) <= max_merged_s
+    ):
+        return [_merge_split_sentences(prev_sent, nxt), *cur_sents[1:]]
+
+    return [prev_sent, *cur_sents]
+
+
 def group_into_sentences(
     words: list[Word],
     max_sentence_seconds: float = 12.0,
@@ -333,7 +524,8 @@ def group_into_sentences(
             )
         )
 
-    return _coalesce_short_fragments(raw_sentences, max_sentence_seconds)
+    co_cont = _coalesce_continuation_splits(raw_sentences, max_sentence_seconds)
+    return _coalesce_short_fragments(co_cont, max_sentence_seconds)
 
 
 def compute_window_commit(
@@ -342,6 +534,8 @@ def compute_window_commit(
     end_t: float,
     duration: float,
     allow_incomplete: bool = False,
+    *,
+    boundary_guard_s: float = 0.0,
 ) -> tuple[list[Sentence], float, bool]:
     """
     Commit only complete full-stop sentences (dari / terminator) for a window.
@@ -349,6 +543,10 @@ def compute_window_commit(
     When `allow_incomplete` is False (strict default) and no sentence ends with a
     terminator before `duration`, returns `([], start_t, False)` so the caller extends
     the audio window until the sentence finishes cleanly.
+
+    When `boundary_guard_s > 0` and multiple terminated sentences exist in a non-last
+    window, avoids committing a trailing sentence ending right against the raw audio
+    slice edge `end_t` so the next window hears it with full lookahead context.
 
     Returns `(committed_sentences, next_start, is_last_window)`.
     """
@@ -361,7 +559,27 @@ def compute_window_commit(
 
     terminated = [s for s in sents if s.ends_with_terminator]
     if terminated:
+        # Never end a non-last commit on a clearly dangling grammatical ellipsis ('as a...', 'their whole...')
+        if (
+            not allow_incomplete
+            and len(terminated) == len(sents)
+            and _ends_with_dangling_ellipsis(terminated[-1].text)
+        ):
+            if len(terminated) >= 2 and terminated[-2].end > start_t + 1.0:
+                terminated = terminated[:-1]
+            else:
+                return [], start_t, False
+
         last_term_idx = sents.index(terminated[-1])
+        if (
+            boundary_guard_s > 0.0
+            and len(terminated) >= 2
+            and terminated[-1].end > (end_t - boundary_guard_s)
+            and terminated[-2].end > (start_t + 1.0)
+        ):
+            terminated = terminated[:-1]
+            last_term_idx = sents.index(terminated[-1])
+
         commit = sents[: last_term_idx + 1]
         next_start = commit[-1].end
         has_unterminated_after = last_term_idx + 1 < len(sents)

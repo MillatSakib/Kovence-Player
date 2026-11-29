@@ -1377,7 +1377,153 @@ def test_asr_engine_streams_first_complete_sentence_early():
     assert len(result_box[0].raw_segments) == 2
 
 
-def test_pipeline_async_startup_split_and_parallel_translations(tmp_path, monkeypatch):
+def test_ordered_sliding_window_blocks_shift_on_middle_or_last_and_commits_chronologically():
+    from concurrent.futures import ThreadPoolExecutor
+    from livedub.dub.pipeline import _OrderedSlidingWindow
+
+    gate0 = threading.Event()
+    gate3 = threading.Event()
+    fast_done = threading.Event()
+    lock = threading.Lock()
+    started: list[int] = []
+    committed: list[int] = []
+    active = 0
+    max_in_flight = 0
+    done_workers: set[int] = set()
+
+    def _worker(idx: int) -> int:
+        nonlocal active, max_in_flight
+        with lock:
+            started.append(idx)
+            active += 1
+            max_in_flight = max(max_in_flight, active)
+        try:
+            if idx == 0:
+                assert gate0.wait(timeout=3.0)
+            elif idx == 3:
+                assert gate3.wait(timeout=3.0)
+            else:
+                time.sleep(0.01)
+            return idx * 10
+        finally:
+            with lock:
+                active -= 1
+                done_workers.add(idx)
+                if {1, 2}.issubset(done_workers):
+                    fast_done.set()
+
+    def _commit(seq: int, idx: int, val: int) -> None:
+        assert seq == idx
+        assert val == idx * 10
+        committed.append(idx)
+
+    ex = ThreadPoolExecutor(max_workers=4, thread_name_prefix="TestWin")
+    try:
+        win: _OrderedSlidingWindow[int, int] = _OrderedSlidingWindow(
+            ex,
+            window_size=3,
+            worker_fn=_worker,
+            commit_fn=_commit,
+            is_stale_fn=lambda: False,
+        )
+        # Feeder runs on a thread so blocking on window slot 3 doesn't block our assertions
+        feeder_done = threading.Event()
+
+        def _feed():
+            for i in range(6):
+                assert win.submit(i) is True
+            win.drain()
+            feeder_done.set()
+
+        t = threading.Thread(target=_feed, daemon=True)
+        t.start()
+
+        # Middle (1) and last (2) of window [0, 1, 2] complete before head (0)
+        assert fast_done.wait(timeout=3.0)
+        wait_until = time.monotonic() + 2.0
+        while time.monotonic() < wait_until:
+            with lock:
+                if len(started) >= 3:
+                    break
+            time.sleep(0.01)
+        time.sleep(0.04)
+        with lock:
+            # Must NOT shift window (3 hasn't started) and must NOT commit 1 or 2 yet
+            assert sorted(started) == [0, 1, 2]
+            assert committed == []
+
+        # Releasing head (0) commits 0 -> 1 -> 2 chronologically & shifts window right to [3, 4, 5]
+        gate0.set()
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            with lock:
+                if len(committed) >= 3 and {4, 5}.issubset(done_workers):
+                    break
+            time.sleep(0.01)
+        assert committed == [0, 1, 2]
+        with lock:
+            assert sorted(started) == [0, 1, 2, 3, 4, 5]
+
+        gate3.set()
+        assert feeder_done.wait(timeout=3.0)
+        assert committed == [0, 1, 2, 3, 4, 5]
+        assert max_in_flight == 3
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
+
+
+def test_ai_translator_enforces_700ms_request_gap_across_parallel_calls():
+    prov = AITranslatorProvider(
+        ai_provider="openai",
+        base_url="https://api.example/v1",
+        model="gpt-4o-mini",
+        api_key="test-key",
+    )
+    assert prov._min_request_gap_s == 0.7
+
+    req_lock = threading.Lock()
+    req_times: list[float] = []
+    active = 0
+    max_concurrent = 0
+
+    def _slow_post(url, headers=None, json=None, timeout=None):
+        nonlocal active, max_concurrent
+        with req_lock:
+            req_times.append(time.monotonic())
+            active += 1
+            max_concurrent = max(max_concurrent, active)
+        try:
+            time.sleep(1.1)
+            return _make_openai_resp(["অনুবাদ।"])
+        finally:
+            with req_lock:
+                active -= 1
+
+    outs: list[list[str]] = [[], [], []]
+
+    def _run(i: int) -> None:
+        outs[i] = prov.translate([f"Sentence {i}."], "en", "bn")
+
+    t0 = time.monotonic()
+    with patch.object(prov._session, "post", side_effect=_slow_post):
+        threads = [threading.Thread(target=_run, args=(i,)) for i in range(3)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(timeout=6.0)
+    total = time.monotonic() - t0
+
+    assert outs == [["অনুবাদ।"], ["অনুবাদ।"], ["অনুবাদ।"]]
+    req_times.sort()
+    assert len(req_times) == 3
+    assert (req_times[1] - req_times[0]) >= 0.65
+    assert (req_times[2] - req_times[1]) >= 0.65
+    # Concurrently overlapped (~1.4s stagger + 1.1s HTTP ~= 2.5s << sequential 3*1.1s+1.4s=4.7s)
+    assert max_concurrent >= 2
+    assert total < 3.4
+
+
+def test_pipeline_three_slot_sliding_window_parallel_and_chronological_commit(tmp_path, monkeypatch):
     import numpy as np
     from PySide6.QtCore import QCoreApplication, Qt
     from livedub.dub import pipeline as pipe_mod
@@ -1396,15 +1542,41 @@ def test_pipeline_async_startup_split_and_parallel_translations(tmp_path, monkey
     cache = CacheManager(tmp_path / "cache")
     timeline = DubTimeline()
 
-    class _FakeEdgeTTS:
+    tts_lock = threading.Lock()
+    tts_active = 0
+    max_concurrent_tts = 0
+    synth_finish_order: list[str] = []
+    two_finished = threading.Event()
+    five_started_before_two_finished = [False]
+
+    class _WindowedEdgeTTS:
         def synthesize_cached(self, _c, txt, *_a, **_kw):
-            clip = tmp_path / f"clip_{abs(hash(txt))}.mp3"
-            clip.write_bytes(b"mp3")
-            return clip, 1.8
+            nonlocal tts_active, max_concurrent_tts
+            with tts_lock:
+                tts_active += 1
+                max_concurrent_tts = max(max_concurrent_tts, tts_active)
+                if txt == "Five runs।" and not two_finished.is_set():
+                    five_started_before_two_finished[0] = True
+            try:
+                if txt == "Two runs।":
+                    # Make window head slower than middle/last items [Three, Four]
+                    time.sleep(0.12)
+                else:
+                    time.sleep(0.015)
+                clip = tmp_path / f"clip_{abs(hash(txt))}.mp3"
+                clip.write_bytes(b"mp3")
+                with tts_lock:
+                    synth_finish_order.append(txt)
+                    if txt == "Two runs।":
+                        two_finished.set()
+                return clip, 1.8
+            finally:
+                with tts_lock:
+                    tts_active -= 1
 
     class _FakeAutoTTS:
         def __init__(self):
-            self.edge = _FakeEdgeTTS()
+            self.edge = _WindowedEdgeTTS()
             self._mithi = type("M", (), {"is_available": staticmethod(lambda _l: False)})()
             self.last_engine_used = "edge"
 
@@ -1412,31 +1584,31 @@ def test_pipeline_async_startup_split_and_parallel_translations(tmp_path, monkey
             return self.edge.synthesize_cached(c, txt)
 
     startup_fired = threading.Event()
-    in_flight_lock = threading.Lock()
-    active_cnt = 0
-    max_concurrent = 0
+    trans_lock = threading.Lock()
+    trans_active = 0
+    max_concurrent_trans = 0
     seen_batches: list[list[str]] = []
 
-    class _ParallelTranslator:
+    class _WindowedTranslator:
         name = "mock"
         provider_name = "mock"
 
         def translate(self, texts, _src, _dst, **_kw):
-            nonlocal active_cnt, max_concurrent
-            seen_batches.append(list(texts))
-            if texts == ["One."] or texts == ["One is ready."]:
-                return [t.rstrip(".") + "।" for t in texts]
-            # Wait for startup_ready on remaining batches to prove S0 doesn't wait behind them
-            assert startup_fired.wait(timeout=3.0)
-            with in_flight_lock:
-                active_cnt += 1
-                max_concurrent = max(max_concurrent, active_cnt)
+            nonlocal trans_active, max_concurrent_trans
+            with trans_lock:
+                seen_batches.append(list(texts))
+            if texts != ["One is ready."]:
+                # Proves first chunk triggers startup_ready even while later chunks translate
+                assert startup_fired.wait(timeout=3.0)
+            with trans_lock:
+                trans_active += 1
+                max_concurrent_trans = max(max_concurrent_trans, trans_active)
             try:
-                time.sleep(0.08)
+                time.sleep(0.06 if texts != ["One is ready."] else 0.01)
                 return [t.rstrip(".") + "।" for t in texts]
             finally:
-                with in_flight_lock:
-                    active_cnt -= 1
+                with trans_lock:
+                    trans_active -= 1
 
     class _FakeASR:
         is_loaded = True
@@ -1459,11 +1631,20 @@ def test_pipeline_async_startup_split_and_parallel_translations(tmp_path, monkey
                 ]
             return ASRResult(words=words, language="en", language_probability=0.99, raw_segments=[])
 
+    committed_tts_order: list[str] = []
+
+    def _on_segs_ready(segs):
+        for s in segs:
+            if s.status == "ready" and s.dst_text:
+                committed_tts_order.append(s.dst_text)
+
+    timeline.segments_ready.connect(_on_segs_ready, Qt.ConnectionType.DirectConnection)
+
     monkeypatch.setattr(pipe_mod, "extract_audio_slice", lambda *_a, **_kw: np.zeros(3200, dtype=np.float32))
     monkeypatch.setattr(ASREngine, "instance", classmethod(lambda cls: _FakeASR()))
-    monkeypatch.setattr(pipe_mod, "build_translator", lambda *_a, **_kw: _ParallelTranslator())
+    monkeypatch.setattr(pipe_mod, "build_translator", lambda *_a, **_kw: _WindowedTranslator())
 
-    pipe = DubPipeline(cfg, cache, _FakeEdgeTTS(), timeline, tmp_path / "models")  # type: ignore[arg-type]
+    pipe = DubPipeline(cfg, cache, _WindowedEdgeTTS(), timeline, tmp_path / "models")  # type: ignore[arg-type]
     pipe._auto_tts = _FakeAutoTTS()  # type: ignore[assignment]
     pipe.startup_ready.connect(lambda _g: startup_fired.set(), Qt.ConnectionType.DirectConnection)
     vid = tmp_path / "video.mp4"
@@ -1476,11 +1657,1070 @@ def test_pipeline_async_startup_split_and_parallel_translations(tmp_path, monkey
         pipe._duration = 20.0
         pipe._asr_worker(1, tok, 0.0)
         assert startup_fired.is_set()
-        assert seen_batches[0] == ["One is ready."]
-        assert max_concurrent >= 2
+        assert set(tuple(b) for b in seen_batches) == {
+            ("One is ready.",),
+            ("Two runs.", "Three runs.", "Four runs."),
+            ("Five runs.", "Six runs."),
+        }
+        assert committed_tts_order == [
+            "One is ready।",
+            "Two runs।",
+            "Three runs।",
+            "Four runs।",
+            "Five runs।",
+            "Six runs।",
+        ]
+        # Even though Three/Four finished before Two, Two stayed head until done; Five waited for shift
+        assert five_started_before_two_finished[0] is False
+        assert synth_finish_order.index("Three runs।") < synth_finish_order.index("Two runs।")
+        assert 2 <= max_concurrent_trans <= 3
+        assert max_concurrent_tts == 3
     finally:
         pipe.shutdown()
         cache.close()
+
+
+def test_pipeline_retries_audible_vad_empty_and_excludes_failed_speech_from_green(tmp_path, monkeypatch):
+    import numpy as np
+    from PySide6.QtCore import QCoreApplication
+    from livedub.dub import pipeline as pipe_mod
+    from livedub.dub.asr import ASRResult, ASREngine
+    from livedub.dub.sentences import Word
+    from livedub.dub.timeline import DubSegment
+    from livedub.utils.cancel import CancellationToken
+
+    _ = QCoreApplication.instance() or QCoreApplication([])
+    cfg = AppConfig()
+    cfg.dub.source_language = "en"
+    cfg.dub.target_language = "bn"
+    cfg.asr.vad_filter = True
+    cfg.dub.startup_window_seconds = 14
+    cfg.dub.continuous_processing = True
+
+    cache = CacheManager(tmp_path / "cache")
+    timeline = DubTimeline()
+
+    class _EdgeTTS:
+        def synthesize_cached(self, _c, txt, *_a, **_kw):
+            clip = tmp_path / f"vad_{abs(hash(txt))}.mp3"
+            clip.write_bytes(b"mp3")
+            return clip, 1.5
+
+    class _AutoTTS:
+        def __init__(self):
+            self.edge = _EdgeTTS()
+            self._mithi = type("M", (), {"is_available": staticmethod(lambda _l: False)})()
+            self.last_engine_used = "edge"
+
+        def synthesize_cached(self, c, txt, *a, **_kw):
+            return self.edge.synthesize_cached(c, txt)
+
+    class _Translator:
+        name = "mock"
+        provider_name = "mock"
+
+        def translate(self, texts, _src, _dst, **_kw):
+            return [t.rstrip(".") + "।" for t in texts]
+
+    asr_calls: list[tuple[float, bool]] = []
+
+    class _VadDropASR:
+        is_loaded = True
+
+        def ensure_loaded(self, *a, **kw):
+            pass
+
+        def transcribe(self, _pcm, time_offset=0.0, vad_filter=True, **_kw):
+            asr_calls.append((float(time_offset), bool(vad_filter)))
+            if vad_filter:
+                return ASRResult(words=[], language="en", language_probability=0.0, raw_segments=[])
+            return ASRResult(
+                words=[Word("Spoken", 0.5, 1.0), Word("English", 1.1, 1.5), Word("lecture.", 1.6, 3.0)],
+                language="en",
+                language_probability=0.99,
+                raw_segments=[],
+            )
+
+    monkeypatch.setattr(pipe_mod, "extract_audio_slice", lambda *_a, **_kw: np.full(3200, 0.05, dtype=np.float32))
+    monkeypatch.setattr(ASREngine, "instance", classmethod(lambda cls: _VadDropASR()))
+    monkeypatch.setattr(pipe_mod, "build_translator", lambda *_a, **_kw: _Translator())
+
+    pipe = DubPipeline(cfg, cache, _EdgeTTS(), timeline, tmp_path / "models")  # type: ignore[arg-type]
+    pipe._auto_tts = _AutoTTS()  # type: ignore[assignment]
+    vid = tmp_path / "lecture.mp4"
+    vid.write_bytes(b"00")
+    try:
+        tok = CancellationToken(1)
+        pipe._generation = 1
+        pipe._cancel_token = tok
+        pipe._file_path = str(vid)
+        pipe._duration = 10.0
+        pipe._asr_worker(1, tok, 0.0)
+
+        assert asr_calls == [(0.0, True), (0.0, False)]
+        ready = [s for s in timeline.get_all() if s.status == "ready"]
+        assert len(ready) == 1
+        assert ready[0].dst_text == "Spoken English lecture।"
+
+        # Inject a failed real-speech segment and a [Music] tag to verify SeekBar green exclusion
+        timeline.add_segments([
+            DubSegment(id=99, src_start=5.0, src_end=8.0, src_text="Missed line.", status="failed"),
+            DubSegment(id=100, src_start=8.2, src_end=9.0, src_text="[Music]", status="failed"),
+        ])
+        ready_ranges, _trans_ranges = pipe.get_dub_progress_intervals()
+        assert any(a <= 1.0 and b >= 4.5 for a, b in ready_ranges)
+        assert all(not (a <= 5.5 <= b) and not (a <= 7.5 <= b) for a, b in ready_ranges)
+        assert any(a <= 8.5 <= b for a, b in ready_ranges)
+    finally:
+        pipe.shutdown()
+        cache.close()
+
+
+def test_edge_tts_respects_custom_max_attempts_without_double_retry(tmp_path, monkeypatch):
+    import sys
+    import types
+    import pytest
+    from livedub.dub.tts import EdgeTTSProvider
+    from livedub.utils.cancel import CancellationToken
+
+    attempts = {"n": 0}
+
+    class _FailCommunicate:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def save(self, _path):
+            attempts["n"] += 1
+            raise RuntimeError("ws 503")
+
+    monkeypatch.setitem(sys.modules, "edge_tts", types.SimpleNamespace(Communicate=_FailCommunicate))
+    provider = EdgeTTSProvider(concurrency=1)
+    try:
+        out = tmp_path / "fail.mp3"
+        with pytest.raises(RuntimeError, match="ws 503"):
+            provider.synthesize(
+                "হ্যালো বিশ্ব",
+                "bn-BD-NabanitaNeural",
+                "+0%",
+                "+0Hz",
+                "+0%",
+                out,
+                cancel_token=CancellationToken(1),
+                max_attempts=3,
+                attempt_timeout_s=5.0,
+            )
+        assert attempts["n"] == 3
+    finally:
+        provider.shutdown()
+
+    # Pipeline with engine='edge' must NOT invoke AutoTTS.edge.synthesize_cached a second time
+    cfg = AppConfig()
+    cfg.tts.engine = "edge"
+    cache = CacheManager(tmp_path / "cache2")
+    timeline = DubTimeline()
+    pipe = DubPipeline(cfg, cache, EdgeTTSProvider(concurrency=1), timeline, tmp_path / "models")
+    auto_calls: list[dict] = []
+    edge_fb_calls = {"n": 0}
+
+    def _fail_auto(*_a, **kw):
+        auto_calls.append(dict(kw))
+        raise RuntimeError("edge failed 3x")
+
+    def _fail_edge_again(*_a, **_kw):
+        edge_fb_calls["n"] += 1
+        raise RuntimeError("should not duplicate")
+
+    monkeypatch.setattr(pipe._auto_tts, "synthesize_cached", _fail_auto)
+    monkeypatch.setattr(pipe._auto_tts.edge, "synthesize_cached", _fail_edge_again)
+    try:
+        seg = DubSegment(id=1, src_start=0.0, src_end=2.0, src_text="Hi", dst_text="হাই", status="translated")
+        outcome = pipe._prepare_segment_tts(seg, 2.0, 0, CancellationToken(0))
+        assert outcome.had_failure is True
+        assert outcome.new_status == "failed"
+        assert len(auto_calls) == 1
+        assert auto_calls[0].get("max_attempts") == 3
+        assert edge_fb_calls["n"] == 0
+    finally:
+        pipe.shutdown()
+        pipe._auto_tts.edge.shutdown()
+        cache.close()
+
+
+def test_pipeline_error_pool_defers_failing_head_and_recovers_in_playhead_priority_round_robin(tmp_path, monkeypatch):
+    import numpy as np
+    from PySide6.QtCore import QCoreApplication, Qt
+    from livedub.dub import pipeline as pipe_mod
+    from livedub.dub.asr import ASRResult, ASREngine
+    from livedub.dub.pipeline import _TTSErrorPool
+    from livedub.dub.sentences import Word
+    from livedub.utils.cancel import CancellationToken
+
+    _ = QCoreApplication.instance() or QCoreApplication([])
+    cfg = AppConfig()
+    cfg.dub.source_language = "en"
+    cfg.dub.target_language = "bn"
+    cfg.dub.startup_window_seconds = 14
+    cfg.dub.buffer_seconds = 20
+    cfg.dub.continuous_processing = True
+
+    cache = CacheManager(tmp_path / "cache")
+    timeline = DubTimeline()
+
+    # 1. Verify _TTSErrorPool selection prioritizes playhead-urgent item, then true round-robin
+    p_unit = DubPipeline(cfg, cache, MagicMock(), timeline, tmp_path / "models")  # type: ignore[arg-type]
+    try:
+        pool = _TTSErrorPool(p_unit, 1, CancellationToken(1))
+        with pool._cv:
+            s_far_a = DubSegment(id=10, src_start=200.0, src_end=203.0, src_text="A", dst_text="এ")
+            s_far_b = DubSegment(id=11, src_start=220.0, src_end=223.0, src_text="B", dst_text="বি")
+            s_far_c = DubSegment(id=12, src_start=240.0, src_end=243.0, src_text="C", dst_text="সি")
+            s_urgent = DubSegment(id=13, src_start=35.0, src_end=38.0, src_text="U", dst_text="ইউ")
+            for idx_i, seg_i in enumerate((s_far_a, s_far_b, s_far_c, s_urgent)):
+                pool._items[seg_i.id] = pipe_mod._DeferredTTSItem(seg=seg_i, target_dur_s=3.0, seq_order=idx_i)
+            pool._next_seq = 4
+
+            p_unit._playhead = 30.0
+            picked, _w = pool._pick_next_locked(100.0)
+            assert picked is not None and picked.seg.id == 13
+
+            # Non-urgent pool items rotate strictly A -> B -> C -> A in round-robin
+            pool._items.pop(13)
+            p_unit._playhead = 0.0
+            order_r0 = []
+            for _ in range(3):
+                it, _ = pool._pick_next_locked(100.0)
+                assert it is not None
+                order_r0.append(it.seg.id)
+                it.attempts += 1
+            assert order_r0 == [10, 11, 12]
+            it_wrap, _ = pool._pick_next_locked(100.0)
+            assert it_wrap is not None and it_wrap.seg.id == 10
+    finally:
+        p_unit.shutdown()
+
+    # 2. End-to-end pipeline: head segment fails in main window -> deferred to Error Pool,
+    #    window shifts immediately so later clips become ready, then Error Pool heals head cleanly!
+    allow_s0 = threading.Event()
+
+    class _HeadFailThenRecoverEdge:
+        def synthesize_cached(self, _c, txt, *_a, **_kw):
+            if txt == "Head line।" and not allow_s0.is_set():
+                raise RuntimeError("transient edge drop")
+            clip = tmp_path / f"pool_{abs(hash(txt))}.mp3"
+            clip.write_bytes(b"mp3")
+            return clip, 1.5
+
+    class _AutoTTS:
+        def __init__(self):
+            self.edge = _HeadFailThenRecoverEdge()
+            self._mithi = type("M", (), {"is_available": staticmethod(lambda _l: False)})()
+            self.last_engine_used = "edge"
+
+        def synthesize_cached(self, c, txt, *a, **kw):
+            return self.edge.synthesize_cached(c, txt, **kw)
+
+    class _Translator:
+        name = "mock"
+        provider_name = "mock"
+
+        def translate(self, texts, _src, _dst, **_kw):
+            return [t.rstrip(".") + "।" for t in texts]
+
+    class _FakeASR:
+        is_loaded = True
+
+        def ensure_loaded(self, *a, **kw):
+            pass
+
+        def transcribe(self, _pcm, time_offset=0.0, **_kw):
+            if time_offset < 1.0:
+                words = [
+                    Word("Head", 0.5, 1.0), Word("line.", 1.1, 3.0),
+                    Word("Two", 3.5, 4.0), Word("ok.", 4.1, 6.0),
+                    Word("Three", 6.5, 7.0), Word("ok.", 7.1, 9.0),
+                    Word("Four", 9.5, 10.0), Word("ok.", 10.1, 12.0),
+                ]
+            else:
+                words = []
+            return ASRResult(words=words, language="en", language_probability=0.99, raw_segments=[])
+
+    startup_fired = threading.Event()
+    monkeypatch.setattr(pipe_mod, "extract_audio_slice", lambda *_a, **_kw: np.full(3200, 0.05, dtype=np.float32))
+    monkeypatch.setattr(ASREngine, "instance", classmethod(lambda cls: _FakeASR()))
+    monkeypatch.setattr(pipe_mod, "build_translator", lambda *_a, **_kw: _Translator())
+
+    pipe = DubPipeline(cfg, cache, _HeadFailThenRecoverEdge(), timeline, tmp_path / "models2")  # type: ignore[arg-type]
+    pipe._auto_tts = _AutoTTS()  # type: ignore[assignment]
+    pipe.startup_ready.connect(lambda _g: startup_fired.set(), Qt.ConnectionType.DirectConnection)
+    vid = tmp_path / "pool_vid.mp4"
+    vid.write_bytes(b"00")
+    try:
+        tok = CancellationToken(1)
+        pipe._generation = 1
+        pipe._cancel_token = tok
+        pipe._file_path = str(vid)
+        pipe._duration = 14.0
+        pipe._playhead = 0.0
+
+        # Run ASR worker synchronously; S0 fails main window & enters Error Pool, S1..S3 succeed right away
+        pipe._asr_worker(1, tok, 0.0)
+        assert startup_fired.is_set()
+        segs = sorted(timeline.get_all(), key=lambda s: s.src_start)
+        assert [s.dst_text for s in segs] == ["Head line।", "Two ok।", "Three ok।", "Four ok।"]
+        assert segs[1].status == "ready"
+        assert segs[2].status == "ready"
+        assert segs[3].status == "ready"
+
+        # Now let S0 succeed in the background Error Pool & verify full green continuity heals
+        allow_s0.set()
+        ep = pipe._error_pool
+        if ep is not None:
+            ep.on_network_healthy()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if segs[0].status == "ready":
+                break
+            time.sleep(0.03)
+        assert segs[0].status == "ready"
+        ready_ranges, _ = pipe.get_dub_progress_intervals()
+        assert len(ready_ranges) == 1
+        assert ready_ranges[0][0] <= 0.1 and ready_ranges[0][1] >= 13.8
+    finally:
+        pipe.shutdown()
+        cache.close()
+
+
+def test_pipeline_preserves_continuous_coverage_across_startup_split_and_chunk_boundaries(tmp_path, monkeypatch):
+    import numpy as np
+    from livedub.dub import pipeline as pipe_mod
+    from livedub.dub.asr import ASRResult, ASREngine
+    from livedub.dub.sentences import Sentence, Word
+    from livedub.utils.cancel import CancellationToken
+
+    cfg = AppConfig()
+    cfg.dub.source_language = "en"
+    cfg.dub.target_language = "bn"
+    cfg.dub.startup_window_seconds = 16
+    cfg.dub.buffer_seconds = 20
+    cfg.dub.continuous_processing = True
+
+    cache = CacheManager(tmp_path / "cache")
+    timeline = DubTimeline()
+
+    class _EdgeTTS:
+        def synthesize_cached(self, _c, txt, *_a, **_kw):
+            clip = tmp_path / f"gap_{abs(hash(txt))}.mp3"
+            clip.write_bytes(b"mp3")
+            return clip, 1.2
+
+    class _AutoTTS:
+        def __init__(self):
+            self.edge = _EdgeTTS()
+            self._mithi = type("M", (), {"is_available": staticmethod(lambda _l: False)})()
+            self.last_engine_used = "edge"
+
+        def synthesize_cached(self, c, txt, *a, **kw):
+            return self.edge.synthesize_cached(c, txt, **kw)
+
+    class _Translator:
+        name = "mock"
+        provider_name = "mock"
+
+        def translate(self, texts, _src, _dst, **_kw):
+            return [t.rstrip(".") + "।" for t in texts]
+
+    class _StreamingFakeASR(ASREngine):
+        def __init__(self):
+            pass
+
+        @property
+        def is_loaded(self) -> bool:
+            return True
+
+        def ensure_loaded(self, *a, **kw):
+            pass
+
+        def transcribe(self, _pcm, time_offset=0.0, on_first_sentences=None, **_kw):
+            if on_first_sentences is not None:
+                # Stream S0 early before >1.8s pause to S1
+                on_first_sentences([Sentence("S0.", 0.5, 2.0, [Word("S0.", 0.5, 2.0)], True)])
+            words = [
+                Word("S0.", 0.5, 2.0),
+                # 1.8s natural silence pause (2.0..3.8s)
+                Word("S1.", 3.8, 5.0),
+                Word("S2.", 5.1, 6.2),
+                Word("S3.", 6.3, 7.5),
+                Word("S4.", 7.6, 8.8),
+                Word("S5.", 8.9, 10.2),
+                # 1.8s natural silence pause across chunk_size=5 boundary (10.2..12.0s)
+                Word("S6.", 12.0, 14.0),
+            ]
+            return ASRResult(words=words, language="en", language_probability=0.99, raw_segments=[])
+
+    monkeypatch.setattr(pipe_mod, "extract_audio_slice", lambda *_a, **_kw: np.full(3200, 0.05, dtype=np.float32))
+    monkeypatch.setattr(ASREngine, "instance", classmethod(lambda cls: _StreamingFakeASR()))
+    monkeypatch.setattr(pipe_mod, "build_translator", lambda *_a, **_kw: _Translator())
+
+    pipe = DubPipeline(cfg, cache, _EdgeTTS(), timeline, tmp_path / "models")  # type: ignore[arg-type]
+    pipe._auto_tts = _AutoTTS()  # type: ignore[assignment]
+    vid = tmp_path / "gaps.mp4"
+    vid.write_bytes(b"00")
+    try:
+        tok = CancellationToken(1)
+        pipe._generation = 1
+        pipe._cancel_token = tok
+        pipe._file_path = str(vid)
+        pipe._duration = 15.0
+        pipe._asr_worker(1, tok, 0.0)
+
+        ready_ranges, _ = pipe.get_dub_progress_intervals()
+        assert ready_ranges == [(0.0, 15.0)]
+    finally:
+        pipe.shutdown()
+        cache.close()
+
+
+def test_edge_tts_word_boundary_clause_split_and_sibling_voice_recovery(tmp_path, monkeypatch):
+    import sys
+    import types
+    from livedub.dub import tts as tts_mod
+    from livedub.dub.pipeline import DubPipeline, _TTSErrorPool
+    from livedub.dub.tts import EdgeTTSProvider, fallback_sibling_edge_voice
+    from livedub.utils.cancel import CancellationToken
+
+    class _NoAudioReceived(Exception):
+        pass
+
+    seen_calls: list[tuple[str, str, str | None]] = []
+
+    class _ClauseCommunicate:
+        def __init__(self, *, text, voice, rate="+0%", pitch="+0Hz", volume="+0%", boundary=None):
+            seen_calls.append((text, voice, boundary))
+            self._text = text
+
+        async def save(self, out_file: str):
+            # Reject long multi-clause text on bn-BD, succeed on individual clauses cleanly!
+            if len(self._text) > 95:
+                raise _NoAudioReceived("No audio was received. Please verify that your parameters are correct.")
+            Path(out_file).write_bytes(b"mp3-clause")
+
+    monkeypatch.setitem(sys.modules, "edge_tts", types.SimpleNamespace(Communicate=_ClauseCommunicate))
+    monkeypatch.setattr(tts_mod, "find_ffmpeg", lambda: "/usr/bin/ffmpeg")
+    monkeypatch.setattr(tts_mod, "measure_mp3_duration", lambda _p: 1.5)
+    monkeypatch.setattr(tts_mod, "_trim_mp3_silence", lambda _p: None)
+    monkeypatch.setattr(
+        tts_mod,
+        "_concat_mp3_parts",
+        lambda _ff, parts, out_p: out_p.write_bytes(b"joined-" + str(len(parts)).encode()),
+    )
+
+    provider = EdgeTTSProvider(concurrency=1)
+    try:
+        long_bn = (
+            "যখনই ডেটা সায়েন্টিস্ট রেপোতে পরিবর্তন করে, "
+            "সি আই ফাইলটি এক্সিকিউট হয়, "
+            "এটা ট্রেনিং প্রক্রিয়া চালায়, "
+            "আর মডেলের নতুন ভার্সন আর্টিফ্যাক্ট লোকেশনে আপলোড হয়।"
+        )
+        out = tmp_path / "clause_ok.mp3"
+        dur = provider.synthesize(
+            long_bn,
+            "bn-BD-PradeepNeural",
+            "+0%",
+            "+0Hz",
+            "+0%",
+            out,
+            cancel_token=CancellationToken(1),
+            max_attempts=3,
+            attempt_timeout_s=5.0,
+        )
+        assert dur == 1.5
+        assert out.read_bytes().startswith(b"joined-")
+        assert all(b == "WordBoundary" for _, _, b in seen_calls)
+        assert len(seen_calls) >= 4
+    finally:
+        provider.shutdown()
+
+    assert fallback_sibling_edge_voice("bn-BD-PradeepNeural") == "bn-IN-BashkarNeural"
+    assert fallback_sibling_edge_voice("bn-BD-NabanitaNeural") == "bn-IN-TanishaaNeural"
+
+    cfg = AppConfig()
+    cfg.tts.engine = "edge"
+    cfg.tts.voice = "bn-BD-PradeepNeural"
+    cache = CacheManager(tmp_path / "cache")
+    timeline = DubTimeline()
+    pipe = DubPipeline(cfg, cache, EdgeTTSProvider(concurrency=1), timeline, tmp_path / "models")
+    try:
+        pool = _TTSErrorPool(pipe, 1, CancellationToken(1))
+        seg = DubSegment(id=1, src_start=0.0, src_end=3.0, src_text="Hi.", dst_text="হাই।")
+        pipe._mithi_available = lambda: False  # type: ignore[method-assign]
+        s0 = pool._strategy_for_attempt(seg, 0)
+        s1 = pool._strategy_for_attempt(seg, 1)
+        assert s0.get("override_rate") == "+0%"
+        assert s1.get("override_voice") == "bn-IN-BashkarNeural"
+    finally:
+        pipe.shutdown()
+        pipe._auto_tts.edge.shutdown()
+        cache.close()
+
+
+def test_pipeline_stitches_cross_window_splits_and_drops_boundary_echoes(tmp_path, monkeypatch):
+    import numpy as np
+    from livedub.dub import pipeline as pipe_mod
+    from livedub.dub.asr import ASRResult, ASREngine
+    from livedub.dub.sentences import Word
+    from livedub.utils.cancel import CancellationToken
+
+    cfg = AppConfig()
+    cfg.dub.source_language = "en"
+    cfg.dub.target_language = "bn"
+    cfg.dub.startup_window_seconds = 10
+    cfg.dub.buffer_seconds = 14
+    cfg.dub.continuous_processing = True
+
+    cache = CacheManager(tmp_path / "cache")
+    timeline = DubTimeline()
+    sent_texts: list[str] = []
+
+    class _EdgeTTS:
+        def synthesize_cached(self, _c, txt, *_a, **_kw):
+            clip = tmp_path / f"st_{abs(hash(txt))}.mp3"
+            clip.write_bytes(b"mp3")
+            return clip, 1.2
+
+    class _AutoTTS:
+        def __init__(self):
+            self.edge = _EdgeTTS()
+            self._mithi = type("M", (), {"is_available": staticmethod(lambda _l: False)})()
+            self.last_engine_used = "edge"
+
+        def synthesize_cached(self, c, txt, *a, **kw):
+            return self.edge.synthesize_cached(c, txt, **kw)
+
+    class _Translator:
+        name = "mock"
+        provider_name = "mock"
+
+        def translate(self, texts, _src, _dst, **_kw):
+            sent_texts.extend(texts)
+            return [t + " [bn]" for t in texts]
+
+    class _BoundaryASR:
+        is_loaded = True
+
+        def ensure_loaded(self, *a, **kw):
+            pass
+
+        def transcribe(self, _pcm, time_offset=0.0, **_kw):
+            # Realistic Whisper windows return words strictly >= time_offset
+            if time_offset < 1.0:
+                words = [Word("Intro.", 0.5, 4.0)]
+            elif time_offset < 5.0:
+                # Single long sentence ending at 17.5s near cut 18.0s -> commits [Open website.] at 17.5
+                words = [
+                    Word("Open", 4.5, 8.0),
+                    Word("the", 8.1, 10.0),
+                    Word("website.", 10.1, 17.5),
+                ]
+            elif time_offset < 18.5:
+                # Next window [17.5..31.5] sees trailing echoed 'site.' at 17.5..17.75, then 'Middle!',
+                # then 'Now see.' held as tail because it ends with '.'
+                words = [
+                    Word("site.", 17.5, 17.75),
+                    Word("Middle!", 18.5, 22.0),
+                    Word("Now", 22.5, 23.0),
+                    Word("see.", 23.1, 24.0),
+                ]
+            else:
+                words = [
+                    Word("what", 24.0, 24.5),
+                    Word("happens", 24.6, 26.0),
+                    Word("next.", 26.1, 28.0),
+                ]
+            return ASRResult(words=words, language="en", language_probability=0.99, raw_segments=[])
+
+    monkeypatch.setattr(pipe_mod, "extract_audio_slice", lambda *_a, **_kw: np.full(3200, 0.05, dtype=np.float32))
+    monkeypatch.setattr(ASREngine, "instance", classmethod(lambda cls: _BoundaryASR()))
+    monkeypatch.setattr(pipe_mod, "build_translator", lambda *_a, **_kw: _Translator())
+
+    pipe = DubPipeline(cfg, cache, _EdgeTTS(), timeline, tmp_path / "models")  # type: ignore[arg-type]
+    pipe._auto_tts = _AutoTTS()  # type: ignore[assignment]
+    vid = tmp_path / "stitch.mp4"
+    vid.write_bytes(b"00")
+    try:
+        tok = CancellationToken(1)
+        pipe._generation = 1
+        pipe._cancel_token = tok
+        pipe._file_path = str(vid)
+        pipe._duration = 32.0
+        pipe._asr_worker(1, tok, 0.0)
+
+        assert "site." not in sent_texts
+        assert "Now see what happens next." in sent_texts
+        assert "Open the website." in sent_texts
+        ready_ranges, _ = pipe.get_dub_progress_intervals()
+        assert len(ready_ranges) == 1
+        assert ready_ranges[0][0] <= 0.1 and ready_ranges[0][1] >= 28.0
+    finally:
+        pipe.shutdown()
+        cache.close()
+
+
+def test_split_tts_sentences_splits_dari_question_bang_preserving_decimals():
+    from livedub.dub.tts import _split_tts_sentences
+
+    multi = "এটি ০.৮৬ ভার্সন। তুমি কি প্রস্তুত? দারুণ কাজ!"
+    parts = _split_tts_sentences(multi)
+    assert parts == [
+        "এটি ০.৮৬ ভার্সন।",
+        "তুমি কি প্রস্তুত?",
+        "দারুণ কাজ!",
+    ]
+    assert _split_tts_sentences("একটি মাত্র বাক্য।") == []
+
+
+def test_edge_tts_sentence_split_after_timeout_and_inner_clause_fallback(tmp_path, monkeypatch):
+    import sys
+    import types
+    from livedub.dub import tts as tts_mod
+    from livedub.dub.tts import EdgeTTSProvider
+    from livedub.utils.cancel import CancellationToken
+
+    class _NoAudioReceived(Exception):
+        pass
+
+    calls: list[tuple[str, str, str | None]] = []
+
+    class _SentenceAndClauseCommunicate:
+        def __init__(self, *, text, voice, rate="+0%", pitch="+0Hz", volume="+0%", boundary=None):
+            calls.append((text, voice, boundary))
+            self._text = text
+
+        async def save(self, out_file: str):
+            if len(self._text) > 160:
+                raise TimeoutError("edge read timed out")
+            if len(self._text) > 115:
+                raise _NoAudioReceived("No audio was received.")
+            Path(out_file).write_bytes(b"mp3-ok")
+
+    monkeypatch.setitem(sys.modules, "edge_tts", types.SimpleNamespace(Communicate=_SentenceAndClauseCommunicate))
+    monkeypatch.setattr(tts_mod, "find_ffmpeg", lambda: "/usr/bin/ffmpeg")
+    monkeypatch.setattr(tts_mod, "measure_mp3_duration", lambda _p: 4.2)
+    monkeypatch.setattr(tts_mod, "_trim_mp3_silence", lambda _p, min_valid_s=0.10: None)
+    concat_pauses: list[tuple[int, float]] = []
+
+    def _fake_concat(_ff, parts, out_p, *, inter_pause_s=0.10):
+        concat_pauses.append((len(parts), inter_pause_s))
+        out_p.write_bytes(b"joined-sent-" + str(len(parts)).encode())
+
+    monkeypatch.setattr(tts_mod, "_concat_mp3_parts", _fake_concat)
+
+    provider = EdgeTTSProvider(concurrency=1)
+    try:
+        multi_bn = (
+            "প্রথম বাক্যে আমরা ফাইল তৈরি করি। "
+            "দ্বিতীয় বাক্যে আমরা কী দেখব? "
+            "তৃতীয় বাক্যে ডেটা সেভ করা হয়। "
+            "চতুর্থ বাক্যে ফলাফল যাচাই করি।"
+        )
+        out_a = tmp_path / "multi_sent.mp3"
+        dur_a = provider.synthesize(
+            multi_bn,
+            "bn-BD-PradeepNeural",
+            "+0%",
+            "+0Hz",
+            "+0%",
+            out_a,
+            cancel_token=CancellationToken(1),
+            max_attempts=3,
+            attempt_timeout_s=5.0,
+        )
+        assert dur_a == 4.2
+        assert out_a.read_bytes() == b"joined-sent-4"
+        assert concat_pauses[-1] == (4, 0.10)
+        assert all(v == "bn-BD-PradeepNeural" and b == "WordBoundary" for _, v, b in calls)
+
+        calls.clear()
+        mixed_bn = (
+            "ছোট বাক্য শুরু। "
+            "এখন একটি অনেক বড় বাক্য যেখানে প্রথম অংশে কোড লিখি, "
+            "দ্বিতীয় অংশে গিট কমিট করি, "
+            "আর তৃতীয় অংশে রিমোট সার্ভারে পুশ করি।"
+        )
+        out_b = tmp_path / "mixed_sent_clause.mp3"
+        dur_b = provider.synthesize(
+            mixed_bn,
+            "bn-BD-PradeepNeural",
+            "+0%",
+            "+0Hz",
+            "+0%",
+            out_b,
+            cancel_token=CancellationToken(1),
+            max_attempts=3,
+            attempt_timeout_s=5.0,
+        )
+        assert dur_b == 4.2
+        assert concat_pauses[-1][0] >= 4
+        assert concat_pauses[-1][1] == 0.10
+    finally:
+        provider.shutdown()
+
+
+def test_mithi_provider_chunks_long_text_over_320_chars(tmp_path, monkeypatch):
+    import importlib.util
+    import numpy as np
+    from livedub.dub import tts as tts_mod
+    from livedub.dub.tts import MithiProvider
+
+    models_root = tmp_path / "models"
+    model_dir = models_root / "mithi-v1-flash"
+    (model_dir / "mithi_tts").mkdir(parents=True)
+    (model_dir / "inference.py").write_text("# stub\n")
+    (model_dir / "mithi_tts" / "__init__.py").write_text("# stub\n")
+
+    synth_calls: list[str] = []
+
+    class _FakeModel:
+        def synthesize(self, text, lang="bn", voice="charvi"):
+            synth_calls.append(text)
+            return np.zeros(8000, dtype=np.float32)
+
+    monkeypatch.setattr(tts_mod, "find_ffmpeg", lambda: "/usr/bin/ffmpeg")
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: object() if name == "torch" else None)
+    monkeypatch.setattr(MithiProvider, "patch_model_dir", staticmethod(lambda _d: None))
+    monkeypatch.setattr(tts_mod, "_trim_mp3_silence", lambda _p, min_valid_s=0.10: None)
+    monkeypatch.setattr(tts_mod, "measure_mp3_duration", lambda _p: 9.5)
+
+    concat_sizes: list[int] = []
+
+    def _fake_concat(_ff, parts, out_p, *, inter_pause_s=0.10):
+        assert inter_pause_s == 0.10
+        concat_sizes.append(len(parts))
+        out_p.write_bytes(b"mithi-joined")
+
+    monkeypatch.setattr(tts_mod, "_concat_mp3_parts", _fake_concat)
+
+    class _FakeProc:
+        returncode = 0
+
+        def communicate(self, input=None, timeout=None):
+            return b"", b""
+
+    def _fake_popen(cmd, **_kw):
+        Path(cmd[-1]).write_bytes(b"part-mp3")
+        return _FakeProc()
+
+    monkeypatch.setattr(tts_mod.subprocess, "Popen", _fake_popen)
+
+    prov = MithiProvider(models_root)
+    monkeypatch.setattr(prov, "_ensure_loaded", lambda: _FakeModel())
+
+    long_mithi_text = (
+        "প্রথম বাক্যে আমরা পুরো ডেটা পাইপলাইন শুরু করি এবং সব কনফিগারেশন বিস্তারিতভাবে পরীক্ষা করি। "
+        "দ্বিতীয় বাক্যে আমরা প্রতিটি ধাপে ফলাফল সংরক্ষণ করি যাতে কোনো জরুরি তথ্য কখনোই হারিয়ে না যায়। "
+        "তৃতীয় বাক্যে কি আমরা নিরাপদে ক্লাউড স্টোরেজের সাথে ডেটা সিঙ্ক করতে পারি? "
+        "চতুর্থ বাক্যে অবশ্যই প্রতিটি পরিবর্তনের সঠিক রেকর্ড রাখা আমাদের পুরো টিমের জন্য খুবই জরুরি!"
+    )
+    assert len(long_mithi_text) > 320
+    out_mp3 = tmp_path / "mithi_long.mp3"
+    dur = prov.synthesize(long_mithi_text, "bn", "charvi", out_mp3)
+    assert dur == 9.5
+    assert len(synth_calls) == 4
+    assert concat_sizes == [4]
+
+
+def test_fit_mp3_to_target_duration_and_errpool_fallback_order(tmp_path, monkeypatch):
+    from livedub.dub import tts as tts_mod
+    from livedub.dub.cache import CacheManager
+    from livedub.dub.pipeline import DubPipeline, _TTSErrorPool
+    from livedub.dub.timeline import DubSegment, DubTimeline
+    from livedub.dub.tts import EdgeTTSProvider, maybe_fit_cached_tts_clip
+    from livedub.config import AppConfig
+    from livedub.utils.cancel import CancellationToken
+
+    cache = CacheManager(tmp_path / "cache")
+    clip = cache.tts_clip_path("k_fit")
+    clip.write_bytes(b"raw-long")
+    cache.put_tts_clip("k_fit", clip, 20.0)
+
+    monkeypatch.setattr(tts_mod, "find_ffmpeg", lambda: "/usr/bin/ffmpeg")
+    fit_cmds: list[list[str]] = []
+
+    def _fake_run(cmd, **_kw):
+        fit_cmds.append(list(cmd))
+        Path(cmd[-1]).write_bytes(b"fitted")
+        return type("Res", (), {"returncode": 0, "stderr": b""})()
+
+    monkeypatch.setattr(tts_mod.subprocess, "run", _fake_run)
+    monkeypatch.setattr(tts_mod, "measure_mp3_duration", lambda p: 10.2 if p.name.endswith(".fit.mp3") else 20.0)
+
+    untouched = maybe_fit_cached_tts_clip(cache, "k_fit", clip, 13.0, target_duration_s=10.0, max_audio_speed=1.40)
+    assert untouched == 13.0
+    assert fit_cmds == []
+
+    fitted = maybe_fit_cached_tts_clip(cache, "k_fit", clip, 20.0, target_duration_s=10.0, max_audio_speed=1.40)
+    assert fitted == 10.2
+    assert len(fit_cmds) == 1
+    assert any("atempo=1.650" in a for a in fit_cmds[0])
+    assert cache.get_tts_clip("k_fit")[1] == 10.2
+
+    cfg = AppConfig()
+    cfg.tts.engine = "edge"
+    cfg.tts.voice = "bn-BD-PradeepNeural"
+    timeline = DubTimeline()
+    pipe = DubPipeline(cfg, cache, EdgeTTSProvider(concurrency=1), timeline, tmp_path / "models")
+    seen_synth_kwargs: list[dict[str, object]] = []
+    try:
+        pool = _TTSErrorPool(pipe, 1, CancellationToken(1))
+        seg = DubSegment(id=57, src_start=0.0, src_end=10.0, src_text="Long text.", dst_text="দীর্ঘ টেক্সট।")
+        pipe._mithi_available = lambda: True  # type: ignore[method-assign]
+        s0 = pool._strategy_for_attempt(seg, 0)
+        s1 = pool._strategy_for_attempt(seg, 1)
+        s2 = pool._strategy_for_attempt(seg, 2)
+        assert s0.get("override_rate") == "+0%"
+        assert s1.get("override_voice") == "bn-IN-BashkarNeural"
+        assert s2.get("override_engine") == "mithi"
+
+        def _spy_synth_cached(_c, _txt, *_a, **kw):
+            seen_synth_kwargs.append(dict(kw))
+            p = tmp_path / "spy.mp3"
+            p.write_bytes(b"mp3")
+            return p, 9.0
+
+        monkeypatch.setattr(pipe._auto_tts, "synthesize_cached", _spy_synth_cached)
+        pipe._prepare_segment_tts(seg, 10.0, 0, CancellationToken(1), **s1)  # type: ignore[arg-type]
+        assert seen_synth_kwargs[-1]["target_duration_s"] == 10.0
+        assert seen_synth_kwargs[-1]["adaptive_rate"] is False
+    finally:
+        pipe.shutdown()
+        pipe._auto_tts.edge.shutdown()
+        cache.close()
+
+
+def test_dubbing_single_container_file_zero_temp_files(tmp_path, monkeypatch):
+    import sys
+    import types
+    import subprocess
+    import numpy as np
+    from livedub.dub import pipeline as pipe_mod
+    from livedub.dub import tts as tts_mod
+    from livedub.dub.asr import ASRResult, ASREngine
+    from livedub.dub.audio_extract import find_ffmpeg
+    from livedub.dub.sentences import Word
+    from livedub.dub.tts import EdgeTTSProvider
+    from livedub.utils.cancel import CancellationToken
+
+    ff = find_ffmpeg()
+    assert ff
+    sample_mp3 = subprocess.run(
+        [
+            ff, "-nostdin", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=0.6",
+            "-f", "mp3", "-b:a", "48k", "pipe:1",
+        ],
+        capture_output=True,
+        check=True,
+    ).stdout
+
+    class _StreamOnlyCommunicate:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def stream(self):
+            yield {"type": "audio", "data": sample_mp3[: len(sample_mp3) // 2]}
+            yield {"type": "audio", "data": sample_mp3[len(sample_mp3) // 2 :]}
+
+    monkeypatch.setitem(sys.modules, "edge_tts", types.SimpleNamespace(Communicate=_StreamOnlyCommunicate))
+
+    class _SimpleASR:
+        is_loaded = True
+
+        def ensure_loaded(self, *a, **kw):
+            pass
+
+        def transcribe(self, _pcm, time_offset=0.0, **_kw):
+            words = [Word("Hello.", time_offset + 0.5, time_offset + 3.0)]
+            return ASRResult(words=words, language="en", language_probability=0.99, raw_segments=[])
+
+    class _SimpleTranslator:
+        name = "mock"
+        provider_name = "mock"
+
+        def translate(self, texts, _src, _dst, **_kw):
+            return ["হ্যালো।" for _ in texts]
+
+    monkeypatch.setattr(pipe_mod, "extract_audio_slice", lambda *_a, **_kw: np.full(3200, 0.05, dtype=np.float32))
+    monkeypatch.setattr(ASREngine, "instance", classmethod(lambda cls: _SimpleASR()))
+    monkeypatch.setattr(pipe_mod, "build_translator", lambda *_a, **_kw: _SimpleTranslator())
+
+    cache_dir = tmp_path / "single_cache"
+    cache = CacheManager(cache_dir)
+    cfg = AppConfig()
+    cfg.dub.source_language = "en"
+    cfg.dub.target_language = "bn"
+    cfg.dub.startup_window_seconds = 10
+    cfg.dub.buffer_seconds = 10
+    cfg.dub.continuous_processing = True
+
+    vid_dir = tmp_path / "vid"
+    vid_dir.mkdir()
+    vid = vid_dir / "lecture.mp4"
+    vid.write_bytes(b"video-stub")
+
+    timeline = DubTimeline()
+    edge_tts = EdgeTTSProvider(concurrency=1)
+    pipe = DubPipeline(cfg, cache, edge_tts, timeline, tmp_path / "models")
+    try:
+        pipe._state_owner_key = pipe._compute_owner_key("fp_single", 0)
+        pipe._file_fingerprint = "fp_single"
+        pipe._file_path = str(vid)
+        pipe._duration = 10.0
+        tok = CancellationToken(1)
+        pipe._generation = 1
+        pipe._cancel_token = tok
+        pipe._asr_worker(1, tok, 0.0)
+
+        segs = timeline.registry.get_all_ready()
+        assert len(segs) == 1
+        assert segs[0].clip_path is None
+        assert segs[0].clip_key is not None
+        stored = cache.get_tts_bytes(segs[0].clip_key)
+        assert stored is not None and stored[0] and stored[1] > 0.25
+
+        # Inside cache_dir ONLY ONE SINGLE FILE (livedub_cache.db) must exist — NO tts_clips/, NO -wal/-shm!
+        entries = list(cache_dir.rglob("*"))
+        assert entries == [cache_dir / "livedub_cache.db"]
+    finally:
+        pipe.shutdown()
+        edge_tts.shutdown()
+        cache.close()
+
+
+def test_pipeline_preserves_state_subtitles_and_resumes_after_stop_and_reopen(tmp_path, monkeypatch):
+    import numpy as np
+    from livedub.dub import pipeline as pipe_mod
+    from livedub.dub.asr import ASRResult, ASREngine
+    from livedub.dub.sentences import Word
+    from livedub.dub.tts import EdgeTTSProvider
+    from livedub.utils.cancel import CancellationToken
+
+    cache_dir = tmp_path / "resume_cache"
+    vid = tmp_path / "lesson_resume.mp4"
+    vid.write_bytes(b"0" * 4096)
+
+    cfg = AppConfig()
+    cfg.dub.source_language = "en"
+    cfg.dub.target_language = "bn"
+    cfg.dub.startup_window_seconds = 10
+    cfg.dub.buffer_seconds = 10
+    cfg.dub.continuous_processing = True
+
+    class _MockAutoTTS:
+        def __init__(self):
+            self.edge = EdgeTTSProvider(concurrency=1)
+            self._mithi = type("M", (), {"is_available": staticmethod(lambda _l: False)})()
+            self.last_engine_used = "edge"
+
+        def synthesize_cached(self, c, txt, *a, **kw):
+            p = c.tts_clip_path(f"r_{abs(hash(txt))}")
+            p.write_bytes(b"mp3")
+            return p, 2.0
+
+    class _MockTranslator:
+        name = "mock"
+        provider_name = "mock"
+
+        def translate(self, texts, _src, _dst, **_kw):
+            return [f"{t} [bn]" for t in texts]
+
+    asr_offsets: list[float] = []
+
+    class _SegmentedASR:
+        is_loaded = True
+
+        def ensure_loaded(self, *a, **kw):
+            pass
+
+        def transcribe(self, _pcm, time_offset=0.0, **_kw):
+            asr_offsets.append(round(time_offset, 2))
+            if time_offset < 5.0:
+                words = [Word("First.", 1.0, 5.0), Word("Second.", 6.0, 9.5)]
+            elif time_offset < 18.0:
+                words = [Word("Third.", 11.0, 15.0), Word("Fourth.", 16.0, 19.5)]
+            else:
+                words = [Word("Fifth.", 21.0, 26.0)]
+            return ASRResult(words=words, language="en", language_probability=0.99, raw_segments=[])
+
+    monkeypatch.setattr(pipe_mod, "extract_audio_slice", lambda *_a, **_kw: np.full(3200, 0.05, dtype=np.float32))
+    monkeypatch.setattr(ASREngine, "instance", classmethod(lambda cls: _SegmentedASR()))
+    monkeypatch.setattr(pipe_mod, "build_translator", lambda *_a, **_kw: _MockTranslator())
+
+    # Session 1: Populate first part [0..10s] ready + [10..15s] Whisper-only pending on a 35s video, then stop()
+    cache1 = CacheManager(cache_dir)
+    tl1 = DubTimeline()
+    mock_auto1 = _MockAutoTTS()
+    pipe1 = DubPipeline(cfg, cache1, mock_auto1.edge, tl1, tmp_path / "models")
+    pipe1._auto_tts = mock_auto1  # type: ignore[assignment]
+    try:
+        from PySide6.QtCore import Qt
+
+        fp = pipe_mod.compute_file_fingerprint(str(vid))
+        pipe1._state_owner_key = pipe1._compute_owner_key(fp, 0)
+        pipe1._file_fingerprint = fp
+        pipe1._file_path = str(vid)
+        pipe1._duration = 35.0
+        s1 = DubSegment(id=tl1.allocate_id(), src_start=1.0, src_end=5.0, src_text="First.", dst_text="প্রথম।", status="ready", clip_path=tmp_path / "f1.mp3", clip_duration=2.0)
+        (tmp_path / "f1.mp3").write_bytes(b"mp3-1")
+        s2 = DubSegment(id=tl1.allocate_id(), src_start=6.0, src_end=9.5, src_text="Second.", dst_text="দ্বিতীয়।", status="ready", clip_path=tmp_path / "f2.mp3", clip_duration=2.0)
+        (tmp_path / "f2.mp3").write_bytes(b"mp3-2")
+        s3 = DubSegment(id=tl1.allocate_id(), src_start=11.0, src_end=15.0, src_text="Third.", dst_text=None, status="pending")
+        tl1.add_segments([s1, s2, s3])
+        pipe1._asr_coverage.add_interval(0.0, 16.0)
+        pipe1._coverage.add_interval(0.0, 10.0)
+        pipe1.stop()
+
+        # State & Whisper subtitles remain intact after stop()!
+        assert pipe1.has_preserved_state_for(str(vid)) is True
+        assert [s.src_text for s in tl1.get_all()] == ["First.", "Second.", "Third."]
+
+        # Simulate software close right after disable (without completing 16..35s) -> partial state in single DB!
+    finally:
+        pipe1.shutdown()
+        mock_auto1.edge.shutdown()
+        cache1.close()
+
+    # Session 2 (Reopen software): partial state restores from livedub_cache.db, translates Third., and resumes Whisper AFTER 16s!
+    cache2 = CacheManager(cache_dir)
+    tl2 = DubTimeline()
+    mock_auto2 = _MockAutoTTS()
+    pipe2 = DubPipeline(cfg, cache2, mock_auto2.edge, tl2, tmp_path / "models")
+    pipe2._auto_tts = mock_auto2  # type: ignore[assignment]
+    try:
+        from PySide6.QtCore import Qt
+
+        asr_offsets.clear()
+        startup_hits: list[int] = []
+        pipe2.startup_ready.connect(startup_hits.append, Qt.ConnectionType.DirectConnection)
+        pipe2.start(str(vid), 35.0, start_pos=3.0, audio_track=0)
+        pipe2._asr_thread.join(timeout=6.0)  # type: ignore[union-attr]
+
+        assert startup_hits
+        assert all(off >= 15.5 for off in asr_offsets)
+        all_txt2 = [s.src_text for s in tl2.registry.get_all()]
+        assert "First." in all_txt2 and "Third." in all_txt2 and "Fifth." in all_txt2
+        assert any(s.src_text == "Third." and s.dst_text == "Third. [bn]" and s.status == "ready" for s in tl2.registry.get_all())
+
+        # Toggle Disable -> Re-enable in same session skips Whisper completely now that 0..35s is complete!
+        pipe2.stop()
+        assert pipe2.has_preserved_state_for(str(vid)) is True
+        asr_offsets.clear()
+        pipe2.start(str(vid), 35.0, start_pos=5.0, audio_track=0)
+        pipe2._asr_thread.join(timeout=6.0)  # type: ignore[union-attr]
+        assert asr_offsets == []
+    finally:
+        pipe2.shutdown()
+        mock_auto2.edge.shutdown()
+        cache2.close()
 
 
 

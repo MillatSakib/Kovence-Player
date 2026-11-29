@@ -130,6 +130,8 @@ class MpvBackend(QObject):
             "vd_lavc_threads": 0,
             "demuxer_max_bytes": "64MiB",
             "demuxer_max_back_bytes": "32MiB",
+            "sub_border_style": "background-box",
+            "sub_back_color": "0.03/0.04/0.06/0.71",
         }
         try:
             instance = mpv.MPV(**perf_kwargs, **base_kwargs)

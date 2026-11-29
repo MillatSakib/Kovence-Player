@@ -39,6 +39,29 @@ def merge_intervals(
     return merged
 
 
+def subtract_intervals(
+    base: Iterable[tuple[float, float]],
+    blocked: Iterable[tuple[float, float]],
+) -> list[tuple[float, float]]:
+    """Subtract `blocked` intervals from `base`, returning remaining clean (start, end) spans."""
+    blocks = merge_intervals(blocked, tolerance=0.05)
+    out = [(max(0.0, float(s)), max(0.0, float(e))) for s, e in base if float(e) > max(0.0, float(s))]
+    if not blocks or not out:
+        return out
+    for bs, be in blocks:
+        nxt: list[tuple[float, float]] = []
+        for s, e in out:
+            if be <= s or bs >= e:
+                nxt.append((s, e))
+            else:
+                if bs > s + 0.05:
+                    nxt.append((s, bs))
+                if be < e - 0.05:
+                    nxt.append((be, e))
+        out = nxt
+    return out
+
+
 class CoverageLedger:
     """
     Thread-safe Disjoint Interval Ledger.

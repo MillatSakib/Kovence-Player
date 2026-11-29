@@ -19,6 +19,7 @@ class _FakeMpv(QObject):
         self.paused_calls = 0
         self.played_calls = 0
         self.muted = False
+        self.volume = 100.0
 
     def pause(self) -> None:
         self.is_paused = True
@@ -35,7 +36,7 @@ class _FakeMpv(QObject):
         self.muted = m
 
     def set_volume(self, v: float) -> None:
-        pass
+        self.volume = float(v)
 
 
 class _FakeDubPlayer(QObject):
@@ -838,6 +839,153 @@ def test_timeline_backfill_does_not_collapse_forward_ready_until(tmp_path: Path)
     timeline.add_segments([s_backfill])
     assert timeline.ready_until == 713.0
     assert timeline.barrier_position() == float("inf")
+
+
+def test_failed_speech_span_temporarily_unmutes_original_audio(tmp_path: Path):
+    """During a failed non-empty speech span, SyncController requests fallback unmute and DuckController unmutes even at 0%/0%."""
+    from livedub.player.ducking import DuckController
+
+    _ = QCoreApplication.instance() or QCoreApplication([])
+    cfg = AppConfig()
+    cfg.dub.enabled = True
+
+    mpv = _FakeMpv()
+    mpv.time_pos = 12.0
+    dub_player = _FakeDubPlayer()
+    dub_player.is_idle = True
+    duck = MagicMock()
+    timeline = DubTimeline()
+    timeline.reset(window_start=0.0)
+    timeline.mark_asr_window_done(50.0, is_last=True)
+    timeline.add_segments([
+        DubSegment(id=1, src_start=10.0, src_end=15.0, src_text="Actual lecture line.", status="failed"),
+        DubSegment(id=2, src_start=18.0, src_end=21.0, src_text="   ", status="failed"),
+    ])
+
+    pipeline = MagicMock()
+    pipeline.generation = 1
+    pipeline.is_degraded = False
+    pipeline._duration = 60.0
+    pipeline.network_degraded = MagicMock()
+    pipeline.startup_ready = MagicMock()
+    pipeline.error_occurred = MagicMock()
+
+    ctrl = SyncController(cfg, mpv, dub_player, duck, timeline, pipeline)
+    ctrl._active = True
+    ctrl._waiting_for_startup = False
+    ctrl._on_tick()
+    duck.set_fallback_unmute.assert_called_with(True)
+
+    # Empty/whitespace failed span or outside span clears fallback unmute
+    mpv.time_pos = 19.0
+    ctrl._on_tick()
+    duck.set_fallback_unmute.assert_called_with(False)
+
+    # End-to-end SyncController + real DuckController: unmutes during failed speech even at 0%/0%
+    cfg_duck = AppConfig()
+    cfg_duck.dub.enabled = True
+    cfg_duck.dub.original_volume_during_speech = 0
+    cfg_duck.dub.original_volume_otherwise = 0
+    mpv_duck = _FakeMpv()
+    dub_duck = _FakeDubPlayer()
+    dub_duck.is_idle = True
+    dc = DuckController(mpv_duck)
+    tl_duck = DubTimeline()
+    tl_duck.reset(window_start=0.0)
+    tl_duck.mark_asr_window_done(50.0, is_last=True)
+    tl_duck.add_segments([
+        DubSegment(id=1, src_start=10.0, src_end=15.0, src_text="Actual lecture line.", status="failed"),
+        DubSegment(id=2, src_start=18.0, src_end=21.0, src_text="   ", status="failed"),
+    ])
+    ctrl_duck = SyncController(cfg_duck, mpv_duck, dub_duck, dc, tl_duck, pipeline)
+    ctrl_duck.start_for_media("dummy.mp4", 60.0, 0.0, 1)
+    assert mpv_duck.muted is True
+
+    ctrl_duck._waiting_for_startup = False
+    ctrl_duck._pending_seek_pos = None
+    mpv_duck.is_paused = False
+    mpv_duck.time_pos = 12.0
+    ctrl_duck._on_tick()
+    assert mpv_duck.muted is False
+    assert mpv_duck.volume > 0
+
+    mpv_duck.time_pos = 19.0
+    ctrl_duck._on_tick()
+    assert mpv_duck.muted is True
+
+
+def test_degraded_retry_nudges_active_error_pool_and_skips_mid_sentence_late_recovery(tmp_path: Path):
+    """_on_degraded_retry must not wipe live pipeline/error-pool, and late Error-Pool arrivals don't double-talk."""
+    _ = QCoreApplication.instance() or QCoreApplication([])
+    cfg = AppConfig()
+    cfg.dub.enabled = True
+
+    mpv = _FakeMpv()
+    dub_player = _FakeDubPlayer()
+    dub_player.is_idle = True
+    duck = MagicMock()
+    timeline = DubTimeline()
+    timeline.reset(window_start=0.0)
+    timeline.mark_asr_window_done(60.0, is_last=True)
+
+    err_pool = MagicMock()
+    err_pool.has_active_items.return_value = True
+    pipeline = MagicMock()
+    pipeline.generation = 1
+    pipeline.is_degraded = True
+    pipeline._duration = 60.0
+    pipeline._file_path = "lesson.mp4"
+    pipeline._audio_track = 0
+    pipeline._asr_thread = MagicMock()
+    pipeline._asr_thread.is_alive.return_value = True
+    pipeline._error_pool = err_pool
+    pipeline.network_degraded = MagicMock()
+    pipeline.startup_ready = MagicMock()
+    pipeline.error_occurred = MagicMock()
+
+    ctrl = SyncController(cfg, mpv, dub_player, duck, timeline, pipeline)
+    ctrl._active = True
+    ctrl._waiting_for_startup = False
+    ctrl.reanchor = MagicMock()
+
+    # Active pipeline + error pool -> nudges pool instead of wiping generation via reanchor()
+    ctrl._on_degraded_retry()
+    err_pool.on_network_healthy.assert_called_once()
+    ctrl.reanchor.assert_not_called()
+
+    # Stopped pipeline + empty error pool -> triggers fallback reanchor cleanly
+    pipeline._asr_thread.is_alive.return_value = False
+    err_pool.has_active_items.return_value = False
+    ctrl._on_degraded_retry()
+    ctrl.reanchor.assert_called_once()
+
+    # Late mid-sentence Error-Pool recovery while playhead is already 3s into [10..15] is skipped from current pass
+    clip = tmp_path / "late.mp3"
+    clip.write_bytes(b"mp3")
+    late_seg = DubSegment(
+        id=42,
+        src_start=10.0,
+        src_end=15.0,
+        src_text="Already heard in English.",
+        dst_text="ইংরেজিতে শোনা হয়েছে।",
+        clip_path=clip,
+        clip_duration=2.0,
+        status="ready",
+    )
+    mpv.time_pos = 13.0
+    ctrl._pending_seek_pos = None
+    ctrl._on_segments_ready([late_seg])
+    assert 42 in ctrl._played_ids
+    assert 42 not in dub_player.played
+
+    # _on_startup_ready must never raise NameError when unblocking video playback
+    ctrl._waiting_for_startup = True
+    mpv.is_paused = False
+    ctrl._pending_seek_pos = None
+    ctrl._on_startup_ready(1)
+    assert ctrl._waiting_for_startup is False
+
+
 
 
 

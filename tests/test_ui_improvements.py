@@ -2043,6 +2043,89 @@ def test_about_dialog_contains_kovence_developer_and_website_links(qapp):
         assert mock_about.call_args.args[2] == html
 
 
+def test_mainwindow_disable_dub_preserves_captions_and_coverage(qapp, tmp_path: Path):
+    from livedub.dub.timeline import DubSegment
+    from livedub.ui.main_window import MainWindow
+
+    vid = tmp_path / "lesson_toggle.mp4"
+    vid.write_bytes(b"video")
+
+    paths = AppPaths(config_override=tmp_path / "cfg_keep_state.json")
+    cfg = AppConfig()
+    cfg.dub.privacy_acknowledged = True
+    cfg.dub.show_dub_captions = True
+    cfg.dub.show_source_captions = True
+    win = MainWindow(cfg=cfg, paths=paths, no_dub_cli=True)
+    try:
+        win._current_source = str(vid)
+        win._current_duration = 120.0
+        win.control_bar.set_duration(120.0)
+        win.mpv.get_audio_tracks = MagicMock(return_value=[{"id": 1, "type": "audio", "external": False}])
+        win.mpv.set_audio_track = MagicMock()
+        win.mpv.set_mute = MagicMock()
+        win.mpv.set_volume = MagicMock()
+        win.mpv._time_pos = 5.0
+
+        seg = DubSegment(
+            id=win.timeline.allocate_id(),
+            src_start=1.0,
+            src_end=10.0,
+            src_text="Hello lecture.",
+            dst_text="হ্যালো লেকচার।",
+            status="ready",
+            clip_key="k_keep",
+            clip_duration=3.0,
+        )
+        win.timeline.add_segments([seg])
+        win.pipeline._file_path = str(vid)
+        win.pipeline._state_owner_key = win.pipeline._compute_owner_key("fp_keep", 0)
+        win.pipeline._file_fingerprint = "fp_keep"
+        win.pipeline._duration = 120.0
+        win.pipeline._coverage.add_interval(0.0, 10.0)
+        win.pipeline._translated_coverage.add_interval(10.0, 18.0)
+
+        win.cfg.dub.enabled = True
+        win.control_bar.set_dub_enabled(True)
+        win.sync._active = True
+
+        # Disable Dubbing mid-playback
+        win.action_toggle_dub()
+        assert win.cfg.dub.enabled is False
+        assert win.pipeline.has_preserved_state_for(str(vid)) is True
+        assert win.control_bar.seek_bar._dub_active is True
+        assert win.control_bar.seek_bar._dub_ready_ranges == [(0.0, 10.0)]
+
+        # Playing forward while dubbing is OFF must STILL show Whisper/dub captions
+        win._on_time_pos(5.0)
+        assert "হ্যালো লেকচার।" in win.video_widget.caption_label.text()
+        assert "Hello lecture." in win.video_widget.caption_label.text()
+    finally:
+        win.close()
+
+
+def test_caption_label_dark_background_stays_legible_over_white_video(qapp):
+    from PySide6.QtGui import QColor, QImage
+    from livedub.ui.video_widget import VideoWidget
+
+    vw = VideoWidget()
+    try:
+        vw.resize(640, 360)
+        vw.set_caption("White screen readable subtitle")
+
+        # Render caption_label directly onto a pure white canvas (#ffffff) and sample its scrim pixel
+        lbl = vw.caption_label
+        assert not lbl.isHidden()
+        qapp.processEvents()
+        canvas = QImage(lbl.size(), QImage.Format.Format_ARGB32)
+        canvas.fill(QColor(255, 255, 255))
+        lbl.render(canvas)
+        bg_px = canvas.pixelColor(6, 6)
+        # Dark scrim (alpha ~180/255 over white) yields dark slate luminance (< 105) for sharp text contrast
+        assert bg_px.red() < 105 and bg_px.green() < 105 and bg_px.blue() < 105
+    finally:
+        vw.close()
+
+
 
 
 
