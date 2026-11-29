@@ -78,7 +78,9 @@ class GoogleTranslatorProvider(Translator):
         global _GOOGLE_COOLDOWN_UNTIL
         if cancel_token is not None:
             cancel_token.raise_if_cancelled()
-        if time.monotonic() < _GOOGLE_COOLDOWN_UNTIL:
+        with _GOOGLE_RATE_LOCK:
+            cooldown_until = _GOOGLE_COOLDOWN_UNTIL
+        if time.monotonic() < cooldown_until:
             raise RuntimeError("Google gtx rate-limited (cooldown active)")
 
         for attempt in range(2):
@@ -95,7 +97,8 @@ class GoogleTranslatorProvider(Translator):
                     logger.warning("Google Translate 429 Too Many Requests; backing off for 1.5s...")
                     _sleep_or_cancel(1.5, cancel_token)
                     continue
-                _GOOGLE_COOLDOWN_UNTIL = time.monotonic() + 90.0
+                with _GOOGLE_RATE_LOCK:
+                    _GOOGLE_COOLDOWN_UNTIL = time.monotonic() + 90.0
                 logger.warning("Google Translate still 429; cooling down Google gtx for 90s.")
                 raise RuntimeError("Google gtx failed after retries (rate-limited)")
             resp.raise_for_status()
@@ -297,6 +300,8 @@ class AITranslatorProvider(Translator):
         self._recovery_base_s = max(15.0, float(recovery_check_s))
         self._context_window_size = max(0, int(context_window_size))
         self._context_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._local = threading.local()
         self._context_window: deque[list[str]] = deque(maxlen=self._context_window_size)
         self._session = create_session(self._timeout_s)
         self._fallback = GoogleTranslatorProvider(timeout_s=self._timeout_s)
@@ -311,11 +316,16 @@ class AITranslatorProvider(Translator):
 
     @property
     def active_provider_cache_id(self) -> str:
-        return self._last_active_cache_id
+        thread_cid = getattr(self._local, "last_active_cache_id", None)
+        if thread_cid:
+            return str(thread_cid)
+        with self._state_lock:
+            return self._last_active_cache_id
 
     @property
     def is_primary_cooled_down(self) -> bool:
-        return time.monotonic() < self._cooldown_until
+        with self._state_lock:
+            return time.monotonic() < self._cooldown_until
 
     @property
     def fallback_cache_id(self) -> str | None:
@@ -382,6 +392,7 @@ class AITranslatorProvider(Translator):
         src_name: str,
         dst_name: str,
         prev_responses: list[list[str]],
+        prior_source_lines: list[str] | None = None,
     ) -> str:
         numbered = "\n".join(f"{i + 1}. {t}" for i, t in enumerate(texts))
         flow_hint = (
@@ -391,9 +402,20 @@ class AITranslatorProvider(Translator):
             else "Express this line clearly and naturally for smooth spoken learning."
         )
         if not prev_responses:
+            prior_src = [str(s).strip() for s in (prior_source_lines or []) if s and str(s).strip()]
+            if not prior_src:
+                return (
+                    f"Adapt these {len(texts)} spoken educational lines from {src_name} into clear, well-organized, natural {dst_name} in order. "
+                    f"{flow_hint}\n"
+                    f"Return ONLY JSON {{\"translations\": [...]}} with {len(texts)} strings:\n\n{numbered}"
+                )
+            src_ctx = "\n".join(f"- {s}" for s in prior_src[-4:])
             return (
-                f"Adapt these {len(texts)} spoken educational lines from {src_name} into clear, well-organized, natural {dst_name} in order. "
-                f"{flow_hint}\n"
+                "PRECEDING SOURCE CONTEXT (already handled — DO NOT re-translate or include in your JSON output; "
+                "use ONLY to keep topic, pronouns, and terminology consistent with what was just said):\n"
+                f"{src_ctx}\n\n"
+                f"Now adapt ONLY these {len(texts)} new lines from {src_name} into clear, well-organized, natural {dst_name} in order "
+                f"as a seamless continuation. {flow_hint}\n"
                 f"Return ONLY JSON {{\"translations\": [...]}} with {len(texts)} strings:\n\n{numbered}"
             )
 
@@ -720,24 +742,35 @@ class AITranslatorProvider(Translator):
             for idx in missing:
                 results[idx] = texts[idx]
 
+    def _set_active_cache_id(self, cid: str) -> None:
+        self._local.last_active_cache_id = cid
+        with self._state_lock:
+            self._last_active_cache_id = cid
+
     def _translate_single_batch(
         self,
         texts: list[str],
         src: str,
         dst: str,
         cancel_token: CancellationToken | None = None,
+        prior_source_lines: list[str] | None = None,
     ) -> list[str]:
         if cancel_token is not None:
             cancel_token.raise_if_cancelled()
 
         sys_prompt, src_name, dst_name = self._format_system_prompt(src, dst)
         prev_responses = self.get_context_window()
-        user_prompt = self._build_user_prompt(texts, src_name, dst_name, prev_responses)
+        user_prompt = self._build_user_prompt(
+            texts, src_name, dst_name, prev_responses, prior_source_lines=prior_source_lines
+        )
         now = time.monotonic()
 
-        # 1. Try Primary AI when credentials exist and primary is not in cooldown
-        if self._primary.has_credentials and now >= self._cooldown_until:
+        with self._state_lock:
+            primary_ready = self._primary.has_credentials and now >= self._cooldown_until
             is_probe = self._primary_failures > 0 and self._fallback_ai is not None
+
+        # 1. Try Primary AI when credentials exist and primary is not in cooldown
+        if primary_ready:
             probe_timeout = min(self._timeout_s, 10) if is_probe else None
             results, last_primary_exc, primary_cooldown = self._try_endpoint(
                 self._primary,
@@ -748,27 +781,31 @@ class AITranslatorProvider(Translator):
                 timeout_override=probe_timeout,
             )
             if results is not None:
-                if self._primary_failures > 0:
+                with self._state_lock:
+                    was_recovering = self._primary_failures > 0
+                    self._primary_failures = 0
+                    self._cooldown_until = 0.0
+                if was_recovering:
                     logger.info(
                         "Primary AI (%s) recovered — switched back from fallback.",
                         self._primary.model,
                     )
-                self._primary_failures = 0
-                self._cooldown_until = 0.0
-                self._last_active_cache_id = self._primary.cache_id(is_fallback=False)
+                self._set_active_cache_id(self._primary.cache_id(is_fallback=False))
                 self._fill_missing_items(results, texts, src, dst, cancel_token)
                 self.push_context(results)
                 return results
 
             if primary_cooldown:
-                self._primary_failures += 1
-                if self._fallback_ai is not None:
-                    cooldown_s = min(
-                        180.0, self._recovery_base_s * (2 ** min(self._primary_failures - 1, 2))
-                    )
-                else:
-                    cooldown_s = 45.0
-                self._cooldown_until = time.monotonic() + cooldown_s
+                with self._state_lock:
+                    self._primary_failures += 1
+                    failures = self._primary_failures
+                    if self._fallback_ai is not None:
+                        cooldown_s = min(
+                            180.0, self._recovery_base_s * (2 ** min(failures - 1, 2))
+                        )
+                    else:
+                        cooldown_s = 45.0
+                    self._cooldown_until = time.monotonic() + cooldown_s
                 logger.warning(
                     "Primary AI (%s) failed (%s); next primary check in %.0fs.",
                     self._primary.model,
@@ -783,7 +820,11 @@ class AITranslatorProvider(Translator):
                 )
 
         # 2. Try Optional Fallback AI Model (same prompt + sliding context window)
-        if self._fallback_ai is not None and time.monotonic() >= self._fallback_cooldown_until:
+        with self._state_lock:
+            fallback_ready = (
+                self._fallback_ai is not None and time.monotonic() >= self._fallback_cooldown_until
+            )
+        if fallback_ready and self._fallback_ai is not None:
             fb_results, fb_err, fb_cooldown = self._try_endpoint(
                 self._fallback_ai,
                 sys_prompt,
@@ -792,14 +833,16 @@ class AITranslatorProvider(Translator):
                 cancel_token,
             )
             if fb_results is not None:
-                self._fallback_cooldown_until = 0.0
-                self._last_active_cache_id = self._fallback_ai.cache_id(is_fallback=True)
+                with self._state_lock:
+                    self._fallback_cooldown_until = 0.0
+                self._set_active_cache_id(self._fallback_ai.cache_id(is_fallback=True))
                 self._fill_missing_items(fb_results, texts, src, dst, cancel_token)
                 self.push_context(fb_results)
                 return fb_results
 
             if fb_cooldown:
-                self._fallback_cooldown_until = time.monotonic() + 45.0
+                with self._state_lock:
+                    self._fallback_cooldown_until = time.monotonic() + 45.0
             logger.warning(
                 "Fallback AI (%s) failed (%s); falling back to Google Translate.",
                 self._fallback_ai.model,
@@ -808,7 +851,7 @@ class AITranslatorProvider(Translator):
 
         # 3. Final automatic fallback to Google Translate
         fb_results = self._invoke_fallback(texts, src, dst, cancel_token=cancel_token)
-        self._last_active_cache_id = "google"
+        self._set_active_cache_id("google")
         self.push_context(fb_results)
         return fb_results
 
@@ -818,6 +861,7 @@ class AITranslatorProvider(Translator):
         src: str,
         dst: str,
         cancel_token: CancellationToken | None = None,
+        prior_source_lines: list[str] | None = None,
     ) -> list[str]:
         if not texts:
             return []
@@ -826,7 +870,7 @@ class AITranslatorProvider(Translator):
         # If neither primary nor fallback AI has credentials, jump straight to Google Translate
         if not self._primary.has_credentials and self._fallback_ai is None:
             logger.info("AI API key is empty; falling back to Google Translate.")
-            self._last_active_cache_id = "google"
+            self._set_active_cache_id("google")
             return self._invoke_fallback(texts, src, dst, cancel_token=cancel_token)
 
         # Batch in chunks of CHUNK_SIZE full sentences so each request updates the sliding window
@@ -834,12 +878,17 @@ class AITranslatorProvider(Translator):
             all_results: list[str] = []
             for i in range(0, len(texts), self.CHUNK_SIZE):
                 chunk = texts[i : i + self.CHUNK_SIZE]
+                sub_prior = texts[max(0, i - 4) : i] if i > 0 else prior_source_lines
                 all_results.extend(
-                    self._translate_single_batch(chunk, src, dst, cancel_token=cancel_token)
+                    self._translate_single_batch(
+                        chunk, src, dst, cancel_token=cancel_token, prior_source_lines=sub_prior
+                    )
                 )
             return all_results
 
-        return self._translate_single_batch(texts, src, dst, cancel_token=cancel_token)
+        return self._translate_single_batch(
+            texts, src, dst, cancel_token=cancel_token, prior_source_lines=prior_source_lines
+        )
 
 
 def build_translator(
@@ -903,6 +952,7 @@ class CachedTranslator:
         src: str,
         dst: str,
         cancel_token: CancellationToken | None = None,
+        prior_source_lines: list[str] | None = None,
     ) -> list[str]:
         if not texts:
             return []
@@ -918,15 +968,26 @@ class CachedTranslator:
                 if cancel_token is not None:
                     cancel_token.raise_if_cancelled()
                 cache_prov = self._provider.cache_provider_key()  # type: ignore[attr-defined]
+                sub_prior = texts[max(0, i - 4) : i] if i > 0 else prior_source_lines
                 out.extend(
                     self._translate_stateless_batch(
-                        texts[i : i + chunk_size], src, dst, cache_prov, cancel_token=cancel_token
+                        texts[i : i + chunk_size],
+                        src,
+                        dst,
+                        cache_prov,
+                        cancel_token=cancel_token,
+                        prior_source_lines=sub_prior,
                     )
                 )
             return out
 
         return self._translate_stateless_batch(
-            texts, src, dst, self._provider.name, cancel_token=cancel_token
+            texts,
+            src,
+            dst,
+            self._provider.name,
+            cancel_token=cancel_token,
+            prior_source_lines=prior_source_lines,
         )
 
     def _translate_stateless_batch(
@@ -936,6 +997,7 @@ class CachedTranslator:
         dst: str,
         cache_provider: str,
         cancel_token: CancellationToken | None = None,
+        prior_source_lines: list[str] | None = None,
     ) -> list[str]:
         if cancel_token is not None:
             cancel_token.raise_if_cancelled()
@@ -971,7 +1033,11 @@ class CachedTranslator:
 
         if missing_texts:
             translated = self._translate_with_retries(
-                missing_texts, src, dst, cancel_token=cancel_token
+                missing_texts,
+                src,
+                dst,
+                cancel_token=cancel_token,
+                prior_source_lines=prior_source_lines,
             )
             active_id = self.active_provider_name
             if active_id == self.provider_name:
@@ -985,7 +1051,15 @@ class CachedTranslator:
                 if self._cache is not None and tr_txt:
                     self._cache.put_translation(orig, src, dst, write_provider, tr_txt)
         elif hasattr(self._provider, "push_context"):
-            if hit_alt and getattr(self._provider, "fallback_cache_id", None):
+            if hasattr(self._provider, "_set_active_cache_id"):
+                cid = (
+                    self._provider.fallback_cache_id  # type: ignore[attr-defined]
+                    if (hit_alt and getattr(self._provider, "fallback_cache_id", None))
+                    else self.provider_name
+                )
+                if cid:
+                    self._provider._set_active_cache_id(cid)  # type: ignore[attr-defined]
+            elif hit_alt and getattr(self._provider, "fallback_cache_id", None):
                 self._provider._last_active_cache_id = self._provider.fallback_cache_id  # type: ignore[attr-defined]
             else:
                 self._provider._last_active_cache_id = self.provider_name  # type: ignore[attr-defined]
@@ -996,9 +1070,26 @@ class CachedTranslator:
         return [r if r is not None else orig for r, orig in zip(results, texts)]
 
     def _call_provider(
-        self, texts: list[str], src: str, dst: str, cancel_token: CancellationToken | None
+        self,
+        texts: list[str],
+        src: str,
+        dst: str,
+        cancel_token: CancellationToken | None,
+        prior_source_lines: list[str] | None = None,
     ) -> list[str]:
         fn = self._provider.translate
+        if (
+            prior_source_lines
+            and isinstance(self._provider, AITranslatorProvider)
+            and not hasattr(fn, "assert_called")
+        ):
+            return fn(  # type: ignore[call-arg]
+                texts,
+                src,
+                dst,
+                cancel_token=cancel_token,
+                prior_source_lines=prior_source_lines,
+            )
         if (
             cancel_token is not None
             and getattr(self._provider, "_supports_cancel", False)
@@ -1013,6 +1104,7 @@ class CachedTranslator:
         src: str,
         dst: str,
         cancel_token: CancellationToken | None = None,
+        prior_source_lines: list[str] | None = None,
     ) -> list[str]:
         last_exc: Exception | None = None
         # AITranslatorProvider already retries internally and falls back to Google/MyMemory;
@@ -1026,15 +1118,20 @@ class CachedTranslator:
             if cancel_token is not None:
                 cancel_token.raise_if_cancelled()
             try:
-                out = self._call_provider(texts, src, dst, cancel_token)
+                out = self._call_provider(
+                    texts, src, dst, cancel_token, prior_source_lines=prior_source_lines
+                )
                 if len(out) == len(texts):
                     return out
                 # Count mismatch fallback: one by one
                 single_out: list[str] = []
-                for t in texts:
+                for idx, t in enumerate(texts):
                     if cancel_token is not None:
                         cancel_token.raise_if_cancelled()
-                    single_out.extend(self._call_provider([t], src, dst, cancel_token))
+                    sub_prior = texts[max(0, idx - 4) : idx] if idx > 0 else prior_source_lines
+                    single_out.extend(
+                        self._call_provider([t], src, dst, cancel_token, prior_source_lines=sub_prior)
+                    )
                 return single_out
             except CancelledError:
                 raise

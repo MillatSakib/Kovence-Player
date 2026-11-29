@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import requests
+from requests.adapters import HTTPAdapter
 
 
 def get_ca_bundle() -> str | bool:
@@ -19,6 +20,9 @@ def create_session(timeout: int = 15) -> requests.Session:
     """Create a requests.Session honoring HTTP(S)_PROXY environment variables."""
     session = requests.Session()
     session.trust_env = True  # honors HTTP_PROXY, HTTPS_PROXY, NO_PROXY
+    adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
     ca = get_ca_bundle()
     session.verify = ca
     session.headers.update({"User-Agent": "LiveDubPlayer/1.0"})

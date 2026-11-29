@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 
@@ -13,6 +14,29 @@ class Interval:
 
     def length(self) -> float:
         return max(0.0, self.end - self.start)
+
+
+def merge_intervals(
+    intervals: Iterable[tuple[float, float]],
+    tolerance: float = 0.5,
+) -> list[tuple[float, float]]:
+    """Return sorted disjoint (start, end) tuples merged within `tolerance` seconds."""
+    cleaned = sorted(
+        (max(0.0, float(s)), max(0.0, float(e)))
+        for s, e in intervals
+        if float(e) > max(0.0, float(s))
+    )
+    if not cleaned:
+        return []
+    tol = max(0.0, float(tolerance))
+    merged: list[tuple[float, float]] = [cleaned[0]]
+    for s, e in cleaned[1:]:
+        prev_s, prev_e = merged[-1]
+        if s <= prev_e + tol:
+            merged[-1] = (prev_s, max(prev_e, e))
+        else:
+            merged.append((s, e))
+    return merged
 
 
 class CoverageLedger:

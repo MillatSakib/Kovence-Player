@@ -124,7 +124,7 @@ class MainWindow(QMainWindow):
         cache_dir = Path(cfg.cache.dir) if cfg.cache.dir else paths.cache_dir
         self.cache = CacheManager(cache_dir, max_gb=cfg.cache.max_gb)
         self.model_manager = ModelManager(paths.models_dir)
-        self.tts = EdgeTTSProvider(concurrency=cfg.tts.concurrency)
+        self.tts = EdgeTTSProvider(concurrency=max(4, cfg.tts.concurrency))
         self.timeline = DubTimeline(self)
 
         # Central UI layout
@@ -460,6 +460,12 @@ class MainWindow(QMainWindow):
         self.pipeline.tts_engine_changed.connect(self._on_tts_engine_changed)
         self.pipeline.translation_provider_changed.connect(self._on_translation_provider_changed)
         self.pipeline.offline_tts_warning.connect(self._on_offline_tts_warning)
+        self._dub_coverage_timer = QTimer(self)
+        self._dub_coverage_timer.setSingleShot(True)
+        self._dub_coverage_timer.setInterval(80)
+        self._dub_coverage_timer.timeout.connect(self._refresh_dub_coverage_bar)
+        self.pipeline.coverage_changed.connect(self._schedule_dub_coverage_refresh)
+        self.timeline.timeline_updated.connect(self._schedule_dub_coverage_refresh)
         self.timeline.ready_until_changed.connect(self._on_ready_until_changed)
 
     def _bind_shortcuts(self) -> None:
@@ -620,6 +626,7 @@ class MainWindow(QMainWindow):
         self._pregen_starts.clear()
         self._using_pregenerated_opus = False
         self._last_tracks_sig = None
+        self._refresh_dub_coverage_bar()
         self.video_widget.set_caption("", "")
         self.video_widget.set_idle(False)
         self.playlist_panel.set_current_source(source)
@@ -801,6 +808,7 @@ class MainWindow(QMainWindow):
             self.video_widget.loading_overlay.hide_overlay()
             self.control_bar.dub_chip.set_state("ready")
             self.control_bar.set_dub_enabled(True)
+            self._refresh_dub_coverage_bar()
             self.status_bar.showMessage(f"Playing saved dub audio: {opus_path.name}")
             self.mpv.play()
             return
@@ -857,7 +865,9 @@ class MainWindow(QMainWindow):
         self.video_widget.loading_overlay.hide_overlay()
         self.mpv.stop()
         self._current_source = ""
+        self._using_pregenerated_opus = False
         self._pregenerated_captions.clear()
+        self._refresh_dub_coverage_bar()
         self._pregen_starts.clear()
         self._last_tracks_sig = None
         self.control_bar.set_media_loaded(False)
@@ -1187,6 +1197,7 @@ class MainWindow(QMainWindow):
                         self._load_pregenerated_captions(self._current_source)
                         self.video_widget.loading_overlay.hide_overlay()
                         self.control_bar.dub_chip.set_state("ready")
+                        self._refresh_dub_coverage_bar()
                         self.status_bar.showMessage(f"Playing saved dub audio: {opus_path.name}")
                         self.video_widget.show_toast("Dubbing enabled", 1500)
                     else:
@@ -1211,6 +1222,7 @@ class MainWindow(QMainWindow):
             self.video_widget.set_caption("", "")
             self.sync.stop()
             self._pre_dub_seek_pos = None
+            self._refresh_dub_coverage_bar()
             self.video_widget.loading_overlay.hide_overlay()
             # Restore original internal audio track in mpv so user can hear the original main stream audio
             atracks = self.mpv.get_audio_tracks()
@@ -1231,8 +1243,10 @@ class MainWindow(QMainWindow):
         self.act_dub_toggle.setChecked(False)
         self.control_bar.set_dub_enabled(False)
         self.control_bar.dub_chip.set_state("off")
+        self._using_pregenerated_opus = False
         self.sync.stop()
         self._pre_dub_seek_pos = None
+        self._refresh_dub_coverage_bar()
         self.video_widget.loading_overlay.hide_overlay()
         atracks = self.mpv.get_audio_tracks()
         orig_track = next((t for t in atracks if not t.get("external")), None)
@@ -1592,6 +1606,7 @@ class MainWindow(QMainWindow):
     def _on_duration(self, dur: float) -> None:
         self._current_duration = dur
         self.control_bar.set_duration(dur)
+        self._refresh_dub_coverage_bar()
 
     def _on_pause_changed(self, paused: bool) -> None:
         if not self._current_source:
@@ -1758,10 +1773,25 @@ class MainWindow(QMainWindow):
             self._set_title_if_changed(f"{title_base} [{tr('dub.waiting')}] — {APP_NAME}")
             self.status_bar.showMessage(tr("dub.waiting"))
 
-    def _on_ready_until_changed(self, ready_until: float) -> None:
-        self.control_bar.seek_bar.set_dub_ready_range(
-            self.sync.is_active, self.timeline.window_start, ready_until
-        )
+    def _schedule_dub_coverage_refresh(self, *_args) -> None:
+        if not self._dub_coverage_timer.isActive():
+            self._dub_coverage_timer.start()
+
+    def _refresh_dub_coverage_bar(self) -> None:
+        if self._using_pregenerated_opus:
+            dur = float(self._current_duration or self.mpv.duration or 0.0)
+            self.control_bar.seek_bar.set_dub_coverage(
+                dur > 0.0, [(0.0, dur)] if dur > 0.0 else [], []
+            )
+            return
+        if self.sync.is_active:
+            ready_ranges, trans_ranges = self.pipeline.get_dub_progress_intervals()
+            self.control_bar.seek_bar.set_dub_coverage(True, ready_ranges, trans_ranges)
+            return
+        self.control_bar.seek_bar.set_dub_coverage(False, [], [])
+
+    def _on_ready_until_changed(self, _ready_until: float) -> None:
+        self._refresh_dub_coverage_bar()
 
     def _on_repeat_changed(self, mode: str) -> None:
         self.cfg.player.repeat = mode

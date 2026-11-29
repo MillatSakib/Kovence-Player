@@ -58,6 +58,7 @@ class DubTimeline(QObject):
 
     segments_ready = Signal(list)       # list[DubSegment] newly ready or updated
     ready_until_changed = Signal(float) # contiguous ready end timestamp
+    timeline_updated = Signal()         # emitted whenever any segment/coverage state changes
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -110,6 +111,7 @@ class DubTimeline(QObject):
             self._finished = False
             self._forward_finished = False
         self.ready_until_changed.emit(self._ready_until)
+        self.timeline_updated.emit()
 
     def clear_from(self, position: float, covered_until: float | None = None) -> None:
         """
@@ -133,6 +135,7 @@ class DubTimeline(QObject):
             self._recompute_ready_until_locked()
             ru = self._ready_until
         self.ready_until_changed.emit(ru)
+        self.timeline_updated.emit()
 
     def mark_forward_done(self) -> None:
         """Mark that the forward pass [window_start, duration] reached EOF (prefix backfill may remain)."""
@@ -141,6 +144,7 @@ class DubTimeline(QObject):
             self._recompute_ready_until_locked()
             ru = self._ready_until
         self.ready_until_changed.emit(ru)
+        self.timeline_updated.emit()
 
     def allocate_id(self) -> int:
         with self._lock:
@@ -158,6 +162,7 @@ class DubTimeline(QObject):
         if segments:
             self.segments_ready.emit(list(segments))
         self.ready_until_changed.emit(ru)
+        self.timeline_updated.emit()
 
     def mark_asr_window_done(self, next_start: float, is_last: bool) -> None:
         with self._lock:
@@ -167,6 +172,15 @@ class DubTimeline(QObject):
             self._recompute_ready_until_locked()
             ru = self._ready_until
         self.ready_until_changed.emit(ru)
+        self.timeline_updated.emit()
+
+    def notify_segments_translated(self, segs: list[DubSegment]) -> None:
+        """Register newly AI-translated segments so UI progress reflects completed translations immediately."""
+        if not segs:
+            return
+        with self._lock:
+            self.registry.register_many(segs)
+        self.timeline_updated.emit()
 
     def notify_segment_updated(self, seg: DubSegment) -> None:
         with self._lock:
@@ -175,6 +189,7 @@ class DubTimeline(QObject):
             ru = self._ready_until
         self.segments_ready.emit([seg])
         self.ready_until_changed.emit(ru)
+        self.timeline_updated.emit()
 
     def _recompute_ready_until_locked(self) -> None:
         """Contiguous region from window_start where all segments are ready (never jumps untranscribed gaps)."""
@@ -197,6 +212,10 @@ class DubTimeline(QObject):
                 if seg.src_end > ru:
                     ru = seg.src_end
             else:
+                # Prefix backfill segments starting strictly before _window_start (0..window_start)
+                # must NOT collapse forward ready_until even if a word crosses window_start slightly.
+                if self._window_start > 0.0 and seg.src_start < (self._window_start - 0.25):
+                    continue
                 # In-progress ('pending' or 'translated'): playback cannot cross its start
                 all_done = False
                 ru = min(ru, seg.src_start) if ru > self._window_start else seg.src_start
@@ -220,6 +239,8 @@ class DubTimeline(QObject):
                 for seg in self._segments:
                     if seg.src_end <= skip_before:
                         continue
+                    if self._window_start > 0.0 and seg.src_start < (self._window_start - 0.25):
+                        continue
                     if seg.status in ("pending", "translated"):
                         return max(self._window_start, seg.src_start)
                 return float("inf")
@@ -231,6 +252,8 @@ class DubTimeline(QObject):
                 if seg.src_start > self._asr_until + 0.5:
                     break
                 if seg.status in ("pending", "translated"):
+                    if self._window_start > 0.0 and seg.src_start < (self._window_start - 0.25):
+                        continue
                     barrier = min(barrier, seg.src_start)
                     break
             return max(self._window_start, barrier)

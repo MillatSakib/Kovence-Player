@@ -37,8 +37,10 @@ class SeekBar(QSlider):
         self._duration: float = 0.0
         self._dub_window_start: float = 0.0
         self._dub_ready_until: float = 0.0
+        self._dub_ready_ranges: list[tuple[float, float]] = []
+        self._dub_translated_ranges: list[tuple[float, float]] = []
         self._dub_active: bool = False
-        self._last_dub_range_key: tuple[bool, float, float] | None = None
+        self._last_dub_range_key: tuple | None = None
         self._dragging: bool = False
         self._hovered: bool = False
         self._dark_override: bool | None = None
@@ -62,15 +64,38 @@ class SeekBar(QSlider):
         self.blockSignals(False)
         self.update()
 
-    def set_dub_ready_range(self, active: bool, start_s: float, ready_until_s: float) -> None:
-        key = (bool(active), round(start_s, 2), round(ready_until_s, 2))
+    def set_dub_coverage(
+        self,
+        active: bool,
+        ready_ranges: list[tuple[float, float]],
+        translated_ranges: list[tuple[float, float]] | None = None,
+    ) -> None:
+        r_clean = tuple(
+            (round(max(0.0, float(s)), 2), round(max(0.0, float(e)), 2))
+            for s, e in ready_ranges
+            if float(e) > max(0.0, float(s))
+        )
+        t_clean = tuple(
+            (round(max(0.0, float(s)), 2), round(max(0.0, float(e)), 2))
+            for s, e in (translated_ranges or ())
+            if float(e) > max(0.0, float(s))
+        )
+        key = (bool(active), r_clean, t_clean)
         if key == self._last_dub_range_key:
             return
         self._last_dub_range_key = key
         self._dub_active = bool(active)
+        self._dub_ready_ranges = list(r_clean)
+        self._dub_translated_ranges = list(t_clean)
+        self._dub_window_start = r_clean[0][0] if r_clean else 0.0
+        self._dub_ready_until = r_clean[-1][1] if r_clean else 0.0
+        self.update()
+
+    def set_dub_ready_range(self, active: bool, start_s: float, ready_until_s: float) -> None:
+        ranges = [(start_s, ready_until_s)] if ready_until_s > start_s else []
+        self.set_dub_coverage(active, ranges, [])
         self._dub_window_start = start_s
         self._dub_ready_until = ready_until_s
-        self.update()
 
     def _x_to_seconds(self, x: float) -> float:
         usable = max(1.0, float(self.width()) - 2.0 * self._PAD_X)
@@ -136,15 +161,31 @@ class SeekBar(QSlider):
         p.setBrush(QColor("#2c3547") if dark else QColor("#cbd5e1"))
         p.drawRoundedRect(QRectF(track_left, track_y, track_w, track_h), radius, radius)
 
-        # 2. Dub-ready buffered segment integrated directly inside track
-        if self._dub_active and self._duration > 0.0 and self._dub_ready_until > self._dub_window_start:
-            r1 = max(0.0, min(1.0, self._dub_window_start / self._duration))
-            r2 = max(0.0, min(1.0, self._dub_ready_until / self._duration))
-            x1 = track_left + r1 * track_w
-            x2 = track_left + r2 * track_w
-            if x2 > x1:
-                p.setBrush(QColor(16, 185, 129, 175))
-                p.drawRoundedRect(QRectF(x1, track_y, x2 - x1, track_h), radius, radius)
+        # 2. Dub translated (soft emerald) & audio-ready (bright emerald) intervals
+        if self._dub_active and self._duration > 0.0:
+            def _draw_ranges(ranges: list[tuple[float, float]], color: QColor) -> None:
+                if not ranges:
+                    return
+                p.setBrush(color)
+                max_x = track_left + track_w
+                for s_t, e_t in ranges:
+                    if e_t <= s_t:
+                        continue
+                    r1 = max(0.0, min(1.0, s_t / self._duration))
+                    r2 = max(0.0, min(1.0, e_t / self._duration))
+                    x1 = track_left + r1 * track_w
+                    x2 = min(max_x, max(x1 + 1.5, track_left + r2 * track_w))
+                    if x2 > x1:
+                        p.drawRoundedRect(QRectF(x1, track_y, x2 - x1, track_h), radius, radius)
+
+            _draw_ranges(
+                self._dub_translated_ranges,
+                QColor(16, 185, 129, 95) if dark else QColor(16, 185, 129, 105),
+            )
+            ready_to_draw = self._dub_ready_ranges
+            if not ready_to_draw and self._dub_ready_until > self._dub_window_start:
+                ready_to_draw = [(self._dub_window_start, self._dub_ready_until)]
+            _draw_ranges(ready_to_draw, QColor(16, 185, 129, 195))
 
         # 3. Played progress bar (unified Kovence orange accent)
         frac = max(0.0, min(1.0, float(self.value()) / max(1, self.maximum())))

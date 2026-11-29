@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import logging
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
 from ..utils.cancel import CancellationToken
-from .sentences import RawSegment, Word, filter_hallucinations
+from .sentences import RawSegment, Sentence, Word, filter_hallucinations, group_into_sentences
 
 logger = logging.getLogger(__name__)
 
@@ -151,6 +152,8 @@ class ASREngine:
         vad_filter: bool = True,
         abort_if_language: str | None = None,
         cancel_token: CancellationToken | None = None,
+        on_first_sentences: Callable[[list[Sentence]], None] | None = None,
+        max_sentence_seconds: float = 12.0,
     ) -> ASRResult:
         """Transcribe 16 kHz mono float32 PCM and return words shifted by `time_offset`."""
         if cancel_token is not None:
@@ -198,6 +201,7 @@ class ASREngine:
                 )
 
             raw_segments: list[RawSegment] = []
+            first_dispatched = False
             for seg in segments_iter:
                 if cancel_token is not None:
                     cancel_token.raise_if_cancelled()
@@ -234,6 +238,28 @@ class ASREngine:
                         compression_ratio=float(getattr(seg, "compression_ratio", 1.0) or 1.0),
                     )
                 )
+
+                if on_first_sentences is not None and not first_dispatched:
+                    so_far_filtered = filter_hallucinations(raw_segments)
+                    so_far_words = [w for rs in so_far_filtered for w in rs.words]
+                    grouped = group_into_sentences(
+                        so_far_words, max_sentence_seconds=max_sentence_seconds
+                    )
+                    terminated_prefix: list[Sentence] = []
+                    for sent in grouped:
+                        if sent.ends_with_terminator and sent.text.strip():
+                            terminated_prefix.append(sent)
+                        else:
+                            break
+                    if terminated_prefix:
+                        last_t = terminated_prefix[-1]
+                        n_words = len(last_t.words) if last_t.words else len(last_t.text.split())
+                        if len(terminated_prefix) >= 2 or (last_t.duration > 1.2 and n_words >= 3):
+                            first_dispatched = True
+                            try:
+                                on_first_sentences(list(terminated_prefix))
+                            except Exception:
+                                logger.debug("on_first_sentences callback error", exc_info=True)
 
             filtered = filter_hallucinations(raw_segments)
             all_words: list[Word] = []
