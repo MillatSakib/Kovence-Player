@@ -661,6 +661,7 @@ class DubPipeline(QObject):
 
             cursor = max(0.0, start_pos)
             first_window = True
+            startup_trans_gate = threading.Event()
             ranges: list[tuple[float, float]] = [(cursor, self._duration)]
             if cursor > 1.0:
                 # Started from middle: after reaching end, wrap around for 0..start_pos
@@ -709,6 +710,8 @@ class DubPipeline(QObject):
                         tts_futures_sink=range_tts_futures,
                         tts_futures_lock=fut_lock,
                         prior_source_lines=prior_lines,
+                        wait_for_gate=None if is_startup_batch else startup_trans_gate,
+                        signal_gate=startup_trans_gate if is_startup_batch else None,
                     )
                     with fut_lock:
                         range_trans_futures.append(fut)
@@ -798,9 +801,11 @@ class DubPipeline(QObject):
                     if self._coverage.is_covered(cursor, end_t):
                         if is_forward_range:
                             self._timeline.mark_asr_window_done(end_t, is_last=False)
-                        if first_window and not self._startup_emitted:
-                            self._startup_emitted = True
-                            self.startup_ready.emit(gen)
+                        if first_window:
+                            startup_trans_gate.set()
+                            if not self._startup_emitted:
+                                self._startup_emitted = True
+                                self.startup_ready.emit(gen)
                         cursor = end_t
                         first_window = False
                         continue
@@ -1088,10 +1093,14 @@ class DubPipeline(QObject):
                         if is_forward_range:
                             self._timeline.mark_asr_window_done(next_start, is_last=False)
                         self.coverage_changed.emit()
-                        if first_window and not self._startup_emitted:
-                            self._startup_emitted = True
-                            self.startup_ready.emit(gen)
+                        if first_window:
+                            startup_trans_gate.set()
+                            if not self._startup_emitted:
+                                self._startup_emitted = True
+                                self.startup_ready.emit(gen)
                     else:
+                        if not first_window and not is_forward_range:
+                            startup_trans_gate.set()
                         if is_forward_range:
                             self._timeline.mark_asr_window_done(next_start, is_last=False)
                         if new_segs:
@@ -1111,6 +1120,9 @@ class DubPipeline(QObject):
                     first_window = False
                     if is_last:
                         break
+
+                if is_forward_range and not range_trans_futures:
+                    startup_trans_gate.set()
 
                 # Wait for this range's translation futures, then remaining TTS futures
                 while not self._is_stale(gen, token):
@@ -1271,12 +1283,25 @@ class DubPipeline(QObject):
         tts_futures_sink: list[Future] | None = None,
         tts_futures_lock: threading.Lock | None = None,
         prior_source_lines: list[str] | None = None,
+        wait_for_gate: threading.Event | None = None,
+        signal_gate: threading.Event | None = None,
     ) -> None:
         if self._is_stale(gen, token):
+            if signal_gate is not None:
+                signal_gate.set()
             return
 
         if range_ctx is None:
             range_ctx = _RangeTranslateContext()
+
+        if wait_for_gate is not None:
+            while not wait_for_gate.is_set() and not self._is_stale(gen, token):
+                wait_for_gate.wait(timeout=0.1)
+
+        if self._is_stale(gen, token):
+            if signal_gate is not None:
+                signal_gate.set()
+            return
 
         if serialize_translation:
             # Optional per-range gate preserving strict sliding context across ordered callers
@@ -1289,6 +1314,8 @@ class DubPipeline(QObject):
                     if range_ctx.next_seq <= window_seq:
                         range_ctx.next_seq = window_seq + 1
                     range_ctx.cv.notify_all()
+                if signal_gate is not None:
+                    signal_gate.set()
                 return
 
         dst_lang = self._cfg.dub.target_language
@@ -1326,6 +1353,8 @@ class DubPipeline(QObject):
                 )
                 translated = list(texts)
         finally:
+            if signal_gate is not None:
+                signal_gate.set()
             if serialize_translation:
                 with range_ctx.cv:
                     if range_ctx.next_seq <= window_seq:

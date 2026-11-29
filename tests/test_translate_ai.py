@@ -1379,7 +1379,7 @@ def test_asr_engine_streams_first_complete_sentence_early():
 
 def test_pipeline_async_startup_split_and_parallel_translations(tmp_path, monkeypatch):
     import numpy as np
-    from PySide6.QtCore import QCoreApplication
+    from PySide6.QtCore import QCoreApplication, Qt
     from livedub.dub import pipeline as pipe_mod
     from livedub.dub.asr import ASRResult, ASREngine
     from livedub.dub.sentences import Word
@@ -1465,7 +1465,7 @@ def test_pipeline_async_startup_split_and_parallel_translations(tmp_path, monkey
 
     pipe = DubPipeline(cfg, cache, _FakeEdgeTTS(), timeline, tmp_path / "models")  # type: ignore[arg-type]
     pipe._auto_tts = _FakeAutoTTS()  # type: ignore[assignment]
-    pipe.startup_ready.connect(lambda _g: startup_fired.set())
+    pipe.startup_ready.connect(lambda _g: startup_fired.set(), Qt.ConnectionType.DirectConnection)
     vid = tmp_path / "video.mp4"
     vid.write_bytes(b"00")
     try:
