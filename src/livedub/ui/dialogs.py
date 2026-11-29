@@ -21,7 +21,14 @@ from PySide6.QtWidgets import (
 )
 
 from ..config import AppConfig
-from ..constants import APP_NAME, APP_VERSION
+from ..constants import (
+    APP_NAME,
+    APP_VERSION,
+    APP_WEBSITE_URL,
+    DEVELOPER_NAME,
+    DEVELOPER_URL,
+)
+from .theme import is_dark_theme
 from ..dub.asr import ASREngine
 from ..dub.audio_extract import find_ffmpeg
 from ..dub.model_manager import ModelManager
@@ -224,11 +231,18 @@ def show_missing_libmpv_dialog(error_detail: str) -> None:
     QMessageBox.critical(None, f"{APP_NAME} — Missing libmpv", msg)
 
 
-def show_about_dialog(parent: QWidget | None = None) -> None:
-    QMessageBox.about(
-        parent,
-        f"About {APP_NAME}",
+def build_about_html() -> str:
+    link_color = "#fb923c" if is_dark_theme() else "#ea580c"
+    return (
         f"<h3>{APP_NAME} {APP_VERSION}</h3>"
         "<p>Cross-platform media player powered by libmpv, faster-whisper, "
-        "deep-translator, and Microsoft Edge TTS.</p>",
+        "deep-translator, and Microsoft Edge TTS.</p>"
+        f'<p>Developed by <a href="{DEVELOPER_URL}" '
+        f'style="color:{link_color}; text-decoration:underline;"><b>{DEVELOPER_NAME}</b></a><br>'
+        f'Website: <a href="{APP_WEBSITE_URL}" '
+        f'style="color:{link_color}; text-decoration:underline;">{APP_WEBSITE_URL}</a></p>'
     )
+
+
+def show_about_dialog(parent: QWidget | None = None) -> None:
+    QMessageBox.about(parent, f"About {APP_NAME}", build_about_html())

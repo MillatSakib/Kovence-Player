@@ -2026,6 +2026,23 @@ def test_seek_bar_multi_interval_coverage_and_pregen_dub(qapp, tmp_path: Path):
         win.close()
 
 
+def test_about_dialog_contains_kovence_developer_and_website_links(qapp):
+    from unittest.mock import patch
+    from livedub.ui.dialogs import build_about_html, show_about_dialog
+
+    html = build_about_html()
+    assert "Developed by" in html
+    assert 'href="https://kovence.com"' in html
+    assert "<b>Kovence</b>" in html
+    assert 'href="https://kovence-player.kovence.com"' in html
+    assert "https://kovence-player.kovence.com" in html
+
+    with patch("livedub.ui.dialogs.QMessageBox.about") as mock_about:
+        show_about_dialog(None)
+        mock_about.assert_called_once()
+        assert mock_about.call_args.args[2] == html
+
+
 
 
 

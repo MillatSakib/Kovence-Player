@@ -6,6 +6,9 @@ APP_NAME = "Kovence Player"
 APP_ID = "kovence-player"
 APP_USER_MODEL_ID = "Kovence.KovencePlayer"
 APP_VERSION = "1.2.0"
+APP_WEBSITE_URL = "https://kovence-player.kovence.com"
+DEVELOPER_NAME = "Kovence"
+DEVELOPER_URL = "https://kovence.com"
 
 # Model registry: additional models (tiny/base/medium/tts) can be added here without UI changes.
 MODEL_REGISTRY: dict[str, dict] = {
