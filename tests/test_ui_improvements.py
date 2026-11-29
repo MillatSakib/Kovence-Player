@@ -1967,6 +1967,65 @@ def test_settings_translate_fallback_controls_and_badge(qapp, tmp_path: Path):
         win.close()
 
 
+def test_seek_bar_multi_interval_coverage_and_pregen_dub(qapp, tmp_path: Path):
+    from livedub.dub.timeline import DubSegment
+    from livedub.ui.main_window import MainWindow
+
+    cfg = AppConfig()
+    cfg.dub.enabled = False
+    paths = AppPaths(config_override=tmp_path / "cfg_green_bar.json")
+    win = MainWindow(cfg=cfg, paths=paths, no_dub_cli=True, initial_files=[])
+    try:
+        win._current_duration = 120.0
+        win.control_bar.set_duration(120.0)
+        sb = win.control_bar.seek_bar
+        sb.resize(400, 22)
+
+        # 1. Pre-generated .dub.opus fast-path must show full [0, 120] green even when sync.is_active is False
+        win._using_pregenerated_opus = True
+        win._refresh_dub_coverage_bar()
+        assert sb._dub_active is True
+        assert sb._dub_ready_ranges == [(0.0, 120.0)]
+
+        # 2. Live multi-interval tracking reflects translated-only AND disjoint ready intervals behind/ahead of playhead
+        win._using_pregenerated_opus = False
+        win.sync._active = True
+        clip = tmp_path / "r.mp3"
+        clip.write_bytes(b"mp3")
+        s_ready = DubSegment(
+            id=1, src_start=60.0, src_end=90.0, src_text="later", dst_text="পরে",
+            clip_path=clip, clip_duration=2.0, status="ready",
+        )
+        s_trans = DubSegment(
+            id=2, src_start=92.0, src_end=110.0, src_text="next", dst_text="পরবর্তী",
+            status="translated",
+        )
+        win.pipeline._coverage.add_interval(0.0, 20.0)
+        win.timeline.add_segments([s_ready, s_trans])
+        win._refresh_dub_coverage_bar()
+
+        assert sb._dub_active is True
+        assert sb._dub_ready_ranges == [(0.0, 20.0), (60.0, 90.0)]
+        assert sb._dub_translated_ranges == [(92.0, 110.0)]
+
+        # Render SeekBar widget to confirm green pixels exist on the [60..90s] region ahead of playhead
+        sb.set_position(25.0)
+        pm = sb.grab()
+        img = pm.toImage()
+        # Around x = 62% of width (~75s inside ready [60..90s]), green channel must exceed red & blue cleanly
+        mid_x = int(img.width() * 0.62)
+        c = img.pixelColor(mid_x, img.height() // 2)
+        assert c.green() > c.red() + 40 and c.green() > c.blue() + 20
+
+        # 3. Stopping clears dub coverage indicator cleanly
+        win.sync._active = False
+        win._refresh_dub_coverage_bar()
+        assert sb._dub_active is False
+        assert sb._dub_ready_ranges == []
+    finally:
+        win.close()
+
+
 
 
 

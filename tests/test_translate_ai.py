@@ -1292,6 +1292,197 @@ def test_ai_fallback_model_chain_recovery_and_google_last_resort(tmp_path: Path,
         cache.close()
 
 
+def test_asr_engine_streams_first_complete_sentence_early():
+    import numpy as np
+    from livedub.dub.asr import ASREngine
+
+    class _FakeWord:
+        def __init__(self, word: str, start: float, end: float):
+            self.word = word
+            self.start = start
+            self.end = end
+            self.probability = 0.99
+
+    class _FakeSeg:
+        def __init__(self, text: str, start: float, end: float, words):
+            self.text = text
+            self.start = start
+            self.end = end
+            self.words = words
+            self.no_speech_prob = 0.01
+            self.avg_logprob = -0.1
+            self.compression_ratio = 1.1
+
+    class _FakeInfo:
+        language = "en"
+        language_probability = 0.99
+
+    seg2_gate = threading.Event()
+    streamed_hits: list[list[str]] = []
+
+    class _FakeWhisperModel:
+        def transcribe(self, pcm, **_kw):
+            def _gen():
+                yield _FakeSeg(
+                    "First sentence is complete.",
+                    0.5,
+                    3.2,
+                    [
+                        _FakeWord("First", 0.5, 1.0),
+                        _FakeWord("sentence", 1.1, 1.8),
+                        _FakeWord("is", 1.9, 2.2),
+                        _FakeWord("complete.", 2.3, 3.2),
+                    ],
+                )
+                assert seg2_gate.wait(timeout=3.0)
+                yield _FakeSeg(
+                    "Second sentence arrives later.",
+                    3.5,
+                    6.8,
+                    [
+                        _FakeWord("Second", 3.5, 4.1),
+                        _FakeWord("sentence", 4.2, 5.0),
+                        _FakeWord("arrives", 5.1, 5.8),
+                        _FakeWord("later.", 5.9, 6.8),
+                    ],
+                )
+
+            return _gen(), _FakeInfo()
+
+    engine = ASREngine()
+    engine._model = _FakeWhisperModel()
+    pcm = np.zeros(16000, dtype=np.float32)
+
+    result_box = []
+
+    def _run():
+        res = engine.transcribe(
+            pcm,
+            time_offset=0.0,
+            on_first_sentences=lambda sents: streamed_hits.append([s.text for s in sents]),
+        )
+        result_box.append(res)
+
+    t = threading.Thread(target=_run, daemon=True)
+    t.start()
+    deadline = time.monotonic() + 2.0
+    while not streamed_hits and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+    # First sentence MUST arrive BEFORE seg2 is even yielded by Whisper!
+    assert streamed_hits == [["First sentence is complete."]]
+    seg2_gate.set()
+    t.join(timeout=2.0)
+    assert len(result_box) == 1
+    assert len(result_box[0].raw_segments) == 2
+
+
+def test_pipeline_async_startup_split_and_parallel_translations(tmp_path, monkeypatch):
+    import numpy as np
+    from PySide6.QtCore import QCoreApplication
+    from livedub.dub import pipeline as pipe_mod
+    from livedub.dub.asr import ASRResult, ASREngine
+    from livedub.dub.sentences import Word
+    from livedub.utils.cancel import CancellationToken
+
+    _ = QCoreApplication.instance() or QCoreApplication([])
+    cfg = AppConfig()
+    cfg.dub.source_language = "en"
+    cfg.dub.target_language = "bn"
+    cfg.dub.startup_window_seconds = 14
+    cfg.dub.buffer_seconds = 20
+    cfg.dub.continuous_processing = True
+
+    cache = CacheManager(tmp_path / "cache")
+    timeline = DubTimeline()
+
+    class _FakeEdgeTTS:
+        def synthesize_cached(self, _c, txt, *_a, **_kw):
+            clip = tmp_path / f"clip_{abs(hash(txt))}.mp3"
+            clip.write_bytes(b"mp3")
+            return clip, 1.8
+
+    class _FakeAutoTTS:
+        def __init__(self):
+            self.edge = _FakeEdgeTTS()
+            self._mithi = type("M", (), {"is_available": staticmethod(lambda _l: False)})()
+            self.last_engine_used = "edge"
+
+        def synthesize_cached(self, c, txt, *a, **_kw):
+            return self.edge.synthesize_cached(c, txt)
+
+    startup_fired = threading.Event()
+    in_flight_lock = threading.Lock()
+    active_cnt = 0
+    max_concurrent = 0
+    seen_batches: list[list[str]] = []
+
+    class _ParallelTranslator:
+        name = "mock"
+        provider_name = "mock"
+
+        def translate(self, texts, _src, _dst, **_kw):
+            nonlocal active_cnt, max_concurrent
+            seen_batches.append(list(texts))
+            if texts == ["One."] or texts == ["One is ready."]:
+                return [t.rstrip(".") + "।" for t in texts]
+            # Wait for startup_ready on remaining batches to prove S0 doesn't wait behind them
+            assert startup_fired.wait(timeout=3.0)
+            with in_flight_lock:
+                active_cnt += 1
+                max_concurrent = max(max_concurrent, active_cnt)
+            try:
+                time.sleep(0.08)
+                return [t.rstrip(".") + "।" for t in texts]
+            finally:
+                with in_flight_lock:
+                    active_cnt -= 1
+
+    class _FakeASR:
+        is_loaded = True
+
+        def ensure_loaded(self, *a, **kw):
+            pass
+
+        def transcribe(self, _pcm, time_offset=0.0, **_kw):
+            if time_offset < 1.0:
+                words = [
+                    Word("One", 0.5, 1.0), Word("is", 1.1, 1.5), Word("ready.", 1.6, 3.0),
+                    Word("Two", 3.5, 4.0), Word("runs.", 4.1, 5.5),
+                    Word("Three", 6.0, 6.5), Word("runs.", 6.6, 8.0),
+                    Word("Four", 8.5, 9.0), Word("runs.", 9.1, 11.0),
+                ]
+            else:
+                words = [
+                    Word("Five", 11.5, 12.0), Word("runs.", 12.1, 14.0),
+                    Word("Six", 14.5, 15.0), Word("runs.", 15.1, 18.0),
+                ]
+            return ASRResult(words=words, language="en", language_probability=0.99, raw_segments=[])
+
+    monkeypatch.setattr(pipe_mod, "extract_audio_slice", lambda *_a, **_kw: np.zeros(3200, dtype=np.float32))
+    monkeypatch.setattr(ASREngine, "instance", classmethod(lambda cls: _FakeASR()))
+    monkeypatch.setattr(pipe_mod, "build_translator", lambda *_a, **_kw: _ParallelTranslator())
+
+    pipe = DubPipeline(cfg, cache, _FakeEdgeTTS(), timeline, tmp_path / "models")  # type: ignore[arg-type]
+    pipe._auto_tts = _FakeAutoTTS()  # type: ignore[assignment]
+    pipe.startup_ready.connect(lambda _g: startup_fired.set())
+    vid = tmp_path / "video.mp4"
+    vid.write_bytes(b"00")
+    try:
+        tok = CancellationToken(1)
+        pipe._generation = 1
+        pipe._cancel_token = tok
+        pipe._file_path = str(vid)
+        pipe._duration = 20.0
+        pipe._asr_worker(1, tok, 0.0)
+        assert startup_fired.is_set()
+        assert seen_batches[0] == ["One is ready."]
+        assert max_concurrent >= 2
+    finally:
+        pipe.shutdown()
+        cache.close()
+
+
 
 
 

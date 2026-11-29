@@ -804,6 +804,42 @@ def test_controller_applies_video_fast_forward_zone_and_restores_user_speed(tmp_
     assert mpv.speed == pytest.approx(1.0)
 
 
+def test_timeline_backfill_does_not_collapse_forward_ready_until(tmp_path: Path):
+    """Prefix backfill crossing window_start slightly must not reset ready_until or trip forward barrier."""
+    timeline = DubTimeline()
+    c_fwd = tmp_path / "fwd.mp3"
+    c_fwd.write_bytes(b"1")
+
+    timeline.reset(window_start=227.0)
+    s_fwd = DubSegment(
+        id=1,
+        src_start=227.2,
+        src_end=713.0,
+        src_text="forward",
+        dst_text="সামনে",
+        clip_path=c_fwd,
+        clip_duration=2.0,
+        status="ready",
+    )
+    timeline.add_segments([s_fwd])
+    timeline.mark_asr_window_done(713.0, is_last=False)
+    timeline.mark_forward_done()
+    assert timeline.ready_until == 713.0
+    assert timeline.barrier_position() == float("inf")
+
+    # Prefix backfill [0..227s] emits a trailing word ending slightly across 227.05 while pending
+    s_backfill = DubSegment(
+        id=2,
+        src_start=224.0,
+        src_end=227.3,
+        src_text="earlier",
+        status="pending",
+    )
+    timeline.add_segments([s_backfill])
+    assert timeline.ready_until == 713.0
+    assert timeline.barrier_position() == float("inf")
+
+
 
 
 
