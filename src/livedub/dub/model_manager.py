@@ -303,6 +303,11 @@ class ModelDownloadTask(QObject):
         except Exception as exc:
             logger.exception("Model download failed for %s", self.model_id)
             self.finished.emit(self.model_id, False, str(exc))
+        finally:
+            try:
+                sess.close()
+            except Exception:
+                pass
 
 
 class ModelManager(QObject):
@@ -412,6 +417,11 @@ class ModelManager(QObject):
         def _on_done(mid: str, _ok: bool, _msg: str) -> None:
             self._tasks.pop(mid, None)
             self.invalidate_cache(mid)
+            try:
+                task.setParent(None)
+                task.deleteLater()
+            except RuntimeError:
+                pass
 
         task.finished.connect(_on_done)
         task.start()

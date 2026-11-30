@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import re
+import requests
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -38,6 +39,15 @@ def _sleep_or_cancel(seconds: float, cancel_token: CancellationToken | None) -> 
         time.sleep(seconds)
 
 
+def _close_response(resp: Any) -> None:
+    close_fn = getattr(resp, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except Exception:
+            pass
+
+
 class Translator(ABC):
     """Abstract translation provider."""
 
@@ -46,6 +56,10 @@ class Translator(ABC):
     @abstractmethod
     def translate(self, texts: list[str], src: str, dst: str) -> list[str]:
         """Translate a list of strings from `src` to `dst`, preserving order and count."""
+
+    def close(self) -> None:
+        """Release any underlying HTTP sessions or pooled resources."""
+        return None
 
 
 def _normalize_lang_for_google(code: str) -> str:
@@ -61,6 +75,9 @@ class GoogleTranslatorProvider(Translator):
     def __init__(self, timeout_s: int = 10) -> None:
         self._timeout_s = timeout_s
         self._session = create_session(timeout_s)
+
+    def close(self) -> None:
+        _close_response(getattr(self, "_session", None))
 
     def _rate_limit(self, cancel_token: CancellationToken | None = None) -> None:
         global _GOOGLE_LAST_REQ_T
@@ -198,6 +215,9 @@ class LibreTranslateProvider(Translator):
         self._timeout_s = timeout_s
         self._session = create_session(timeout_s)
 
+    def close(self) -> None:
+        _close_response(getattr(self, "_session", None))
+
     def translate(self, texts: list[str], src: str, dst: str) -> list[str]:
         if not self._url:
             raise RuntimeError("LibreTranslate URL is not configured")
@@ -312,12 +332,21 @@ class AITranslatorProvider(Translator):
         self._fallback = GoogleTranslatorProvider(timeout_s=self._timeout_s)
         self._cooldown_until: float = 0.0
         self._primary_failures: int = 0
+        self._primary_probe_in_flight: bool = False
         self._fallback_cooldown_until: float = 0.0
+        self._fallback_failures: int = 0
+        self._reasoning_rejected_urls: set[str] = set()
         self._last_active_cache_id: str = self._primary.cache_id(is_fallback=False)
 
     @property
     def provider_cache_id(self) -> str:
         return self._primary.cache_id(is_fallback=False)
+
+    def close(self) -> None:
+        _close_response(getattr(self, "_session", None))
+        fb = getattr(self, "_fallback", None)
+        if fb is not None:
+            _close_response(fb)
 
     @property
     def active_provider_cache_id(self) -> str:
@@ -539,7 +568,7 @@ class AITranslatorProvider(Translator):
         timeout_override: int | None = None,
     ) -> str:
         ep = endpoint or self._primary
-        req_timeout = timeout_override or self._timeout_s
+        req_timeout = timeout_override or max(self._timeout_s, 35)
         base = ep.base_url
         url = base if base.endswith("/messages") else f"{base}/messages"
         headers = {
@@ -558,7 +587,14 @@ class AITranslatorProvider(Translator):
             if cancel_token is not None:
                 cancel_token.raise_if_cancelled()
             self._reserve_ai_request_slot(cancel_token)
-            resp = self._session.post(url, headers=headers, json=payload, timeout=req_timeout)
+            try:
+                resp = self._session.post(url, headers=headers, json=payload, timeout=req_timeout)
+            except requests.exceptions.Timeout:
+                if attempt == 0:
+                    logger.warning("Anthropic API request timed out (%ss); retrying once...", req_timeout)
+                    _sleep_or_cancel(1.0, cancel_token)
+                    continue
+                raise
             if resp.status_code == 429 or (resp.status_code in (500, 502, 503, 504) and attempt == 0):
                 wait_s = 2.0 * (attempt + 1)
                 logger.warning("Anthropic API HTTP %d; backing off for %.1fs...", resp.status_code, wait_s)
@@ -580,7 +616,7 @@ class AITranslatorProvider(Translator):
         timeout_override: int | None = None,
     ) -> str:
         ep = endpoint or self._primary
-        req_timeout = timeout_override or self._timeout_s
+        req_timeout = timeout_override or max(self._timeout_s, 35)
         base = ep.base_url
         ollama_native_url = self._local_ollama_chat_url(base)
         url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
@@ -631,17 +667,38 @@ class AITranslatorProvider(Translator):
                     return str(choices[0]["message"]["content"])
                 raise RuntimeError(f"Empty response from Ollama /api/chat: {data}")
 
-        payload: dict = {
+        payload: dict[str, Any] = {
             "model": ep.model,
             "max_tokens": self.MAX_OUTPUT_TOKENS,
             "messages": messages,
             "temperature": 0.4,
         }
+        lower_base = base.lower()
+        with self._state_lock:
+            disable_reasoning = (
+                ("tokenharbor.ai" in lower_base or "openrouter.ai" in lower_base)
+                and url not in self._reasoning_rejected_urls
+            )
+        if disable_reasoning:
+            payload["reasoning"] = {"enabled": False}
+
         for attempt in range(3):
             if cancel_token is not None:
                 cancel_token.raise_if_cancelled()
             self._reserve_ai_request_slot(cancel_token)
-            resp = self._session.post(url, headers=headers, json=payload, timeout=req_timeout)
+            try:
+                resp = self._session.post(url, headers=headers, json=payload, timeout=req_timeout)
+            except requests.exceptions.Timeout:
+                if attempt == 0:
+                    logger.warning("AI API request timed out (%ss); retrying once...", req_timeout)
+                    _sleep_or_cancel(1.0, cancel_token)
+                    continue
+                raise
+            if resp.status_code == 400 and "reasoning" in payload:
+                payload.pop("reasoning", None)
+                with self._state_lock:
+                    self._reasoning_rejected_urls.add(url)
+                continue
             if resp.status_code == 429 or (resp.status_code in (500, 502, 503, 504) and attempt == 0):
                 wait_s = 2.0 * (attempt + 1)
                 logger.warning("AI API HTTP %d; backing off for %.1fs...", resp.status_code, wait_s)
@@ -787,20 +844,32 @@ class AITranslatorProvider(Translator):
         now = time.monotonic()
 
         with self._state_lock:
-            primary_ready = self._primary.has_credentials and now >= self._cooldown_until
             is_probe = self._primary_failures > 0 and self._fallback_ai is not None
+            primary_ready = self._primary.has_credentials and now >= self._cooldown_until
+            claimed_probe = False
+            if primary_ready and is_probe:
+                if self._primary_probe_in_flight:
+                    primary_ready = False
+                else:
+                    self._primary_probe_in_flight = True
+                    claimed_probe = True
 
         # 1. Try Primary AI when credentials exist and primary is not in cooldown
         if primary_ready:
-            probe_timeout = min(self._timeout_s, 10) if is_probe else None
-            results, last_primary_exc, primary_cooldown = self._try_endpoint(
-                self._primary,
-                sys_prompt,
-                user_prompt,
-                len(texts),
-                cancel_token,
-                timeout_override=probe_timeout,
-            )
+            try:
+                probe_timeout = min(self._timeout_s, 10) if is_probe else None
+                results, last_primary_exc, primary_cooldown = self._try_endpoint(
+                    self._primary,
+                    sys_prompt,
+                    user_prompt,
+                    len(texts),
+                    cancel_token,
+                    timeout_override=probe_timeout,
+                )
+            finally:
+                if claimed_probe:
+                    with self._state_lock:
+                        self._primary_probe_in_flight = False
             if results is not None:
                 with self._state_lock:
                     was_recovering = self._primary_failures > 0
@@ -817,22 +886,27 @@ class AITranslatorProvider(Translator):
                 return results
 
             if primary_cooldown:
+                fail_now = time.monotonic()
+                log_cooldown: float | None = None
                 with self._state_lock:
-                    self._primary_failures += 1
-                    failures = self._primary_failures
-                    if self._fallback_ai is not None:
-                        cooldown_s = min(
-                            180.0, self._recovery_base_s * (2 ** min(failures - 1, 2))
-                        )
-                    else:
-                        cooldown_s = 45.0
-                    self._cooldown_until = time.monotonic() + cooldown_s
-                logger.warning(
-                    "Primary AI (%s) failed (%s); next primary check in %.0fs.",
-                    self._primary.model,
-                    last_primary_exc,
-                    cooldown_s,
-                )
+                    if fail_now >= self._cooldown_until:
+                        self._primary_failures += 1
+                        failures = self._primary_failures
+                        if self._fallback_ai is not None:
+                            cooldown_s = min(
+                                180.0, self._recovery_base_s * (2 ** min(failures - 1, 2))
+                            )
+                        else:
+                            cooldown_s = 45.0
+                        self._cooldown_until = fail_now + cooldown_s
+                        log_cooldown = cooldown_s
+                if log_cooldown is not None:
+                    logger.warning(
+                        "Primary AI (%s) failed (%s); next primary check in %.0fs.",
+                        self._primary.model,
+                        last_primary_exc,
+                        log_cooldown,
+                    )
             else:
                 logger.warning(
                     "Primary AI (%s) format issue (%s); falling back for this batch.",
@@ -855,6 +929,7 @@ class AITranslatorProvider(Translator):
             )
             if fb_results is not None:
                 with self._state_lock:
+                    self._fallback_failures = 0
                     self._fallback_cooldown_until = 0.0
                 self._set_active_cache_id(self._fallback_ai.cache_id(is_fallback=True))
                 self._fill_missing_items(fb_results, texts, src, dst, cancel_token)
@@ -863,7 +938,9 @@ class AITranslatorProvider(Translator):
 
             if fb_cooldown:
                 with self._state_lock:
-                    self._fallback_cooldown_until = time.monotonic() + 45.0
+                    self._fallback_failures += 1
+                    if self._fallback_failures >= 2:
+                        self._fallback_cooldown_until = time.monotonic() + 45.0
             logger.warning(
                 "Fallback AI (%s) failed (%s); falling back to Google Translate.",
                 self._fallback_ai.model,
@@ -958,6 +1035,14 @@ class CachedTranslator:
         self._provider = provider
         self._cache = cache
         self._retries = max(0, int(retries))
+
+    def close(self) -> None:
+        close_fn = getattr(self._provider, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
 
     @property
     def provider_name(self) -> str:

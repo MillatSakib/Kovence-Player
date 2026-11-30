@@ -53,6 +53,7 @@ class DubSegment:
     plan: ClipPlan | None = None
     clip_key: str | None = None
     clip_bytes: bytes | None = None
+    clip_rate: str | None = None
 
     def has_audio(self) -> bool:
         return self.clip_path is not None or self.clip_key is not None or self.clip_bytes is not None
@@ -149,6 +150,7 @@ class DubTimeline(QObject):
                 s for s in self._segments
                 if s.status == "ready" and s.has_audio()
             ]
+            self.registry.retain_ids({s.id for s in self._segments})
             self._rebuild_index_locked()
             self._window_start = pos
             self._asr_until = max(pos, float(covered_until)) if covered_until is not None else pos

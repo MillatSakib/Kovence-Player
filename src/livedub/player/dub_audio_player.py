@@ -6,6 +6,7 @@ import io
 import logging
 import math
 import threading
+import weakref
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -21,7 +22,7 @@ class _MemAudioStream:
     """Seekable in-memory byte stream for libmpv `dubmem://` playback (0 disk temp files)."""
 
     def __init__(self, data: bytes) -> None:
-        self._bio = io.BytesIO(data)
+        self._bio: io.BytesIO | None = io.BytesIO(data)
         self._size = len(data)
 
     @property
@@ -29,14 +30,22 @@ class _MemAudioStream:
         return self._size
 
     def read(self, size: int) -> bytes:
+        if self._bio is None:
+            return b""
         return self._bio.read(size)
 
     def seek(self, pos: int) -> int:
+        if self._bio is None:
+            return 0
         self._bio.seek(pos)
         return self._bio.tell()
 
     def close(self) -> None:
-        self._bio.close()
+        bio = self._bio
+        self._bio = None
+        self._size = 0
+        if bio is not None:
+            bio.close()
 
 
 class DubAudioPlayer(QObject):
@@ -56,6 +65,9 @@ class DubAudioPlayer(QObject):
         self._cache: CacheManager | None = cache
         self._mem_clips: dict[str, bytes] = {}
         self._mem_seq: int = 0
+        self._active_tempo: float = 1.0
+        self._audio_pos: float = 0.0
+        self._audio_dur: float = 0.0
 
     def set_cache(self, cache: CacheManager | None) -> None:
         self._cache = cache
@@ -84,19 +96,50 @@ class DubAudioPlayer(QObject):
             except Exception:
                 pass
 
+        self_ref = weakref.ref(self)
         if callable(getattr(inst, "register_stream_protocol", None)):
             @inst.register_stream_protocol("dubmem")
             def _open_mem_stream(uri: str):
+                player = self_ref()
+                if player is None:
+                    raise ValueError(f"DubAudioPlayer destroyed before reading {uri}")
                 token = uri.removeprefix("dubmem://")
-                with self._lock:
-                    data = self._mem_clips.get(token)
+                with player._lock:
+                    data = player._mem_clips.get(token)
                 if not data:
                     raise ValueError(f"Unknown or empty in-memory clip: {uri}")
                 return _MemAudioStream(data)
 
         @inst.event_callback("end-file")
         def _on_end_file(event):
-            self._handle_end_file(event)
+            player = self_ref()
+            if player is not None:
+                player._handle_end_file(event)
+
+        if callable(getattr(inst, "property_observer", None)):
+            @inst.property_observer("time-pos")
+            def _on_audio_time(_name, val):
+                player = self_ref()
+                if player is None or val is None:
+                    return
+                try:
+                    pos = float(val)
+                except (TypeError, ValueError):
+                    return
+                if math.isfinite(pos) and pos >= 0.0:
+                    player._audio_pos = pos
+
+            @inst.property_observer("duration")
+            def _on_audio_dur(_name, val):
+                player = self_ref()
+                if player is None or val is None:
+                    return
+                try:
+                    dur = float(val)
+                except (TypeError, ValueError):
+                    return
+                if math.isfinite(dur) and dur > 0.0:
+                    player._audio_dur = dur
 
         with self._lock:
             if self._mpv is None:
@@ -136,6 +179,8 @@ class DubAudioPlayer(QObject):
             seg_id = self._current_seg_id
             self._current_seg_id = None
             self._is_idle = True
+            self._audio_pos = 0.0
+            self._audio_dur = 0.0
         if seg_id is not None:
             try:
                 self.finished.emit(seg_id)
@@ -214,9 +259,14 @@ class DubAudioPlayer(QObject):
                 load_target = f"dubmem://{mem_token}"
 
         safe_tempo = float(tempo) if math.isfinite(float(tempo)) else 1.0
+        clamped_tempo = max(0.5, min(2.5, safe_tempo))
+        with self._lock:
+            self._active_tempo = clamped_tempo
+            self._audio_pos = 0.0
+            self._audio_dur = 0.0
         try:
             inst = self._ensure_mpv()
-            inst.speed = max(0.5, min(2.5, safe_tempo))
+            inst.speed = clamped_tempo
             inst.volume = self._desired_volume
             inst.pause = False
             inst.loadfile(load_target, "replace")
@@ -227,7 +277,42 @@ class DubAudioPlayer(QObject):
                     self._mem_clips.pop(mem_token, None)
                 self._current_seg_id = None
                 self._is_idle = True
+                self._audio_pos = 0.0
+                self._audio_dur = 0.0
             self.finished.emit(seg_id)
+
+    def set_tempo(self, tempo: float) -> None:
+        """Dynamically update playback tempo of the currently active dub clip."""
+        try:
+            f_tempo = float(tempo)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(f_tempo):
+            return
+        clamped = max(0.5, min(2.5, f_tempo))
+        with self._lock:
+            if self._is_idle or self._mpv is None or abs(self._active_tempo - clamped) <= 0.015:
+                return
+            self._active_tempo = clamped
+            inst = self._mpv
+        try:
+            inst.speed = clamped
+        except Exception:
+            pass
+
+    def remaining_audio_seconds(self) -> float | None:
+        """Return unscaled seconds remaining in the currently active clip, or None if unavailable."""
+        with self._lock:
+            if self._is_idle or self._audio_dur <= 0.0:
+                return None
+            return max(0.0, self._audio_dur - self._audio_pos)
+
+    def remaining_wall_seconds(self) -> float | None:
+        """Return real wall-clock seconds remaining in the currently active clip at active tempo."""
+        with self._lock:
+            if self._is_idle or self._audio_dur <= 0.0:
+                return None
+            return max(0.0, self._audio_dur - self._audio_pos) / max(0.5, self._active_tempo)
 
     def pause(self) -> None:
         if self._mpv is None:
@@ -249,6 +334,8 @@ class DubAudioPlayer(QObject):
         with self._lock:
             self._current_seg_id = None
             self._is_idle = True
+            self._audio_pos = 0.0
+            self._audio_dur = 0.0
             self._mem_clips.clear()
         if self._mpv is None:
             return
@@ -294,3 +381,18 @@ class DubAudioPlayer(QObject):
                 inst.terminate()
             except Exception:
                 pass
+            ns = getattr(inst, "__dict__", {})
+            for attr in (
+                "_event_callbacks",
+                "_property_handlers",
+                "_command_reply_callbacks",
+                "_quit_handlers",
+                "_stream_protocol_cbs",
+                "_stream_protocol_frontends",
+                "_python_streams",
+            ):
+                coll = ns.get(attr)
+                if isinstance(coll, (dict, list, set)):
+                    coll.clear()
+            if "_log_handler" in ns:
+                ns["_log_handler"] = None

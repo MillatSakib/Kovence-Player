@@ -97,6 +97,16 @@ class DubSegmentRegistry:
                 ],
             }
 
+    def retain_ids(self, keep_ids: set[int]) -> None:
+        with self._lock:
+            removed = [sid for sid in self._by_id if sid not in keep_ids]
+            if not removed:
+                return
+            for sid in removed:
+                self._by_id.pop(sid, None)
+            self._segments = list(self._by_id.values())
+            self._rebuild_index_locked()
+
     def clear(self) -> None:
         with self._lock:
             self._by_id.clear()

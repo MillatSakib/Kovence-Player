@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import subprocess
+import threading
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import IO, TYPE_CHECKING
 
 from .audio_extract import find_ffmpeg
 from .planner import compute_target_slot_seconds
@@ -18,6 +20,73 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 EXPORT_SAMPLE_RATE = 24000
+_PCM_CHUNK_BYTES = 65536
+_ZERO_PCM_CHUNK = b"\x00" * _PCM_CHUNK_BYTES
+
+
+def _write_zero_pcm(pipe: IO[bytes], n_bytes: int) -> None:
+    """Write `n_bytes` (rounded down to 2-byte s16le sample boundary) without large allocations."""
+    rem = (max(0, int(n_bytes)) // 2) * 2
+    mv = memoryview(_ZERO_PCM_CHUNK)
+    while rem > 0:
+        step = min(rem, _PCM_CHUNK_BYTES)
+        pipe.write(mv[:step])
+        rem -= step
+
+
+def _write_pcm_chunked(pipe: IO[bytes], pcm_bytes: bytes, n_bytes: int) -> None:
+    mv = memoryview(pcm_bytes)[:n_bytes]
+    for off in range(0, n_bytes, _PCM_CHUNK_BYTES):
+        pipe.write(mv[off : off + _PCM_CHUNK_BYTES])
+
+
+def _decode_seg_pcm(
+    ffmpeg: str,
+    clip_bytes: bytes | None,
+    clip_path: Path | None,
+    tempo: float,
+    creationflags: int,
+) -> bytes | None:
+    cmd = [
+        ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+        "-i", "pipe:0" if clip_bytes is not None else str(clip_path),
+    ]
+    if abs(tempo - 1.0) > 0.01:
+        cmd += ["-filter:a", f"atempo={tempo:.3f}"]
+    cmd += ["-ac", "1", "-ar", str(EXPORT_SAMPLE_RATE), "-f", "s16le", "-"]
+
+    run_kw: dict = {
+        "capture_output": True,
+        "timeout": 60,
+        "check": True,
+        "creationflags": creationflags,
+    }
+    if clip_bytes is not None:
+        run_kw["input"] = clip_bytes
+    proc_res = subprocess.run(cmd, **run_kw)
+    return proc_res.stdout
+
+
+def _close_proc_cleanly(proc: subprocess.Popen | None) -> None:
+    if proc is None:
+        return
+    for pipe in (getattr(proc, "stdin", None), getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+        if pipe is not None:
+            try:
+                pipe.close()
+            except OSError:
+                pass
+    poll_fn = getattr(proc, "poll", None)
+    wait_fn = getattr(proc, "wait", None)
+    if callable(poll_fn) and callable(wait_fn) and poll_fn() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            wait_fn(timeout=2.0)
+        except Exception:
+            pass
 
 
 def dub_audio_sidecar_path(file_path: str) -> Path | None:
@@ -86,10 +155,12 @@ def export_dub_opus(
 
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = out_path.with_name(f".{out_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    enc_proc: subprocess.Popen | None = None
 
     try:
-        pcm_timeline = bytearray()
         decoded_clips = 0
+        written_bytes = 0
         prev_end_s = 0.0
         min_spd = max(0.5, min(1.0, float(min_audio_speed)))
         max_spd = max(1.0, float(max_audio_speed))
@@ -112,69 +183,78 @@ def export_dub_opus(
                 need = 0.0
             tempo = 1.0 if need <= 0.0 else max(min_spd, min(need / available, max_spd))
 
-            cmd = [
-                ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
-                "-i", "pipe:0" if clip_bytes is not None else str(clip_path),
-            ]
-            if abs(tempo - 1.0) > 0.01:
-                cmd += ["-filter:a", f"atempo={tempo:.3f}"]
-            cmd += ["-ac", "1", "-ar", str(EXPORT_SAMPLE_RATE), "-f", "s16le", "-"]
-
             try:
-                run_kw: dict = {
-                    "capture_output": True,
-                    "timeout": 60,
-                    "check": True,
-                    "creationflags": creationflags,
-                }
-                if clip_bytes is not None:
-                    run_kw["input"] = clip_bytes
-                proc_res = subprocess.run(cmd, **run_kw)
-                pcm_bytes = proc_res.stdout
+                pcm_bytes = _decode_seg_pcm(ffmpeg, clip_bytes, clip_path, tempo, creationflags)
             except (subprocess.SubprocessError, OSError) as clip_exc:
                 logger.warning("Skipping corrupt/unreadable dub clip (%s): %s", seg.clip_key or seg.clip_path, clip_exc)
                 continue
+            finally:
+                clip_bytes = None
             if not pcm_bytes:
                 continue
 
             usable = (len(pcm_bytes) // 2) * 2
             if usable <= 0:
                 continue
+
+            if enc_proc is None:
+                enc_cmd = [
+                    ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                    "-f", "s16le", "-ar", str(EXPORT_SAMPLE_RATE), "-ac", "1",
+                    "-i", "pipe:0",
+                    "-c:a", "libopus", "-b:a", "32k", "-vbr", "on", "-application", "voip",
+                    "-f", "opus",
+                    str(tmp_out),
+                ]
+                enc_proc = subprocess.Popen(
+                    enc_cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    creationflags=creationflags,
+                )
+
+            assert enc_proc.stdin is not None
             start_s = max(0.0, float(seg.src_start), prev_end_s)
             byte_offset = int(start_s * EXPORT_SAMPLE_RATE) * 2
-            if len(pcm_timeline) < byte_offset:
-                pcm_timeline.extend(b"\x00" * (byte_offset - len(pcm_timeline)))
-            elif len(pcm_timeline) > byte_offset:
-                del pcm_timeline[byte_offset:]
-            pcm_timeline.extend(pcm_bytes[:usable])
+            if written_bytes < byte_offset:
+                gap_bytes = byte_offset - written_bytes
+                _write_zero_pcm(enc_proc.stdin, gap_bytes)
+                written_bytes += (gap_bytes // 2) * 2
+
+            _write_pcm_chunked(enc_proc.stdin, pcm_bytes, usable)
+            written_bytes += usable
+            del pcm_bytes
             clip_eff_s = (usable / 2) / EXPORT_SAMPLE_RATE
             prev_end_s = start_s + clip_eff_s + gap
             decoded_clips += 1
 
-        if decoded_clips == 0:
+        if decoded_clips == 0 or enc_proc is None:
             return False
 
-        if len(pcm_timeline) < total_bytes:
-            pcm_timeline.extend(b"\x00" * (total_bytes - len(pcm_timeline)))
+        assert enc_proc.stdin is not None
+        if written_bytes < total_bytes:
+            _write_zero_pcm(enc_proc.stdin, total_bytes - written_bytes)
 
-        enc_cmd = [
-            ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-            "-f", "s16le", "-ar", str(EXPORT_SAMPLE_RATE), "-ac", "1",
-            "-i", "pipe:0",
-            "-c:a", "libopus", "-b:a", "32k", "-vbr", "on", "-application", "voip",
-            "-f", "opus",
-            str(out_path),
-        ]
-        subprocess.run(
-            enc_cmd,
-            input=bytes(pcm_timeline),
-            capture_output=True,
-            timeout=300,
-            check=True,
-            creationflags=creationflags,
-        )
+        try:
+            enc_proc.stdin.close()
+        except OSError:
+            pass
+        enc_proc.stdin = None
+        _, enc_err = enc_proc.communicate(timeout=300)
+        if enc_proc.returncode != 0:
+            err_txt = enc_err.decode("utf-8", errors="replace").strip() if enc_err else ""
+            raise RuntimeError(f"ffmpeg opus encode failed (code {enc_proc.returncode}): {err_txt}")
+
+        os.replace(tmp_out, out_path)
         logger.info("Exported compressed dub audio: %s (%.1f KB)", out_path, out_path.stat().st_size / 1024.0)
         return True
     except Exception as exc:
         logger.warning("Failed to export .dub.opus: %s", exc)
         return False
+    finally:
+        _close_proc_cleanly(enc_proc)
+        try:
+            tmp_out.unlink(missing_ok=True)
+        except OSError:
+            pass

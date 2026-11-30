@@ -19,7 +19,7 @@ from typing import Callable, Generic, Literal, TypeVar
 from PySide6.QtCore import QObject, Signal
 
 from ..config import AppConfig
-from ..constants import LANGUAGE_NAMES
+from ..constants import FALLBACK_VOICES, LANGUAGE_NAMES
 from ..utils.cancel import CancellationToken, CancelledError
 from .asr import ASREngine
 from .audio_export import dub_audio_sidecar_path, export_dub_opus
@@ -41,7 +41,10 @@ from .tts import (
     AutoTTSProvider,
     EdgeTTSProvider,
     OfflineTTSUnavailableError,
+    _is_edge_no_audio_error,
     fallback_sibling_edge_voice,
+    infer_cached_tts_rate,
+    is_sane_tts_duration,
     maybe_fit_cached_tts_bytes,
     maybe_fit_cached_tts_clip,
     normalize_tts_text,
@@ -62,6 +65,42 @@ def _is_sound_tag_text(txt: str | None) -> bool:
     return bool(_SOUND_TAG_ONLY_RE.match((txt or "").strip()))
 
 
+def _close_translator_safe(tr: Translator | None) -> None:
+    if tr is None:
+        return
+    close_fn = getattr(tr, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except Exception:
+            pass
+
+
+def _put_q_or_stale(q: queue.Queue[object], item: object, is_stale_fn: Callable[[], bool]) -> bool:
+    while not is_stale_fn():
+        try:
+            q.put(item, timeout=0.15)
+            return True
+        except queue.Full:
+            continue
+    return False
+
+
+def _put_stop_safe(q: queue.Queue[object], sentinel: object) -> None:
+    try:
+        q.put(sentinel, timeout=0.2)
+    except queue.Full:
+        # Discard oldest buffered work item when downstream stalled/cancelled so shutdown never blocks.
+        try:
+            q.get_nowait()
+        except queue.Empty:
+            pass
+        try:
+            q.put_nowait(sentinel)
+        except queue.Full:
+            pass
+
+
 @dataclass
 class _RangeTranslateContext:
     """Per-range sequential gate and reusable translator preserving sliding context."""
@@ -71,6 +110,47 @@ class _RangeTranslateContext:
     translator: Translator | None = None
     cfg_sig: tuple | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+@dataclass
+class _WorkUnit:
+    """Chronological scheduling unit inside a playback zone."""
+
+    kind: Literal["preserved", "uncovered"]
+    start_t: float
+    end_t: float
+    segs: list[DubSegment] = field(default_factory=list)
+
+
+def _interleave_zone_units(
+    incomplete_segs: list[DubSegment],
+    uncovered_spans: list[tuple[float, float]],
+) -> list[_WorkUnit]:
+    """Interleave sorted incomplete preserved segments and uncovered ASR spans chronologically."""
+    ordered_segs = sorted(incomplete_segs, key=lambda s: s.src_start)
+    ordered_spans = sorted(uncovered_spans, key=lambda pair: pair[0])
+    units: list[_WorkUnit] = []
+    seg_idx = 0
+    n_segs = len(ordered_segs)
+
+    for rs, re in ordered_spans:
+        buf: list[DubSegment] = []
+        while seg_idx < n_segs and ordered_segs[seg_idx].src_start <= (rs + 0.05):
+            buf.append(ordered_segs[seg_idx])
+            seg_idx += 1
+        if buf:
+            units.append(
+                _WorkUnit(kind="preserved", start_t=buf[0].src_start, end_t=buf[-1].src_end, segs=buf)
+            )
+        if re > rs + 0.05:
+            units.append(_WorkUnit(kind="uncovered", start_t=rs, end_t=re))
+
+    if seg_idx < n_segs:
+        rem = ordered_segs[seg_idx:]
+        units.append(
+            _WorkUnit(kind="preserved", start_t=rem[0].src_start, end_t=rem[-1].src_end, segs=rem)
+        )
+    return units
 
 
 _T = TypeVar("_T")
@@ -133,6 +213,9 @@ class _OrderedSlidingWindow(Generic[_T, _R]):
             with self._cv:
                 self._in_flight = max(0, self._in_flight - 1)
                 self._head_seq = max(self._head_seq, seq + 1)
+                stale_keys = [k for k in self._completed if k < self._head_seq]
+                for k in stale_keys:
+                    self._completed.pop(k, None)
                 self._cv.notify_all()
             return False
         return True
@@ -189,16 +272,20 @@ class _OrderedSlidingWindow(Generic[_T, _R]):
                     self._cv.notify_all()
 
     def drain(self) -> None:
-        while True:
-            self._try_commit_head()
+        try:
+            while True:
+                self._try_commit_head()
+                with self._cv:
+                    if self._is_stale():
+                        break
+                    if self._fatal_exc is not None and self._in_flight == 0 and not self._completed:
+                        break
+                    if self._in_flight == 0 and self._head_seq >= self._next_seq and not self._completed:
+                        break
+                    self._cv.wait(timeout=0.12)
+        finally:
             with self._cv:
-                if self._is_stale():
-                    break
-                if self._fatal_exc is not None and self._in_flight == 0 and not self._completed:
-                    break
-                if self._in_flight == 0 and self._head_seq >= self._next_seq and not self._completed:
-                    break
-                self._cv.wait(timeout=0.12)
+                self._completed.clear()
 
 
 @dataclass
@@ -209,6 +296,7 @@ class _TTSSynthOutcome:
     clip_key: str | None = None
     clip_bytes: bytes | None = None
     clip_duration: float | None = None
+    clip_rate: str | None = None
     recovered_dst_text: str | None = None
     engine_used: str | None = None
     coverage_span: tuple[float, float] | None = None
@@ -240,6 +328,7 @@ class _TTSErrorPool:
     """Background self-healing TTS retry pool with playhead-proximity priority & round-robin."""
 
     MAX_ROUNDS = 6
+    _WORKER_COUNT = 2
 
     def __init__(self, pipeline: "DubPipeline", gen: int, token: CancellationToken) -> None:
         self._pipeline = pipeline
@@ -247,11 +336,13 @@ class _TTSErrorPool:
         self._token = token
         self._cv = threading.Condition()
         self._items: dict[int, _DeferredTTSItem] = {}
+        self._exhausted_ids: set[int] = set()
+        self._in_flight_ids: set[int] = set()
         self._next_seq = 0
         self._rr_cursor = -1
         self._discovery_done = False
         self._sidecar_path: Path | None = None
-        self._thread: threading.Thread | None = None
+        self._threads: list[threading.Thread] = []
 
     def set_sidecar_path(self, sidecar: Path | None) -> None:
         with self._cv:
@@ -261,20 +352,23 @@ class _TTSErrorPool:
         if self._pipeline._is_stale(self._gen, self._token):
             return
         with self._cv:
-            if seg.id not in self._items:
+            if seg.id not in self._items and seg.id not in self._exhausted_ids:
                 self._items[seg.id] = _DeferredTTSItem(
                     seg=seg,
                     target_dur_s=target_dur_s,
                     seq_order=self._next_seq,
                 )
                 self._next_seq += 1
-            if self._thread is None or not self._thread.is_alive():
-                self._thread = threading.Thread(
+            self._threads = [t for t in self._threads if t.is_alive()]
+            while len(self._threads) < self._WORKER_COUNT:
+                idx = len(self._threads)
+                th = threading.Thread(
                     target=self._run_loop,
-                    name=f"DubErrPool-g{self._gen}",
+                    name=f"DubErrPool-g{self._gen}-w{idx}",
                     daemon=True,
                 )
-                self._thread.start()
+                self._threads.append(th)
+                th.start()
             self._cv.notify_all()
 
     def mark_discovery_done(self) -> None:
@@ -309,7 +403,10 @@ class _TTSErrorPool:
             return sum(1 for it in self._items.values() if not it.exhausted)
 
     def _pick_next_locked(self, now: float) -> tuple[_DeferredTTSItem | None, float]:
-        active = [it for it in self._items.values() if not it.exhausted]
+        active = [
+            it for it in self._items.values()
+            if not it.exhausted and it.seg.id not in self._in_flight_ids
+        ]
         if not active:
             return None, 0.5
         ready = [it for it in active if it.next_retry_at <= now]
@@ -340,7 +437,14 @@ class _TTSErrorPool:
         sibling = fallback_sibling_edge_voice(self._pipeline._cfg.tts.voice)
         mithi_avail = self._pipeline._mithi_available()
         if attempt_no <= 0:
-            return {"max_attempts": 2, "attempt_timeout_s": 14.0, "override_rate": "+0%"}
+            strat: dict[str, object] = {
+                "max_attempts": 1,
+                "attempt_timeout_s": 12.0,
+                "override_rate": "+0%",
+            }
+            if sibling and self._pipeline._is_edge_primary_unhealthy(self._pipeline._cfg.tts.voice):
+                strat["override_voice"] = sibling
+            return strat
         if attempt_no == 1:
             if sibling:
                 return {
@@ -385,40 +489,54 @@ class _TTSErrorPool:
             with self._cv:
                 item, wait_s = self._pick_next_locked(time.monotonic())
                 if item is None:
-                    if self._discovery_done and not any(not it.exhausted for it in self._items.values()):
+                    has_remaining = any(not it.exhausted for it in self._items.values())
+                    if self._discovery_done and not has_remaining:
                         break
                     self._cv.wait(timeout=wait_s)
                     continue
                 attempt_no = item.attempts
                 seg = item.seg
                 target_dur_s = item.target_dur_s
+                self._in_flight_ids.add(seg.id)
                 others_ready = sum(
                     1
                     for it in self._items.values()
                     if not it.exhausted and it.seg.id != seg.id
                 )
 
-            strat = self._strategy_for_attempt(seg, attempt_no)
-            outcome = self._pipeline._prepare_segment_tts(
-                seg,
-                target_dur_s,
-                self._gen,
-                self._token,
-                max_attempts=int(strat["max_attempts"]),  # type: ignore[arg-type]
-                attempt_timeout_s=float(strat["attempt_timeout_s"]),  # type: ignore[arg-type]
-                override_rate=strat.get("override_rate"),  # type: ignore[arg-type]
-                override_engine=strat.get("override_engine"),  # type: ignore[arg-type]
-                override_text=strat.get("override_text"),  # type: ignore[arg-type]
-                override_voice=strat.get("override_voice"),  # type: ignore[arg-type]
-            )
+            try:
+                strat = self._strategy_for_attempt(seg, attempt_no)
+                outcome = self._pipeline._prepare_segment_tts(
+                    seg,
+                    target_dur_s,
+                    self._gen,
+                    self._token,
+                    max_attempts=int(strat["max_attempts"]),  # type: ignore[arg-type]
+                    attempt_timeout_s=float(strat["attempt_timeout_s"]),  # type: ignore[arg-type]
+                    override_rate=strat.get("override_rate"),  # type: ignore[arg-type]
+                    override_engine=strat.get("override_engine"),  # type: ignore[arg-type]
+                    override_text=strat.get("override_text"),  # type: ignore[arg-type]
+                    override_voice=strat.get("override_voice"),  # type: ignore[arg-type]
+                )
+            except Exception:
+                with self._cv:
+                    self._in_flight_ids.discard(seg.id)
+                    self._cv.notify_all()
+                raise
+
             if outcome.cancelled_or_stale or self._pipeline._is_stale(self._gen, self._token):
+                with self._cv:
+                    self._in_flight_ids.discard(seg.id)
+                    self._cv.notify_all()
                 break
 
             if not outcome.had_failure and outcome.new_status == "ready":
                 with self._cv:
+                    self._in_flight_ids.discard(seg.id)
                     self._items.pop(seg.id, None)
                     done_all = self._discovery_done and len(self._items) == 0
                     sidecar = self._sidecar_path
+                    self._cv.notify_all()
                 self._pipeline._commit_segment_tts(outcome, self._gen, self._token)
                 self._pipeline._save_partial_sidecar_throttled()
                 if done_all:
@@ -426,11 +544,14 @@ class _TTSErrorPool:
                     break
             else:
                 with self._cv:
+                    self._in_flight_ids.discard(seg.id)
                     cur = self._items.get(seg.id)
                     if cur is not None:
                         cur.attempts += 1
                         if cur.attempts >= self.MAX_ROUNDS:
                             cur.exhausted = True
+                            self._items.pop(seg.id, None)
+                            self._exhausted_ids.add(seg.id)
                             logger.warning(
                                 "TTS error pool exhausted %d recovery rounds for seg %d [%.1f..%.1fs]",
                                 self.MAX_ROUNDS,
@@ -441,6 +562,7 @@ class _TTSErrorPool:
                         else:
                             cooldown_s = min(15.0, 1.5 * (2 ** min(cur.attempts - 1, 3)))
                             cur.next_retry_at = time.monotonic() + cooldown_s
+                    self._cv.notify_all()
                 if others_ready > 0 and not self._pipeline._is_stale(self._gen, self._token):
                     try:
                         self._token.sleep(0.25)
@@ -500,6 +622,7 @@ class DubPipeline(QObject):
         self._audio_track: int = 0
         self._playhead: float = 0.0
         self._playhead_cv = threading.Condition()
+        self._tts_progress_cv = threading.Condition()
 
         self._detected_src_lang: str | None = None
         self._lang_votes: dict[str, int] = {}
@@ -512,10 +635,116 @@ class DubPipeline(QObject):
         self._skipped_error_spans: list[tuple[float, float]] = []
         self._active_range_ctxs: list[_RangeTranslateContext] = []
         self._error_pool: _TTSErrorPool | None = None
+        self._resume_thread: threading.Thread | None = None
+        self._edge_health_lock = threading.Lock()
+        self._edge_health_voice: str = (cfg.tts.voice or "").strip().lower()
+        self._edge_primary_fail_streak: int = 0
+        self._edge_prefer_sibling_until: float = 0.0
+        self._edge_probe_in_flight: bool = False
         self._state_owner_key: tuple[str, str, int, str] | None = None
         self._state_save_lock = threading.Lock()
         self._last_state_save_ts: float = 0.0
         self._loaded_state_complete: bool = False
+
+    def _emit_startup_ready_once(self, gen: int, token: CancellationToken) -> None:
+        should_emit = False
+        with self._lock:
+            if not self._is_stale(gen, token) and not self._startup_emitted:
+                self._startup_emitted = True
+                should_emit = True
+        if should_emit:
+            self.startup_ready.emit(gen)
+
+    def _is_edge_primary_unhealthy(self, configured_voice: str) -> bool:
+        norm = (configured_voice or "").strip().lower()
+        with self._edge_health_lock:
+            if norm != self._edge_health_voice:
+                return False
+            return time.monotonic() < self._edge_prefer_sibling_until
+
+    def _select_edge_voice_for_attempt(self, configured_voice: str) -> tuple[str, bool, bool]:
+        """Choose configured Edge voice or healthy sibling during temporary primary degradation."""
+        sibling = fallback_sibling_edge_voice(configured_voice)
+        if not sibling:
+            return configured_voice, True, False
+        norm = (configured_voice or "").strip().lower()
+        now = time.monotonic()
+        with self._edge_health_lock:
+            if norm != self._edge_health_voice:
+                self._edge_health_voice = norm
+                self._edge_primary_fail_streak = 0
+                self._edge_prefer_sibling_until = 0.0
+                self._edge_probe_in_flight = False
+                return configured_voice, True, False
+            if now < self._edge_prefer_sibling_until:
+                return sibling, False, False
+            if self._edge_prefer_sibling_until > 0.0:
+                if not self._edge_probe_in_flight:
+                    self._edge_probe_in_flight = True
+                    return configured_voice, True, True
+                return sibling, False, False
+        return configured_voice, True, False
+
+    def _record_edge_voice_outcome(
+        self,
+        used_voice: str,
+        configured_voice: str,
+        ok: bool,
+        *,
+        is_recovery_probe: bool = False,
+    ) -> None:
+        norm_cfg = (configured_voice or "").strip().lower()
+        norm_used = (used_voice or "").strip().lower()
+        with self._edge_health_lock:
+            if is_recovery_probe:
+                self._edge_probe_in_flight = False
+            if norm_cfg != self._edge_health_voice:
+                self._edge_health_voice = norm_cfg
+                self._edge_primary_fail_streak = 0
+                self._edge_prefer_sibling_until = 0.0
+            if norm_used == norm_cfg:
+                if ok:
+                    self._edge_primary_fail_streak = 0
+                    self._edge_prefer_sibling_until = 0.0
+                else:
+                    self._edge_primary_fail_streak += 1
+                    if self._edge_primary_fail_streak >= 2:
+                        self._edge_prefer_sibling_until = time.monotonic() + 90.0
+
+    def _heal_asr_silent_gaps_into_coverage(self) -> bool:
+        """Merge silent gaps inside ASR-covered spans whose bounding segments are already TTS-processed."""
+        asr_ivs = self._asr_coverage.get_covered_intervals()
+        if not asr_ivs:
+            return False
+        segs = sorted(self._timeline.get_all(), key=lambda s: s.src_start)
+        added = False
+        for a_iv in asr_ivs:
+            in_span = [
+                s for s in segs
+                if s.src_end > (a_iv.start - 0.1) and s.src_start < (a_iv.end + 0.1)
+            ]
+            if not in_span:
+                continue
+            first = in_span[0]
+            if first.src_start > a_iv.start + 0.01 and first.status in ("ready", "failed"):
+                if not self._coverage.is_covered(a_iv.start, first.src_start):
+                    self._coverage.add_interval(a_iv.start, first.src_start)
+                    added = True
+            for cur_s, nxt_s in zip(in_span, in_span[1:]):
+                if (
+                    nxt_s.src_start > cur_s.src_end + 0.01
+                    and cur_s.status in ("ready", "failed")
+                    and nxt_s.status in ("ready", "failed")
+                ):
+                    if not self._coverage.is_covered(cur_s.src_end, nxt_s.src_start):
+                        self._coverage.add_interval(cur_s.src_end, nxt_s.src_start)
+                        added = True
+            last = in_span[-1]
+            if a_iv.end > last.src_end + 0.01 and last.status in ("ready", "failed"):
+                if not self._coverage.is_covered(last.src_end, a_iv.end):
+                    self._coverage.add_interval(last.src_end, a_iv.end)
+                    added = True
+        return added
 
     @property
     def generation(self) -> int:
@@ -538,13 +767,22 @@ class DubPipeline(QObject):
     def update_config(self, cfg: AppConfig) -> None:
         self._cfg = cfg
 
+    def _notify_tts_progress(self) -> None:
+        with self._tts_progress_cv:
+            self._tts_progress_cv.notify_all()
+
     def _wake_range_contexts_locked(self) -> None:
         for rctx in self._active_range_ctxs:
+            with rctx.lock:
+                prev_tr = rctx.translator
+                rctx.translator = None
+            _close_translator_safe(prev_tr)
             with rctx.cv:
                 rctx.cv.notify_all()
         self._active_range_ctxs.clear()
         if self._error_pool is not None:
             self._error_pool.wake()
+        self._notify_tts_progress()
 
     def is_position_covered(self, pos: float) -> bool:
         """Return True if `pos` is already covered in the rendered coverage ledger."""
@@ -570,6 +808,11 @@ class DubPipeline(QObject):
         ready_merged = merge_intervals(ready_raw, tolerance=0.5)
 
         all_segs = self._timeline.get_all()
+        incomplete_speech = [
+            (s.src_start, s.src_end)
+            for s in all_segs
+            if s.status in ("pending", "translated")
+        ]
         failed_speech = [
             (s.src_start, s.src_end)
             for s in all_segs
@@ -577,7 +820,7 @@ class DubPipeline(QObject):
         ]
         with self._lock:
             skipped_spans = list(self._skipped_error_spans)
-        blocked = [*failed_speech, *skipped_spans]
+        blocked = [*incomplete_speech, *failed_speech, *skipped_spans]
         if blocked:
             ready_merged = subtract_intervals(ready_merged, blocked)
 
@@ -671,6 +914,7 @@ class DubPipeline(QObject):
                     "clip_key": s.clip_key,
                     "clip_path": str(s.clip_path) if s.clip_path is not None else None,
                     "clip_duration": s.clip_duration,
+                    "clip_rate": s.clip_rate,
                 }
                 for s in sorted(all_segs, key=lambda x: x.src_start)
                 if (s.src_text or "").strip()
@@ -681,6 +925,82 @@ class DubPipeline(QObject):
             self._cache.put_dub_state(make_dub_state_key(*owner), payload)
         except Exception as exc:
             logger.debug("Dub state persist error: %s", exc)
+
+    def _candidate_voices_for_rate_lookup(self) -> tuple[str, ...]:
+        """Return candidate Edge/Mithi voice identifiers used for TTS cache hashing."""
+        voices: list[str] = []
+        target_lang = (self._cfg.dub.target_language or "bn").strip()
+        cfg_v = (self._cfg.tts.voice or "").strip()
+        if cfg_v:
+            voices.append(cfg_v)
+        sib = fallback_sibling_edge_voice(cfg_v)
+        if sib and sib not in voices:
+            voices.append(sib)
+        for v_entry in FALLBACK_VOICES.get(target_lang, ()):
+            v_short = str(v_entry[0]).strip()
+            if v_short and v_short not in voices:
+                voices.append(v_short)
+        mithi_v = (self._cfg.tts.mithi_voice or "").strip()
+        for mv in (mithi_v, "satvik", "charvi", "prashant"):
+            if not mv:
+                continue
+            prefixed = f"mithi:{target_lang}:{mv}"
+            if prefixed not in voices:
+                voices.append(prefixed)
+            if mv not in voices:
+                voices.append(mv)
+        return tuple(voices)
+
+    def has_corrupt_saved_clips(self, file_path: str, duration: float, audio_track: int = 0) -> bool:
+        """Return True if persisted dub state contains missing or truncated TTS clips."""
+        if not file_path or self._cache is None:
+            return False
+        try:
+            fp = compute_file_fingerprint(file_path)
+            owner = self._compute_owner_key(fp, audio_track)
+            saved = self._cache.get_dub_state(make_dub_state_key(*owner))
+        except Exception:
+            return False
+        if not isinstance(saved, dict) or saved.get("version", 0) < 1:
+            return False
+        saved_dur = float(saved.get("duration") or 0.0)
+        if duration > 0.0 and saved_dur > 0.0 and abs(saved_dur - float(duration)) > 2.0:
+            return True
+        raw_segs = saved.get("segments")
+        if not isinstance(raw_segs, list) or not raw_segs:
+            return False
+        voices = self._candidate_voices_for_rate_lookup()
+        for item in raw_segs:
+            if not isinstance(item, dict) or str(item.get("status") or "") != "ready":
+                continue
+            dst_txt = str(item.get("dst_text") or "").strip()
+            clip_key = item.get("clip_key")
+            raw_clip_path = item.get("clip_path")
+            clip_path = Path(raw_clip_path) if raw_clip_path else None
+            has_key_audio = bool(clip_key) and self._cache.has_tts_bytes(str(clip_key))
+            has_file_audio = clip_path is not None and clip_path.exists()
+            if not has_key_audio and not has_file_audio:
+                if dst_txt and normalize_tts_text(dst_txt):
+                    return True
+                continue
+            if has_key_audio and dst_txt:
+                cached_entry = self._cache.get_tts_bytes(str(clip_key))
+                if cached_entry is not None:
+                    clip_rate = item.get("clip_rate") or infer_cached_tts_rate(
+                        dst_txt,
+                        str(clip_key),
+                        voices,
+                        self._cfg.tts.pitch,
+                        self._cfg.tts.volume,
+                    )
+                    if not is_sane_tts_duration(
+                        dst_txt,
+                        cached_entry[1],
+                        clip_rate or "+40%",
+                        data=cached_entry[0],
+                    ):
+                        return True
+        return False
 
     def _restore_state_from_dict_locked(self, saved: dict, start_pos: float) -> bool:
         """Restore preserved segments/subtitles/coverage from `saved` into active pipeline."""
@@ -738,15 +1058,40 @@ class DubPipeline(QObject):
             clip_path = Path(raw_clip_path) if raw_clip_path else None
             clip_dur = item.get("clip_duration")
             clip_dur_f = float(clip_dur) if clip_dur is not None else None
+            clip_rate = item.get("clip_rate") or None
 
             if st == "ready":
                 has_key_audio = bool(clip_key) and self._cache.has_tts_bytes(str(clip_key))
                 has_file_audio = clip_path is not None and clip_path.exists()
-                if not has_key_audio and not has_file_audio:
-                    # Cache evicted clip: self-heal cleanly by regenerating TTS/translation only
+                poisoned_cached = False
+                if has_key_audio and dst_txt:
+                    cached_entry = self._cache.get_tts_bytes(str(clip_key))
+                    if cached_entry is not None:
+                        eff_rate = clip_rate or infer_cached_tts_rate(
+                            dst_txt,
+                            str(clip_key),
+                            self._candidate_voices_for_rate_lookup(),
+                            self._cfg.tts.pitch,
+                            self._cfg.tts.volume,
+                        )
+                        if eff_rate is not None:
+                            clip_rate = eff_rate
+                        if not is_sane_tts_duration(
+                            dst_txt,
+                            cached_entry[1],
+                            eff_rate or "+40%",
+                            data=cached_entry[0],
+                        ):
+                            poisoned_cached = True
+                            del_fn = getattr(self._cache, "delete_tts_entry", None)
+                            if callable(del_fn):
+                                del_fn(str(clip_key))
+                if poisoned_cached or (not has_key_audio and not has_file_audio):
+                    # Evicted or previously truncated clip: self-heal cleanly via TTS regeneration
                     clip_key = None
                     clip_path = None
                     clip_dur_f = None
+                    clip_rate = None
                     st = "translated" if (dst_txt and normalize_tts_text(dst_txt)) else "pending"
                     missing_ready_spans.append((s_start, s_end))
                 elif has_key_audio:
@@ -765,24 +1110,33 @@ class DubPipeline(QObject):
                     clip_key=str(clip_key) if clip_key else None,
                     clip_duration=clip_dur_f,
                     status=st,  # type: ignore[arg-type]
+                    clip_rate=str(clip_rate) if clip_rate else None,
                 )
             )
             self._asr_coverage.add_interval(s_start, s_end)
 
-        if missing_ready_spans:
-            self._loaded_state_complete = False
+        incomplete_spans = [
+            (s.src_start, s.src_end)
+            for s in restored_segs
+            if s.status in ("pending", "translated")
+        ]
+        scrub_cov_spans = [*missing_ready_spans, *incomplete_spans]
+        if scrub_cov_spans:
             kept_cov = subtract_intervals(
                 [(iv.start, iv.end) for iv in self._coverage.get_covered_intervals()],
-                missing_ready_spans,
+                scrub_cov_spans,
             )
             self._coverage.clear()
             for iv_s, iv_e in kept_cov:
                 self._coverage.add_interval(iv_s, iv_e)
+        if missing_ready_spans:
+            self._loaded_state_complete = False
             for ms, me in missing_ready_spans:
                 self._translated_coverage.add_interval(ms, me)
 
         if restored_segs:
             self._timeline.add_segments(restored_segs)
+            self._heal_asr_silent_gaps_into_coverage()
             self._timeline.reposition_preserving_progress(
                 start_pos, covered_until=self._coverage.covered_end_from(start_pos)
             )
@@ -813,7 +1167,22 @@ class DubPipeline(QObject):
                 or self._translated_coverage.get_covered_intervals()
             ):
                 return True
-            saved = self._cache.get_dub_state(make_dub_state_key(*owner))
+            if self._state_owner_key is not None and self._state_owner_key != owner:
+                self._timeline.reset(window_start=start_pos)
+                self._detected_src_lang = None
+                self._lang_votes.clear()
+                self._asr_coverage.clear()
+                self._coverage.clear()
+                self._translated_coverage.clear()
+                self._skipped_error_spans.clear()
+                self._exported_gen = -1
+                self._loaded_state_complete = False
+                self._state_owner_key = None
+            state_key = make_dub_state_key(*owner)
+            set_active_key = getattr(self._cache, "set_active_dub_state_key", None)
+            if callable(set_active_key):
+                set_active_key(state_key)
+            saved = self._cache.get_dub_state(state_key)
             if saved is None:
                 return False
             self._timeline.reset(window_start=start_pos)
@@ -872,6 +1241,9 @@ class DubPipeline(QObject):
                 or bool(self._asr_coverage.get_covered_intervals())
             )
             self._state_owner_key = new_owner
+            set_active_key = getattr(self._cache, "set_active_dub_state_key", None)
+            if callable(set_active_key):
+                set_active_key(make_dub_state_key(*new_owner))
 
             if same_owner_in_mem:
                 covered_end = self._coverage.covered_end_from(start_pos)
@@ -1114,6 +1486,8 @@ class DubPipeline(QObject):
     ) -> None:
         if self._is_stale(gen, token) or self._degraded:
             return
+        if self._heal_asr_silent_gaps_into_coverage():
+            self.coverage_changed.emit()
         all_segs = self._timeline.registry.get_all_ready() or self._timeline.get_all()
         with self._lock:
             self._loaded_state_complete = True
@@ -1140,6 +1514,7 @@ class DubPipeline(QObject):
             return ""
         dst_lang = self._cfg.dub.target_language
         src_lang = self._detected_src_lang or self._cfg.dub.source_language
+        g_prov: GoogleTranslatorProvider | None = None
         try:
             g_prov = GoogleTranslatorProvider(timeout_s=min(10, int(self._cfg.translate.timeout_s)))
             res = g_prov.translate([src_txt], src_lang, dst_lang, cancel_token=token)
@@ -1149,6 +1524,8 @@ class DubPipeline(QObject):
             raise
         except Exception as exc:
             logger.debug("Empty-translation recovery via Google failed for seg %d (%s)", seg.id, exc)
+        finally:
+            _close_translator_safe(g_prov)
         return src_txt
 
     def _prepare_segment_tts(
@@ -1187,14 +1564,27 @@ class DubPipeline(QObject):
             recovered_dst_text = txt
 
         eff_engine = override_engine or self._cfg.tts.engine
-        eff_voice = override_voice or self._cfg.tts.voice
+        configured_voice = self._cfg.tts.voice
+        eff_voice = override_voice or configured_voice
         eff_rate = override_rate if override_rate is not None else self._cfg.tts.rate
         eff_target = None if override_rate is not None else target_dur_s
         use_mithi_sem = self._should_use_mithi_for_cfg(eff_engine)
         will_use_edge_directly = not use_mithi_sem and (
             eff_engine == "edge" or (eff_engine == "auto" and not self._mithi_available())
         )
-        def _do_auto_synth() -> tuple[Path | None, str | None, bytes | None, float]:
+        sibling = fallback_sibling_edge_voice(configured_voice) if will_use_edge_directly else None
+        is_voice_probe = False
+        if will_use_edge_directly and override_voice is None:
+            eff_voice, _used_primary, is_voice_probe = self._select_edge_voice_for_attempt(configured_voice)
+
+        def _do_auto_synth(
+            voice_arg: str | None = None,
+            rate_arg: str | None = None,
+            attempts_arg: int | None = None,
+        ) -> tuple[Path | None, str | None, bytes | None, float, str | None]:
+            v_use = eff_voice if voice_arg is None else voice_arg
+            r_use = eff_rate if rate_arg is None else rate_arg
+            a_use = max_attempts if attempts_arg is None else attempts_arg
             bytes_fn = (
                 getattr(self._auto_tts, "synthesize_cached_bytes", None)
                 if "synthesize_cached" not in getattr(self._auto_tts, "__dict__", {})
@@ -1205,8 +1595,8 @@ class DubPipeline(QObject):
                     bytes_fn,
                     self._cache,
                     txt,
-                    eff_voice,
-                    eff_rate,
+                    v_use,
+                    r_use,
                     self._cfg.tts.pitch,
                     self._cfg.tts.volume,
                     engine=eff_engine,
@@ -1217,17 +1607,19 @@ class DubPipeline(QObject):
                     min_audio_speed=self._cfg.dub.min_audio_speed,
                     max_audio_speed=self._cfg.dub.max_audio_speed,
                     max_video_speed=self._cfg.dub.max_video_speed,
-                    max_attempts=max_attempts,
+                    max_attempts=a_use,
                     attempt_timeout_s=attempt_timeout_s,
                     adaptive_rate=(override_rate is None),
                 )
-                return None, k, d_bytes, d_dur
+                rate_fn = getattr(self._auto_tts, "current_thread_effective_rate", None)
+                used_rate = rate_fn() if callable(rate_fn) else None
+                return None, k, d_bytes, d_dur, used_rate or r_use
             c_path, c_dur = self._call_synth_cached(
                 self._auto_tts.synthesize_cached,
                 self._cache,
                 txt,
-                eff_voice,
-                eff_rate,
+                v_use,
+                r_use,
                 self._cfg.tts.pitch,
                 self._cfg.tts.volume,
                 engine=eff_engine,
@@ -1238,13 +1630,13 @@ class DubPipeline(QObject):
                 min_audio_speed=self._cfg.dub.min_audio_speed,
                 max_audio_speed=self._cfg.dub.max_audio_speed,
                 max_video_speed=self._cfg.dub.max_video_speed,
-                max_attempts=max_attempts,
+                max_attempts=a_use,
                 attempt_timeout_s=attempt_timeout_s,
                 adaptive_rate=(override_rate is None),
             )
-            return c_path, None, None, c_dur
+            return c_path, None, None, c_dur, r_use
 
-        def _do_edge_fb_synth(fb_rate: str) -> tuple[Path | None, str | None, bytes | None, float]:
+        def _do_edge_fb_synth(fb_rate: str) -> tuple[Path | None, str | None, bytes | None, float, str | None]:
             edge_obj = getattr(self._auto_tts, "edge", None)
             edge_bytes_fn = (
                 getattr(edge_obj, "synthesize_cached_bytes", None)
@@ -1252,7 +1644,7 @@ class DubPipeline(QObject):
                 else None
             )
             if callable(edge_bytes_fn):
-                k, d_bytes, d_dur = self._call_synth_cached(
+                k, d_bytes, raw_d_dur = self._call_synth_cached(
                     edge_bytes_fn,
                     self._cache,
                     txt,
@@ -1268,11 +1660,12 @@ class DubPipeline(QObject):
                     self._cache,
                     k,
                     d_bytes,
-                    d_dur,
+                    raw_d_dur,
                     target_dur_s,
                     max_audio_speed=self._cfg.dub.max_audio_speed,
                 )
-                return None, k, d_bytes, d_dur
+                used_fb = AutoTTSProvider._effective_rate_after_fit(fb_rate, raw_d_dur, d_dur)
+                return None, k, d_bytes, d_dur, used_fb
             c_path, c_dur = self._call_synth_cached(
                 self._auto_tts.edge.synthesize_cached,
                 self._cache,
@@ -1295,18 +1688,22 @@ class DubPipeline(QObject):
                     target_dur_s,
                     max_audio_speed=self._cfg.dub.max_audio_speed,
                 )
-            return c_path, None, None, c_dur
+            return c_path, None, None, c_dur, fb_rate
 
         try:
             if use_mithi_sem:
                 with self._mithi_tts_sem:
                     if self._is_stale(gen, token):
                         return _TTSSynthOutcome(seg=seg, cancelled_or_stale=True)
-                    clip_path, clip_key, clip_bytes, dur = _do_auto_synth()
+                    clip_path, clip_key, clip_bytes, dur, used_rate = _do_auto_synth()
             else:
-                clip_path, clip_key, clip_bytes, dur = _do_auto_synth()
+                clip_path, clip_key, clip_bytes, dur, used_rate = _do_auto_synth()
             if self._is_stale(gen, token):
                 return _TTSSynthOutcome(seg=seg, cancelled_or_stale=True)
+            if will_use_edge_directly:
+                self._record_edge_voice_outcome(
+                    eff_voice, configured_voice, True, is_recovery_probe=is_voice_probe
+                )
             return _TTSSynthOutcome(
                 seg=seg,
                 new_status="ready",
@@ -1314,17 +1711,22 @@ class DubPipeline(QObject):
                 clip_key=clip_key,
                 clip_bytes=clip_bytes,
                 clip_duration=dur,
+                clip_rate=used_rate,
                 recovered_dst_text=recovered_dst_text,
                 engine_used="mithi" if use_mithi_sem else "edge",
                 coverage_span=(seg.src_start, seg.src_end),
                 network_degraded_state=(False, ""),
             )
         except CancelledError:
+            if will_use_edge_directly and is_voice_probe:
+                self._record_edge_voice_outcome(
+                    eff_voice, configured_voice, False, is_recovery_probe=True
+                )
             return _TTSSynthOutcome(seg=seg, cancelled_or_stale=True)
         except OfflineTTSUnavailableError as exc:
             try:
                 eff_fb_rate = override_rate if override_rate is not None else self._estimate_edge_rate(txt, eff_target)
-                clip_path, clip_key, clip_bytes, dur = _do_edge_fb_synth(eff_fb_rate)
+                clip_path, clip_key, clip_bytes, dur, used_rate = _do_edge_fb_synth(eff_fb_rate)
                 if self._is_stale(gen, token):
                     return _TTSSynthOutcome(seg=seg, cancelled_or_stale=True)
                 return _TTSSynthOutcome(
@@ -1334,6 +1736,7 @@ class DubPipeline(QObject):
                     clip_key=clip_key,
                     clip_bytes=clip_bytes,
                     clip_duration=dur,
+                    clip_rate=used_rate,
                     recovered_dst_text=recovered_dst_text,
                     engine_used="edge",
                     coverage_span=(seg.src_start, seg.src_end),
@@ -1354,8 +1757,61 @@ class DubPipeline(QObject):
                 )
         except Exception as exc:
             if will_use_edge_directly:
-                # Edge TTS already executed its attempt budget; defer immediately instead of duplicating 4 more tries
-                logger.warning("TTS failed after %d tries for seg %d (%s); deferring to recovery pool", max_attempts, seg.id, exc)
+                self._record_edge_voice_outcome(
+                    eff_voice, configured_voice, False, is_recovery_probe=is_voice_probe
+                )
+                if (
+                    _is_edge_no_audio_error(exc)
+                    and override_voice is None
+                    and sibling
+                    and sibling.lower() != eff_voice.strip().lower()
+                    and not self._is_stale(gen, token)
+                ):
+                    logger.warning(
+                        "Primary Edge voice %s failed for seg %d (%s); switching inline to sibling %s",
+                        eff_voice,
+                        seg.id,
+                        exc,
+                        sibling,
+                    )
+                    try:
+                        rescue_rate = (
+                            override_rate
+                            if override_rate is not None
+                            else self._estimate_edge_rate(txt, eff_target)
+                        )
+                        clip_path, clip_key, clip_bytes, dur, used_rate = _do_auto_synth(
+                            voice_arg=sibling,
+                            rate_arg=rescue_rate,
+                            attempts_arg=min(max_attempts, 2),
+                        )
+                        if self._is_stale(gen, token):
+                            return _TTSSynthOutcome(seg=seg, cancelled_or_stale=True)
+                        return _TTSSynthOutcome(
+                            seg=seg,
+                            new_status="ready",
+                            clip_path=clip_path,
+                            clip_key=clip_key,
+                            clip_bytes=clip_bytes,
+                            clip_duration=dur,
+                            clip_rate=used_rate,
+                            recovered_dst_text=recovered_dst_text,
+                            engine_used="edge",
+                            coverage_span=(seg.src_start, seg.src_end),
+                            network_degraded_state=(False, ""),
+                        )
+                    except CancelledError:
+                        return _TTSSynthOutcome(seg=seg, cancelled_or_stale=True)
+                    except Exception as sib_exc:
+                        logger.warning(
+                            "Inline sibling rescue %s also failed for seg %d (%s); deferring to recovery pool",
+                            sibling,
+                            seg.id,
+                            sib_exc,
+                        )
+                else:
+                    # Edge TTS already executed its attempt budget; defer immediately instead of duplicating 4 more tries
+                    logger.warning("TTS failed after %d tries for seg %d (%s); deferring to recovery pool", max_attempts, seg.id, exc)
                 return _TTSSynthOutcome(
                     seg=seg,
                     new_status="failed",
@@ -1365,7 +1821,7 @@ class DubPipeline(QObject):
             logger.warning("TTS failed for seg %d (%s), retrying with Edge TTS fallback", seg.id, exc)
             try:
                 eff_fb_rate = override_rate if override_rate is not None else self._estimate_edge_rate(txt, eff_target)
-                clip_path, clip_key, clip_bytes, dur = _do_edge_fb_synth(eff_fb_rate)
+                clip_path, clip_key, clip_bytes, dur, used_rate = _do_edge_fb_synth(eff_fb_rate)
                 if self._is_stale(gen, token):
                     return _TTSSynthOutcome(seg=seg, cancelled_or_stale=True)
                 return _TTSSynthOutcome(
@@ -1375,6 +1831,7 @@ class DubPipeline(QObject):
                     clip_key=clip_key,
                     clip_bytes=clip_bytes,
                     clip_duration=dur,
+                    clip_rate=used_rate,
                     recovered_dst_text=recovered_dst_text,
                     engine_used="edge",
                     coverage_span=(seg.src_start, seg.src_end),
@@ -1411,8 +1868,16 @@ class DubPipeline(QObject):
         if outcome.clip_path is not None or outcome.clip_key is not None or outcome.clip_bytes is not None:
             seg.clip_path = outcome.clip_path
             seg.clip_key = outcome.clip_key
-            seg.clip_bytes = outcome.clip_bytes
+            can_lazy_resolve = bool(
+                outcome.clip_key
+                and self._cache is not None
+                and self._cache.has_tts_bytes(outcome.clip_key)
+            )
+            seg.clip_bytes = None if can_lazy_resolve else outcome.clip_bytes
             seg.clip_duration = outcome.clip_duration
+            if outcome.clip_rate is not None:
+                seg.clip_rate = outcome.clip_rate
+        outcome.clip_bytes = None
         if outcome.engine_used is not None:
             self._auto_tts.last_engine_used = outcome.engine_used
             self.tts_engine_changed.emit(outcome.engine_used)
@@ -1429,6 +1894,7 @@ class DubPipeline(QObject):
 
         self._timeline.notify_segment_updated(seg)
         self.coverage_changed.emit()
+        self._notify_tts_progress()
 
         if not outcome.had_failure and outcome.new_status == "ready":
             with self._lock:
@@ -1623,84 +2089,1081 @@ class DubPipeline(QObject):
             else:
                 self._exported_gen = -1
 
-    def _resume_incomplete_segments(
+    def _earliest_incomplete_t(self, zone_start: float, up_to_t: float) -> float | None:
+        """Return earliest `src_start` among incomplete ('pending'/'translated') segments in `[zone_start, up_to_t)`."""
+        min_t: float | None = None
+        for seg in self._timeline.get_all():
+            if seg.src_end <= zone_start or seg.src_start >= (up_to_t - 0.1):
+                continue
+            if seg.status in ("pending", "translated"):
+                if min_t is None or seg.src_start < min_t:
+                    min_t = seg.src_start
+        return min_t
+
+    def _wait_asr_lookahead_budget(
         self,
-        existing_segs: list[DubSegment],
+        cursor: float,
+        zone_start: float,
+        is_forward_range: bool,
+        first_window: bool,
         gen: int,
         token: CancellationToken,
-        start_pos: float,
+    ) -> bool:
+        """Throttle ASR cursor to stay bounded ahead of active TTS (and playhead when continuous_processing=False)."""
+        buf_s = float(self._cfg.dub.buffer_seconds)
+        lookahead_budget_s = min(120.0, max(45.0, buf_s))
+        while not self._is_stale(gen, token):
+            if not first_window and is_forward_range and not self._cfg.dub.continuous_processing:
+                with self._playhead_cv:
+                    if (self._timeline.ready_until - self._playhead) >= buf_s:
+                        self._playhead_cv.wait(timeout=0.35)
+                        continue
+            earliest_t = self._earliest_incomplete_t(zone_start, cursor)
+            if earliest_t is not None and (cursor - earliest_t) > lookahead_budget_s:
+                with self._tts_progress_cv:
+                    self._tts_progress_cv.wait(timeout=0.35)
+                continue
+            return True
+        return False
+
+    def _start_trans_tts_stages(
+        self,
+        gen: int,
+        token: CancellationToken,
+        range_ctx: _RangeTranslateContext,
         error_pool: _TTSErrorPool,
+        is_forward: bool,
+        thread_tag: str,
+        *,
+        slot_overrides: dict[int, float | None] | None = None,
+        tts_gate_event: threading.Event | None = None,
+        on_batch_tts_committed: Callable[[float, float, bool], None] | None = None,
+        on_tts_stage_exit: Callable[[], None] | None = None,
+    ) -> tuple[queue.Queue[object], queue.Queue[object], object, threading.Thread, threading.Thread]:
+        """Start bounded Translator -> TTS worker threads sharing one chronological pipeline."""
+        translate_q: queue.Queue[object] = queue.Queue(maxsize=4)
+        tts_q: queue.Queue[object] = queue.Queue(maxsize=4)
+        _STOP = object()
+
+        def _translator_stage_loop() -> None:
+            def _trans_worker(job: tuple) -> list[str] | None:
+                batch_segs, src_lang_arg, _ws, _we, _sb, prior_lines, _tr_ov, skip_translate = job
+                if self._is_stale(gen, token):
+                    return None
+                if skip_translate:
+                    return [s.dst_text or "" for s in batch_segs]
+                return self._translate_batch_only(
+                    range_ctx,
+                    batch_segs,
+                    src_lang_arg,
+                    gen,
+                    token,
+                    prior_source_lines=prior_lines,
+                )
+
+            def _trans_commit(_seq: int, job: tuple, translated: list[str] | None) -> None:
+                if translated is None or self._is_stale(gen, token):
+                    return
+                batch_segs, _src, win_start_t, win_end_t, is_startup_batch, _prior, tr_ov, skip_translate = job
+                if not skip_translate:
+                    for s, tr_text in zip(batch_segs, translated):
+                        s.dst_text = tr_text
+                        s.status = "translated"
+                    self._timeline.notify_segments_translated(batch_segs)
+                    tr_s, tr_e = tr_ov if tr_ov is not None else (win_start_t, win_end_t)
+                    if tr_e > tr_s:
+                        self._translated_coverage.add_interval(tr_s, tr_e)
+                    self.coverage_changed.emit()
+                    self._save_partial_sidecar_throttled()
+
+                if slot_overrides is not None:
+                    slot_map = {s.id: slot_overrides.get(s.id) for s in batch_segs}
+                else:
+                    slot_map = self._slot_map_for_segments(batch_segs)
+                _put_q_or_stale(
+                    tts_q,
+                    (batch_segs, slot_map, win_start_t, win_end_t, is_startup_batch),
+                    lambda: self._is_stale(gen, token),
+                )
+
+            trans_window: _OrderedSlidingWindow[tuple, list[str] | None] = _OrderedSlidingWindow(
+                self._post_executor,
+                3,
+                _trans_worker,
+                _trans_commit,
+                lambda: self._is_stale(gen, token),
+            )
+            try:
+                while not self._is_stale(gen, token):
+                    try:
+                        job = translate_q.get(timeout=0.12)
+                    except queue.Empty:
+                        continue
+                    if job is _STOP:
+                        break
+                    if not trans_window.submit(job):  # type: ignore[arg-type]
+                        break
+                trans_window.drain()
+            except Exception as exc:
+                if not self._is_stale(gen, token):
+                    logger.exception("Translator stage error in gen=%d: %s", gen, exc)
+            finally:
+                _put_stop_safe(tts_q, _STOP)
+
+        def _tts_stage_loop() -> None:
+            def _tts_worker(titem: tuple) -> _TTSSynthOutcome:
+                seg, target_dur_s, _bstate, _is_batch_last = titem
+                return self._prepare_segment_tts(seg, target_dur_s, gen, token)
+
+            def _tts_commit(_seq: int, titem: tuple, outcome: _TTSSynthOutcome) -> None:
+                if self._is_stale(gen, token):
+                    return
+                seg, target_dur_s, bstate, is_batch_last = titem
+                ok = self._commit_segment_tts(outcome, gen, token)
+                if not ok:
+                    bstate["ok"] = False
+                    if (
+                        not _is_sound_tag_text(seg.src_text)
+                        and (seg.dst_text or seg.src_text).strip()
+                    ):
+                        error_pool.enqueue(seg, target_dur_s)
+                if (
+                    bstate["is_startup"]
+                    and not self._startup_emitted
+                    and not self._is_stale(gen, token)
+                    and seg.status in ("ready", "failed")
+                ):
+                    self._startup_emitted = True
+                    self.startup_ready.emit(gen)
+                if is_batch_last and not self._is_stale(gen, token):
+                    win_start_t = float(bstate["win_start"])
+                    win_end_t = float(bstate["win_end"])
+                    # Always record processed window span so healthy silences stay continuous;
+                    # get_dub_progress_intervals subtracts only active incomplete/failed spans.
+                    if win_end_t > win_start_t:
+                        self._coverage.add_interval(win_start_t, win_end_t)
+                        self.coverage_changed.emit()
+                    self._save_partial_sidecar_throttled()
+                    if is_forward:
+                        self._timeline.mark_asr_window_done(win_end_t, False)
+                    if bstate["is_startup"] and not self._startup_emitted:
+                        self._startup_emitted = True
+                        self.startup_ready.emit(gen)
+                    if on_batch_tts_committed is not None:
+                        on_batch_tts_committed(win_start_t, win_end_t, bool(bstate["ok"]))
+
+            tts_window: _OrderedSlidingWindow[tuple, _TTSSynthOutcome] = _OrderedSlidingWindow(
+                self._tts_executor,
+                3,
+                _tts_worker,
+                _tts_commit,
+                lambda: self._is_stale(gen, token),
+            )
+            try:
+                while tts_gate_event is not None and not tts_gate_event.is_set() and not self._is_stale(gen, token):
+                    tts_gate_event.wait(timeout=0.12)
+                while not self._is_stale(gen, token):
+                    try:
+                        tjob = tts_q.get(timeout=0.12)
+                    except queue.Empty:
+                        continue
+                    if tjob is _STOP:
+                        break
+                    batch_segs, slot_map, win_start_t, win_end_t, is_startup_batch = tjob  # type: ignore[misc]
+                    if self._is_stale(gen, token):
+                        break
+                    if not batch_segs:
+                        continue
+                    self.stage_changed.emit("dub.stage.tts")
+                    bstate: dict[str, object] = {
+                        "ok": True,
+                        "win_start": win_start_t,
+                        "win_end": win_end_t,
+                        "is_startup": is_startup_batch,
+                    }
+                    n_segs = len(batch_segs)
+                    submitted_all = True
+                    for idx, seg in enumerate(batch_segs):
+                        if not tts_window.submit(
+                            (seg, slot_map.get(seg.id), bstate, idx == n_segs - 1)
+                        ):
+                            submitted_all = False
+                            break
+                    if not submitted_all:
+                        break
+                tts_window.drain()
+            except Exception as exc:
+                if not self._is_stale(gen, token):
+                    logger.exception("TTS stage error in gen=%d: %s", gen, exc)
+            finally:
+                if on_tts_stage_exit is not None:
+                    on_tts_stage_exit()
+                self._notify_tts_progress()
+
+        trans_thread = threading.Thread(
+            target=_translator_stage_loop,
+            name=f"DubTrans-g{gen}-{thread_tag}",
+            daemon=True,
+        )
+        tts_thread = threading.Thread(
+            target=_tts_stage_loop,
+            name=f"DubTTS-g{gen}-{thread_tag}",
+            daemon=True,
+        )
+        trans_thread.start()
+        tts_thread.start()
+        return translate_q, tts_q, _STOP, trans_thread, tts_thread
+
+    def _run_preserved_unit(
+        self,
+        unit: _WorkUnit,
+        ordered_all: list[DubSegment],
+        id_to_idx: dict[int, int],
+        slot_map_all: dict[int, float | None],
+        is_forward: bool,
+        unit_tag: str,
+        gen: int,
+        token: CancellationToken,
+        error_pool: _TTSErrorPool,
+        done_event: threading.Event | None = None,
     ) -> None:
-        """Resume any preserved pending/translated/failed segments cleanly in chronological order."""
-        if self._is_stale(gen, token) or not existing_segs:
-            return
-        ordered = sorted(existing_segs, key=lambda s: s.src_start)
-        slot_map = self._slot_map_for_segments(ordered)
+        """Stream one preserved incomplete unit in chronological sub-batches through translate -> TTS."""
+        range_ctx = _RangeTranslateContext()
+        try:
+            if self._is_stale(gen, token) or not unit.segs:
+                return
+            with self._lock:
+                if self._is_stale(gen, token):
+                    return
+                self._active_range_ctxs.append(range_ctx)
 
-        for s in ordered:
-            if (
-                s.status == "failed"
-                and not _is_sound_tag_text(s.src_text)
-                and (s.dst_text or s.src_text).strip()
-            ):
-                error_pool.enqueue(s, slot_map.get(s.id))
+            src_lang_eff = self._detected_src_lang or self._cfg.dub.source_language
 
-        src_lang_eff = self._detected_src_lang or self._cfg.dub.source_language
+            def _on_pres_batch(_ws: float, _we: float, _ok: bool) -> None:
+                self._heal_asr_silent_gaps_into_coverage()
+                self.coverage_changed.emit()
+                if is_forward:
+                    self._emit_startup_ready_once(gen, token)
+
+            translate_q, _tts_q, _STOP, trans_thread, tts_thread = self._start_trans_tts_stages(
+                gen,
+                token,
+                range_ctx,
+                error_pool,
+                is_forward,
+                unit_tag,
+                slot_overrides=slot_map_all,
+                on_batch_tts_committed=_on_pres_batch,
+            )
+            try:
+                idx = 0
+                segs = unit.segs
+                n = len(segs)
+                first_batch = is_forward and not self._startup_emitted
+                while idx < n and not self._is_stale(gen, token):
+                    need_tr = segs[idx].status == "pending"
+                    if first_batch:
+                        max_cnt = 2 if (idx + 1 < n and (segs[idx].src_end - segs[idx].src_start) < 1.8) else 1
+                    else:
+                        max_cnt = 5
+                    end_idx = idx + 1
+                    while end_idx < n and (end_idx - idx) < max_cnt and (segs[end_idx].status == "pending") == need_tr:
+                        end_idx += 1
+                    batch = segs[idx:end_idx]
+                    idx = end_idx
+
+                    prior = [s.src_text for s in ordered_all if s.src_end <= batch[0].src_start][-4:]
+                    tr_ov: tuple[float, float] | None = None
+                    if need_tr:
+                        tr_s, tr_e = batch[0].src_start, batch[-1].src_end
+                        first_idx = id_to_idx.get(batch[0].id, -1)
+                        if first_idx > 0 and ordered_all[first_idx - 1].status != "pending":
+                            prev_end = ordered_all[first_idx - 1].src_end
+                            if self._asr_coverage.is_covered(prev_end, tr_s):
+                                tr_s = min(tr_s, prev_end)
+                        last_idx = id_to_idx.get(batch[-1].id, -1)
+                        if 0 <= last_idx and last_idx + 1 < len(ordered_all):
+                            nxt_s = ordered_all[last_idx + 1]
+                            if nxt_s.status != "pending" and self._asr_coverage.is_covered(tr_e, nxt_s.src_start):
+                                tr_e = max(tr_e, nxt_s.src_start)
+                        tr_ov = (tr_s, tr_e)
+
+                    if not _put_q_or_stale(
+                        translate_q,
+                        (
+                            batch,
+                            src_lang_eff,
+                            batch[0].src_start,
+                            batch[-1].src_end,
+                            first_batch,
+                            prior,
+                            tr_ov,
+                            not need_tr,
+                        ),
+                        lambda: self._is_stale(gen, token),
+                    ):
+                        break
+                    first_batch = False
+            finally:
+                _put_stop_safe(translate_q, _STOP)
+                while trans_thread.is_alive() and not self._is_stale(gen, token):
+                    trans_thread.join(timeout=0.12)
+                while tts_thread.is_alive() and not self._is_stale(gen, token):
+                    tts_thread.join(timeout=0.12)
+                with range_ctx.lock:
+                    prev_rtr = range_ctx.translator
+                    range_ctx.translator = None
+                _close_translator_safe(prev_rtr)
+
+            if not self._is_stale(gen, token):
+                if self._heal_asr_silent_gaps_into_coverage():
+                    self.coverage_changed.emit()
+                self._save_dub_state(complete=False, throttle_s=1.5)
+        finally:
+            if done_event is not None:
+                done_event.set()
+            self._notify_tts_progress()
+
+    def _run_uncovered_unit(
+        self,
+        unit: _WorkUnit,
+        zone_start: float,
+        is_forward_range: bool,
+        unit_tag: str,
+        first_window_state: list[bool],
+        gen: int,
+        token: CancellationToken,
+        error_pool: _TTSErrorPool,
+        *,
+        tts_gate_event: threading.Event | None = None,
+        prev_thread_to_join: threading.Thread | None = None,
+    ) -> None:
+        """Transcribe, translate, and synthesize one uncovered chronological ASR range."""
+        range_start = unit.start_t
+        range_end = unit.end_t
         range_ctx = _RangeTranslateContext()
         with self._lock:
             if self._is_stale(gen, token):
                 return
             self._active_range_ctxs.append(range_ctx)
 
-        partitions = (
-            [s for s in ordered if s.src_end > start_pos and s.status in ("pending", "translated")],
-            [s for s in ordered if s.src_end <= start_pos and s.status in ("pending", "translated")],
+        translate_q, _tts_q, _STOP, trans_thread, tts_thread = self._start_trans_tts_stages(
+            gen,
+            token,
+            range_ctx,
+            error_pool,
+            is_forward_range,
+            unit_tag,
+            tts_gate_event=tts_gate_event,
         )
-        for part_idx, part in enumerate(partitions):
-            if self._is_stale(gen, token) or not part:
-                continue
-            pending = [s for s in part if s.status == "pending"]
-            for i in range(0, len(pending), 5):
-                if self._is_stale(gen, token):
-                    return
-                batch = pending[i : i + 5]
-                first_start = batch[0].src_start
-                prior = [s.src_text for s in ordered if s.src_end <= first_start][-4:]
-                translated = self._translate_batch_only(
-                    range_ctx, batch, src_lang_eff, gen, token, prior_source_lines=prior
+
+        all_existing = self._timeline.get_all()
+        prev_src_tail: list[str] = [
+            s.src_text
+            for s in sorted(all_existing, key=lambda x: x.src_start)
+            if s.src_end <= range_start + 0.5
+        ][-4:]
+        held_tail: tuple[Sentence, str, float] | None = None
+        cursor = range_start
+
+        def _dispatch_segments(
+            all_segs: list[DubSegment],
+            src_lang_arg: str,
+            win_start_t: float,
+            win_end_t: float,
+            allow_startup_split: bool,
+        ) -> None:
+            nonlocal prev_src_tail
+            if not all_segs:
+                return
+            chunk_size = 5
+            idx = 0
+            chunk_cursor = win_start_t
+            if allow_startup_split and len(all_segs) >= 2:
+                startup_cnt = (
+                    2
+                    if (all_segs[0].src_end - all_segs[0].src_start) < 1.8
+                    else 1
                 )
-                if translated is None or self._is_stale(gen, token):
+                startup_part = all_segs[:startup_cnt]
+                startup_end_t = (
+                    win_end_t
+                    if startup_cnt == len(all_segs)
+                    else startup_part[-1].src_end
+                )
+                _put_q_or_stale(
+                    translate_q,
+                    (
+                        startup_part,
+                        src_lang_arg,
+                        chunk_cursor,
+                        startup_end_t,
+                        True,
+                        list(prev_src_tail[-4:]),
+                        None,
+                        False,
+                    ),
+                    lambda: self._is_stale(gen, token),
+                )
+                prev_src_tail = (prev_src_tail + [s.src_text for s in startup_part])[-4:]
+                chunk_cursor = startup_end_t
+                idx = startup_cnt
+            elif allow_startup_split:
+                _put_q_or_stale(
+                    translate_q,
+                    (
+                        all_segs,
+                        src_lang_arg,
+                        chunk_cursor,
+                        win_end_t,
+                        True,
+                        list(prev_src_tail[-4:]),
+                        None,
+                        False,
+                    ),
+                    lambda: self._is_stale(gen, token),
+                )
+                prev_src_tail = (prev_src_tail + [s.src_text for s in all_segs])[-4:]
+                return
+
+            while idx < len(all_segs):
+                chunk = all_segs[idx : idx + chunk_size]
+                b_start = chunk_cursor
+                is_tail_end = (idx + chunk_size) >= len(all_segs)
+                b_end = win_end_t if is_tail_end else chunk[-1].src_end
+                if not _put_q_or_stale(
+                    translate_q,
+                    (
+                        chunk,
+                        src_lang_arg,
+                        b_start,
+                        b_end,
+                        False,
+                        list(prev_src_tail[-4:]),
+                        None,
+                        False,
+                    ),
+                    lambda: self._is_stale(gen, token),
+                ):
                     return
-                for s, tr_text in zip(batch, translated):
-                    s.dst_text = tr_text
-                    s.status = "translated"
-                self._timeline.notify_segments_translated(batch)
-                self._translated_coverage.add_interval(batch[0].src_start, batch[-1].src_end)
+                prev_src_tail = (prev_src_tail + [s.src_text for s in chunk])[-4:]
+                chunk_cursor = b_end
+                idx += chunk_size
+
+        def _flush_held_tail() -> None:
+            nonlocal held_tail
+            if held_tail is None or self._is_stale(gen, token):
+                held_tail = None
+                return
+            ht_sent, ht_lang, ht_start = held_tail
+            held_tail = None
+            if ht_sent.text.strip():
+                seg = DubSegment(
+                    id=self._timeline.allocate_id(),
+                    src_start=ht_sent.start,
+                    src_end=ht_sent.end,
+                    src_text=ht_sent.text,
+                    status="pending",
+                )
+                self._timeline.add_segments([seg])
+                self._asr_coverage.add_interval(ht_start, ht_sent.end)
+                if is_forward_range:
+                    self._timeline.mark_asr_window_done(ht_sent.end, is_last=False)
+                _dispatch_segments(
+                    [seg],
+                    ht_lang,
+                    ht_start,
+                    ht_sent.end,
+                    allow_startup_split=False,
+                )
+            elif ht_sent.end > ht_start:
+                self._asr_coverage.add_interval(ht_start, ht_sent.end)
+                self._coverage.add_interval(ht_start, ht_sent.end)
                 self.coverage_changed.emit()
-                self._save_dub_state(complete=False, throttle_s=1.5)
 
-            ready_to_synth = [s for s in part if s.status == "translated"]
-            if ready_to_synth and not self._is_stale(gen, token):
-                self.stage_changed.emit("dub.stage.tts")
+        try:
+            while cursor < range_end - 0.1 and not self._is_stale(gen, token):
+                first_window = first_window_state[0]
+                if not self._wait_asr_lookahead_budget(
+                    cursor, zone_start, is_forward_range, first_window, gen, token
+                ):
+                    return
 
-                def _on_resumed_tts(_seq: int, _ok: bool, is_fwd=(part_idx == 0)) -> None:
-                    if is_fwd and not self._startup_emitted and not self._is_stale(gen, token):
+                win_len = (
+                    float(self._cfg.dub.startup_window_seconds)
+                    if first_window
+                    else min(22.0, float(self._cfg.dub.buffer_seconds))
+                )
+                end_t = min(cursor + win_len, range_end)
+                if self._coverage.is_covered(cursor, end_t) or self._asr_coverage.is_covered(cursor, end_t):
+                    _flush_held_tail()
+                    if is_forward_range:
+                        self._timeline.mark_asr_window_done(end_t, is_last=False)
+                    if first_window and not self._startup_emitted:
                         self._startup_emitted = True
                         self.startup_ready.emit(gen)
+                    cursor = end_t
+                    first_window_state[0] = False
+                    continue
 
-                self._synthesize_segments_windowed(
-                    ready_to_synth,
-                    slot_map,
-                    gen,
-                    token,
-                    window_size=3,
-                    on_committed=_on_resumed_tts,
-                    error_pool=error_pool,
+                src_lang_cfg = self._cfg.dub.source_language
+                effective_src = (
+                    self._detected_src_lang
+                    if (src_lang_cfg == "auto" and self._detected_src_lang)
+                    else src_lang_cfg
                 )
-                if not self._is_stale(gen, token):
-                    self._save_dub_state(complete=False, throttle_s=1.5)
+                asr_key = make_asr_key(
+                    self._file_fingerprint,
+                    self._cfg.model.id,
+                    effective_src,
+                    self._cfg.dub.buffer_seconds,
+                    self._cfg.dub.startup_window_seconds,
+                    cursor,
+                )
+
+                streamed_startup_sents: list[Sentence] = []
+                streamed_lock = threading.Lock()
+                pcm_audible = False
+                attempt_end = end_t
+                cached = self._cache.get_asr_window(asr_key)
+                if cached is not None:
+                    sents = [
+                        Sentence(
+                            text=s["text"],
+                            start=float(s["start"]),
+                            end=float(s["end"]),
+                            words=[],
+                            ends_with_terminator=bool(s.get("term", True)),
+                        )
+                        for s in cached["sentences"]
+                    ]
+                    next_start = float(cached["next_start"])
+                    attempt_end = max(end_t, next_start)
+                    # Evaluate termination against the active range horizon, never stale narrower cache bounds.
+                    is_last = next_start >= range_end - 0.25
+                    det_lang = cached.get("detected_lang", effective_src)
+                    det_prob = float(cached.get("detected_prob", 1.0))
+                else:
+                    if not ASREngine.instance().is_loaded:
+                        self.stage_changed.emit("dub.stage.model")
+                        ASREngine.instance().ensure_loaded(
+                            self._resolve_model_dir(),
+                            device=self._cfg.asr.device,
+                            compute_type=self._cfg.asr.compute_type,
+                            cpu_threads=self._cfg.asr.cpu_threads,
+                        )
+                    if self._is_stale(gen, token):
+                        return
+                    attempt_end = end_t
+                    max_extend_s = max(90.0, win_len * 3.0)
+                    extend_step_s = 15.0
+                    extract_retries = 0
+                    try:
+                        while True:
+                            self.stage_changed.emit("dub.stage.extract")
+                            try:
+                                pcm = extract_audio_slice(
+                                    self._file_path,
+                                    cursor,
+                                    attempt_end - cursor,
+                                    audio_track_index=self._audio_track,
+                                    cancel_token=token,
+                                )
+                            except CancelledError:
+                                raise
+                            except Exception as ext_exc:
+                                if (
+                                    extract_retries < 1
+                                    and not self._is_stale(gen, token)
+                                    and "ffmpeg binary not found" not in str(ext_exc)
+                                ):
+                                    extract_retries += 1
+                                    logger.info(
+                                        "Transient extract error on [%.1f..%.1fs] (%s); retrying once.",
+                                        cursor, attempt_end, ext_exc,
+                                    )
+                                    token.sleep(0.35)
+                                    continue
+                                raise
+                            if self._is_stale(gen, token):
+                                return
+
+                            pcm_audible = has_audible_signal(pcm)
+                            self.stage_changed.emit("dub.stage.asr")
+                            target_base = self._cfg.dub.target_language.split("-")[0].lower()
+                            abort_lang = (
+                                target_base
+                                if (self._cfg.dub.skip_when_same_language and src_lang_cfg == "auto" and not self._detected_src_lang)
+                                else None
+                            )
+                            asr_inst = ASREngine.instance()
+
+                            def _on_first_sentences_stream(first_sents: list[Sentence]) -> None:
+                                if self._is_stale(gen, token) or not first_sents:
+                                    return
+                                with streamed_lock:
+                                    if streamed_startup_sents:
+                                        return
+                                    take = (
+                                        first_sents[:2]
+                                        if (len(first_sents) >= 2 and first_sents[0].duration < 1.8)
+                                        else first_sents[:1]
+                                    )
+                                    streamed_startup_sents.extend(take)
+                                    early_segs = [
+                                        DubSegment(
+                                            id=self._timeline.allocate_id(),
+                                            src_start=s.start,
+                                            src_end=s.end,
+                                            src_text=s.text,
+                                            status="pending",
+                                        )
+                                        for s in take
+                                        if s.text.strip()
+                                    ]
+                                if not early_segs or self._is_stale(gen, token):
+                                    return
+                                self._timeline.add_segments(early_segs)
+                                self._asr_coverage.add_interval(cursor, early_segs[-1].src_end)
+                                if is_forward_range:
+                                    self._timeline.mark_asr_window_done(early_segs[-1].src_end, is_last=False)
+                                _dispatch_segments(
+                                    early_segs,
+                                    effective_src,
+                                    cursor,
+                                    early_segs[-1].src_end,
+                                    allow_startup_split=True,
+                                )
+
+                            if (
+                                first_window
+                                and isinstance(asr_inst, ASREngine)
+                                and "on_first_sentences" in inspect.signature(asr_inst.transcribe).parameters
+                            ):
+                                asr_res = asr_inst.transcribe(
+                                    pcm,
+                                    time_offset=cursor,
+                                    language=None if effective_src == "auto" else effective_src,
+                                    beam_size=self._cfg.asr.beam_size,
+                                    vad_filter=self._cfg.asr.vad_filter,
+                                    abort_if_language=abort_lang,
+                                    cancel_token=token,
+                                    on_first_sentences=_on_first_sentences_stream,
+                                    max_sentence_seconds=self._cfg.dub.max_sentence_seconds,
+                                )
+                            else:
+                                asr_res = asr_inst.transcribe(
+                                    pcm,
+                                    time_offset=cursor,
+                                    language=None if effective_src == "auto" else effective_src,
+                                    beam_size=self._cfg.asr.beam_size,
+                                    vad_filter=self._cfg.asr.vad_filter,
+                                    abort_if_language=abort_lang,
+                                    cancel_token=token,
+                                )
+                            if self._is_stale(gen, token):
+                                return
+
+                            det_lang = asr_res.language
+                            det_prob = asr_res.language_probability
+                            skipped_same = bool(
+                                abort_lang
+                                and det_lang
+                                and det_lang.split("-")[0].lower() == abort_lang
+                                and det_prob >= 0.6
+                            )
+
+                            # Self-healing retry without VAD if real audible speech was filtered out
+                            if (
+                                not skipped_same
+                                and not asr_res.words
+                                and self._cfg.asr.vad_filter
+                                and pcm_audible
+                            ):
+                                logger.info(
+                                    "Audible audio [%.1f..%.1fs] yielded 0 words under VAD; retrying without VAD.",
+                                    cursor,
+                                    attempt_end,
+                                )
+                                asr_res = asr_inst.transcribe(
+                                    pcm,
+                                    time_offset=cursor,
+                                    language=None if effective_src == "auto" else effective_src,
+                                    beam_size=self._cfg.asr.beam_size,
+                                    vad_filter=False,
+                                    abort_if_language=abort_lang,
+                                    cancel_token=token,
+                                )
+                                if self._is_stale(gen, token):
+                                    return
+                                det_lang = asr_res.language
+                                det_prob = asr_res.language_probability
+                                skipped_same = bool(
+                                    abort_lang
+                                    and det_lang
+                                    and det_lang.split("-")[0].lower() == abort_lang
+                                    and det_prob >= 0.6
+                                )
+
+                            del pcm
+                            if skipped_same:
+                                sents = []
+                                next_start = attempt_end
+                                is_last = attempt_end >= range_end - 0.25
+                                break
+
+                            raw_sents = group_into_sentences(
+                                asr_res.words,
+                                max_sentence_seconds=self._cfg.dub.max_sentence_seconds,
+                            )
+                            commit_sents, next_start, is_last = compute_window_commit(
+                                raw_sents,
+                                cursor,
+                                attempt_end,
+                                range_end,
+                                allow_incomplete=False,
+                                boundary_guard_s=1.6,
+                            )
+                            has_unterminated = any(not s.ends_with_terminator for s in raw_sents)
+                            needs_full_stop = (
+                                not is_last
+                                and bool(raw_sents)
+                                and has_unterminated
+                                and (not commit_sents or next_start <= cursor + 1.0)
+                            )
+                            can_extend = (
+                                attempt_end < range_end - 0.25
+                                and (attempt_end - cursor) < max_extend_s - 0.5
+                            )
+                            if needs_full_stop and can_extend:
+                                new_end = min(range_end, attempt_end + extend_step_s, cursor + max_extend_s)
+                                if new_end > attempt_end + 0.25:
+                                    logger.debug(
+                                        "Window [%.1f..%.1fs] ended before full stop; extending to %.1fs.",
+                                        cursor,
+                                        attempt_end,
+                                        new_end,
+                                    )
+                                    attempt_end = new_end
+                                    continue
+
+                            if needs_full_stop:
+                                commit_sents, next_start, is_last = compute_window_commit(
+                                    raw_sents,
+                                    cursor,
+                                    attempt_end,
+                                    range_end,
+                                    allow_incomplete=True,
+                                    boundary_guard_s=1.6,
+                                )
+
+                            sents = commit_sents
+                            if sents or not pcm_audible:
+                                self._cache.put_asr_window(
+                                    asr_key,
+                                    {
+                                        "sentences": [
+                                            {"text": s.text, "start": s.start, "end": s.end, "term": s.ends_with_terminator}
+                                            for s in sents
+                                        ],
+                                        "next_start": next_start,
+                                        "is_last": is_last,
+                                        "detected_lang": det_lang,
+                                        "detected_prob": det_prob,
+                                    },
+                                )
+                            break
+                    except CancelledError:
+                        raise
+                    except Exception as win_exc:
+                        if self._is_stale(gen, token):
+                            return
+                        # Never paint a failed/errored window green — skip slice cleanly so rest continues
+                        if not first_window and "ffmpeg binary not found" not in str(win_exc):
+                            logger.warning(
+                                "Window [%.1f..%.1fs] extract/ASR failed (%s); skipping slice to keep pipeline alive.",
+                                cursor,
+                                attempt_end,
+                                win_exc,
+                            )
+                            _flush_held_tail()
+                            with self._lock:
+                                self._skipped_error_spans = merge_intervals(
+                                    [*self._skipped_error_spans, (cursor, attempt_end)],
+                                    tolerance=0.1,
+                                )
+                            sents = []
+                            next_start = attempt_end
+                            is_last = attempt_end >= range_end - 0.25
+                            det_lang = effective_src
+                            det_prob = 0.0
+                            if is_forward_range:
+                                self._timeline.mark_asr_window_done(next_start, is_last=False)
+                            cursor = next_start
+                            first_window_state[0] = False
+                            if is_last:
+                                break
+                            continue
+                        raise
+
+                # Language detection tracking (§7.4)
+                if src_lang_cfg == "auto" and det_lang:
+                    self._lang_votes[det_lang] = self._lang_votes.get(det_lang, 0) + 1
+                    if first_window and det_prob >= 0.6:
+                        self._detected_src_lang = det_lang
+                    else:
+                        self._detected_src_lang = max(
+                            self._lang_votes.items(), key=lambda kv: kv[1]
+                        )[0]
+
+                    target_base = self._cfg.dub.target_language.split("-")[0].lower()
+                    det_base = self._detected_src_lang.split("-")[0].lower()
+                    if self._cfg.dub.skip_when_same_language and det_base == target_base:
+                        _flush_held_tail()
+                        lang_label = LANGUAGE_NAMES.get(det_base, self._detected_src_lang)
+                        self.same_language_detected.emit(lang_label)
+                        self._timeline.mark_asr_window_done(self._duration, True)
+                        if not self._startup_emitted:
+                            self._startup_emitted = True
+                            self.startup_ready.emit(gen)
+                        token.cancel()
+                        error_pool.mark_discovery_done()
+                        return
+
+                if self._is_stale(gen, token):
+                    return
+
+                with streamed_lock:
+                    already_streamed = list(streamed_startup_sents)
+
+                eff_lang = det_lang or effective_src
+                if already_streamed:
+                    _flush_held_tail()
+                    last_end = already_streamed[-1].end
+                    tail_sents = [
+                        s
+                        for s in sents
+                        if not (
+                            s.end <= (last_end + 0.05)
+                            or any((a.start - 0.05) <= 0.5 * (s.start + s.end) <= (a.end + 0.05) for a in already_streamed)
+                        )
+                    ]
+                    dispatch_win_start = last_end
+                    allow_split = False
+                else:
+                    tail_sents = sents
+                    dispatch_win_start = cursor
+                    allow_split = first_window
+                    if held_tail is not None:
+                        if tail_sents:
+                            ht_sent, _ht_lang, ht_start = held_tail
+                            held_tail = None
+                            tail_sents = reconcile_cross_window_boundary(
+                                ht_sent,
+                                tail_sents,
+                                max_sentence_seconds=self._cfg.dub.max_sentence_seconds,
+                            )
+                            dispatch_win_start = ht_start
+                        else:
+                            _flush_held_tail()
+
+                tail_sents = [s for s in tail_sents if s.text.strip()]
+                should_hold_last = (
+                    bool(tail_sents)
+                    and not first_window
+                    and not is_last
+                    and not already_streamed
+                    and (
+                        tail_sents[-1].text.rstrip().endswith(".")
+                        or tail_sents[-1].end > (attempt_end - 1.8)
+                        or tail_sents[-1].duration <= 1.2
+                        or len(tail_sents[-1].text.split()) <= 3
+                    )
+                )
+                if should_hold_last:
+                    held_sent = tail_sents[-1]
+                    dispatch_sents = tail_sents[:-1]
+                    if dispatch_sents:
+                        dispatch_end = dispatch_sents[-1].end
+                        held_tail = (held_sent, eff_lang, dispatch_end)
+                    else:
+                        dispatch_end = dispatch_win_start
+                        held_tail = (held_sent, eff_lang, dispatch_win_start)
+                else:
+                    dispatch_sents = tail_sents
+                    dispatch_end = next_start
+
+                new_segs = [
+                    DubSegment(
+                        id=self._timeline.allocate_id(),
+                        src_start=s.start,
+                        src_end=s.end,
+                        src_text=s.text,
+                        status="pending",
+                    )
+                    for s in dispatch_sents
+                ]
+                if new_segs:
+                    self._timeline.add_segments(new_segs)
+
+                if not new_segs and held_tail is None and not already_streamed:
+                    self._asr_coverage.add_interval(cursor, next_start)
+                    if not pcm_audible:
+                        self._coverage.add_interval(cursor, next_start)
+                    else:
+                        ph = DubSegment(
+                            id=self._timeline.allocate_id(),
+                            src_start=cursor,
+                            src_end=next_start,
+                            src_text="[Music]",
+                            dst_text="",
+                            status="failed",
+                        )
+                        self._timeline.add_segments([ph])
+                        self._coverage.add_interval(cursor, next_start)
+                    self._save_partial_sidecar_throttled()
+                    if is_forward_range:
+                        self._timeline.mark_asr_window_done(next_start, is_last=False)
+                    self.coverage_changed.emit()
+                    if first_window and not self._startup_emitted:
+                        self._startup_emitted = True
+                        self.startup_ready.emit(gen)
+                else:
+                    if new_segs:
+                        self._asr_coverage.add_interval(dispatch_win_start, dispatch_end)
+                        self._save_partial_sidecar_throttled()
+                        if is_forward_range:
+                            self._timeline.mark_asr_window_done(dispatch_end, is_last=False)
+                        _dispatch_segments(
+                            new_segs,
+                            eff_lang,
+                            dispatch_win_start,
+                            dispatch_end,
+                            allow_startup_split=allow_split,
+                        )
+                    elif already_streamed and next_start > already_streamed[-1].end:
+                        self._asr_coverage.add_interval(already_streamed[-1].end, next_start)
+                        if is_forward_range:
+                            self._timeline.mark_asr_window_done(next_start, is_last=False)
+                        self._coverage.add_interval(already_streamed[-1].end, next_start)
+                        self.coverage_changed.emit()
+
+                cursor = next_start
+                first_window_state[0] = False
+                if is_last:
+                    break
+            _flush_held_tail()
+        finally:
+            _put_stop_safe(translate_q, _STOP)
+            while trans_thread.is_alive() and not self._is_stale(gen, token):
+                trans_thread.join(timeout=0.12)
+            while tts_thread.is_alive() and not self._is_stale(gen, token):
+                tts_thread.join(timeout=0.12)
+            with range_ctx.lock:
+                prev_tr = range_ctx.translator
+                range_ctx.translator = None
+            _close_translator_safe(prev_tr)
+            if prev_thread_to_join is not None:
+                while prev_thread_to_join.is_alive() and not self._is_stale(gen, token):
+                    prev_thread_to_join.join(timeout=0.12)
+                if prev_thread_to_join.is_alive():
+                    prev_thread_to_join.join(timeout=0.25)
+
+    def _execute_zone_units(
+        self,
+        units: list[_WorkUnit],
+        ordered_all: list[DubSegment],
+        id_to_idx: dict[int, int],
+        slot_map_all: dict[int, float | None],
+        zone_start: float,
+        is_forward: bool,
+        first_window_state: list[bool],
+        gen: int,
+        token: CancellationToken,
+        error_pool: _TTSErrorPool,
+    ) -> None:
+        """Execute chronological units within one zone; only adjacent Preserved->Uncovered overlaps ASR ahead of gated TTS."""
+        pending_pres_thread: threading.Thread | None = None
+        pending_pres_done: threading.Event | None = None
+        zone_tag = "fwd" if is_forward else "pre"
+
+        try:
+            for u_idx, unit in enumerate(units):
+                if self._is_stale(gen, token):
+                    break
+                unit_tag = f"{zone_tag}{u_idx}"
+                if unit.kind == "preserved":
+                    if pending_pres_thread is not None:
+                        while pending_pres_thread.is_alive() and not self._is_stale(gen, token):
+                            pending_pres_thread.join(timeout=0.12)
+                        pending_pres_thread = None
+                        pending_pres_done = None
+
+                    next_u = units[u_idx + 1] if (u_idx + 1) < len(units) else None
+                    if next_u is not None and next_u.kind == "uncovered":
+                        done_ev = threading.Event()
+                        th = threading.Thread(
+                            target=self._run_preserved_unit,
+                            args=(
+                                unit,
+                                ordered_all,
+                                id_to_idx,
+                                slot_map_all,
+                                is_forward,
+                                unit_tag,
+                                gen,
+                                token,
+                                error_pool,
+                                done_ev,
+                            ),
+                            name=f"DubResume-g{gen}-{unit_tag}",
+                            daemon=True,
+                        )
+                        with self._lock:
+                            if self._is_stale(gen, token):
+                                return
+                            self._resume_thread = th
+                        pending_pres_thread = th
+                        pending_pres_done = done_ev
+                        th.start()
+                    else:
+                        self._run_preserved_unit(
+                            unit,
+                            ordered_all,
+                            id_to_idx,
+                            slot_map_all,
+                            is_forward,
+                            unit_tag,
+                            gen,
+                            token,
+                            error_pool,
+                        )
+                else:
+                    gate_ev = pending_pres_done
+                    join_th = pending_pres_thread
+                    pending_pres_done = None
+                    pending_pres_thread = None
+                    self._run_uncovered_unit(
+                        unit,
+                        zone_start,
+                        is_forward,
+                        unit_tag,
+                        first_window_state,
+                        gen,
+                        token,
+                        error_pool,
+                        tts_gate_event=gate_ev,
+                        prev_thread_to_join=join_th,
+                    )
+        finally:
+            if pending_pres_thread is not None:
+                while pending_pres_thread.is_alive() and not self._is_stale(gen, token):
+                    pending_pres_thread.join(timeout=0.12)
+                if pending_pres_thread.is_alive():
+                    pending_pres_thread.join(timeout=0.25)
 
     def _asr_worker(self, gen: int, token: CancellationToken, start_pos: float) -> None:
+        error_pool: _TTSErrorPool | None = None
         try:
             if not self._file_fingerprint and self._file_path:
                 self._file_fingerprint = compute_file_fingerprint(self._file_path)
@@ -1734,10 +3197,25 @@ class DubPipeline(QObject):
                 self._error_pool = error_pool
 
             existing_segs = self._timeline.get_all()
+            ordered_existing = sorted(existing_segs, key=lambda s: s.src_start) if existing_segs else []
+            id_to_idx = {s.id: idx for idx, s in enumerate(ordered_existing)}
+            slot_map_all = self._slot_map_for_segments(ordered_existing) if ordered_existing else {}
+
+            if ordered_existing:
+                for s in ordered_existing:
+                    if (
+                        s.status == "failed"
+                        and not _is_sound_tag_text(s.src_text)
+                        and (s.dst_text or s.src_text).strip()
+                    ):
+                        error_pool.enqueue(s, slot_map_all.get(s.id))
+
+            has_ready_ahead = False
+            cov_ok = False
             if has_preserved:
                 # Immediately unblock playback if the current playhead already has preserved ready audio
                 fwd_blocking = [
-                    s for s in existing_segs
+                    s for s in ordered_existing
                     if s.src_end > start_pos and s.status in ("pending", "translated")
                 ]
                 first_block_t = min((s.src_start for s in fwd_blocking), default=float("inf"))
@@ -1747,836 +3225,105 @@ class DubPipeline(QObject):
                     and s.src_end > start_pos
                     and s.src_start < first_block_t
                     and s.src_start <= start_pos + max(8.0, float(self._cfg.dub.startup_window_seconds))
-                    for s in existing_segs
+                    for s in ordered_existing
                 )
                 cov_ok = self._coverage.is_covered(
                     start_pos, min(self._duration, start_pos + 1.0)
                 )
-                if (has_ready_ahead or cov_ok) and not self._startup_emitted:
-                    self._startup_emitted = True
-                    self.startup_ready.emit(gen)
+                if has_ready_ahead or cov_ok:
+                    self._emit_startup_ready_once(gen, token)
                     self.coverage_changed.emit()
-
-                if existing_segs:
-                    self._resume_incomplete_segments(
-                        existing_segs, gen, token, start_pos, error_pool
-                    )
-                    if self._is_stale(gen, token):
-                        return
 
             known_asr = merge_intervals(
                 [
                     *((iv.start, iv.end) for iv in self._asr_coverage.get_covered_intervals()),
                     *((iv.start, iv.end) for iv in self._coverage.get_covered_intervals()),
                     *((iv.start, iv.end) for iv in self._translated_coverage.get_covered_intervals()),
-                    *((s.src_start, s.src_end) for s in self._timeline.get_all()),
+                    *((s.src_start, s.src_end) for s in existing_segs),
                     *self._skipped_error_spans,
                 ],
                 tolerance=0.5,
             )
-            desired_spans: list[tuple[float, float]] = []
-            if self._duration > start_pos + 0.1:
-                desired_spans.append((max(0.0, start_pos), self._duration))
-            if start_pos > 1.0:
-                desired_spans.append((0.0, start_pos))
-            raw_uncovered = subtract_intervals(desired_spans, known_asr)
-            uncovered_ranges = [(s, e) for s, e in raw_uncovered if (e - s) >= 0.35]
+            eff_start = max(0.0, float(start_pos))
+            uncovered_fwd = (
+                [(s, e) for s, e in subtract_intervals([(eff_start, self._duration)], known_asr) if (e - s) >= 0.35]
+                if self._duration > eff_start + 0.1
+                else []
+            )
+            uncovered_prefix = (
+                [(s, e) for s, e in subtract_intervals([(0.0, eff_start)], known_asr) if (e - s) >= 0.35]
+                if eff_start > 1.0
+                else []
+            )
+            incomplete_fwd = [
+                s for s in ordered_existing
+                if s.src_end > start_pos and s.status in ("pending", "translated")
+            ]
+            incomplete_prefix = [
+                s for s in ordered_existing
+                if s.src_end <= start_pos and s.status in ("pending", "translated")
+            ]
 
-            if uncovered_ranges:
-                model_dir = self._resolve_model_dir()
-                if not ASREngine.instance().is_loaded:
-                    self.stage_changed.emit("dub.stage.model")
-                    ASREngine.instance().ensure_loaded(
-                        model_dir,
-                        device=self._cfg.asr.device,
-                        compute_type=self._cfg.asr.compute_type,
-                        cpu_threads=self._cfg.asr.cpu_threads,
-                    )
+            fwd_units = _interleave_zone_units(incomplete_fwd, uncovered_fwd)
+            prefix_units = _interleave_zone_units(incomplete_prefix, uncovered_prefix)
+            first_window_state = [not (has_ready_ahead or cov_ok or bool(incomplete_fwd))]
 
-            if self._is_stale(gen, token):
-                return
+            if fwd_units and not self._is_stale(gen, token):
+                self._execute_zone_units(
+                    fwd_units,
+                    ordered_existing,
+                    id_to_idx,
+                    slot_map_all,
+                    eff_start,
+                    is_forward=True,
+                    first_window_state=first_window_state,
+                    gen=gen,
+                    token=token,
+                    error_pool=error_pool,
+                )
 
-            has_forward_uncovered = any(rs >= start_pos - 0.1 for rs, _ in uncovered_ranges)
-            if not has_forward_uncovered and not self._is_stale(gen, token):
+            if not self._is_stale(gen, token):
                 self._timeline.mark_forward_done()
-                if not self._startup_emitted:
-                    self._startup_emitted = True
-                    self.startup_ready.emit(gen)
+                self._emit_startup_ready_once(gen, token)
                 self.coverage_changed.emit()
 
-            first_window = not has_preserved
-            fwd_indices = [idx for idx, (rs, _re) in enumerate(uncovered_ranges) if rs >= start_pos - 0.1]
-            last_fwd_idx = fwd_indices[-1] if fwd_indices else -1
-
-            for range_idx, (range_start, range_end) in enumerate(uncovered_ranges):
-                is_forward_range = range_start >= start_pos - 0.1
-                is_last_forward_range = range_idx == last_fwd_idx
-                range_ctx = _RangeTranslateContext()
-                with self._lock:
-                    if self._is_stale(gen, token):
-                        return
-                    self._active_range_ctxs.append(range_ctx)
-
-                translate_q: queue.Queue[object] = queue.Queue()
-                tts_q: queue.Queue[object] = queue.Queue()
-                _STOP = object()
-                all_existing = self._timeline.get_all()
-                prev_src_tail: list[str] = [
-                    s.src_text
-                    for s in sorted(all_existing, key=lambda x: x.src_start)
-                    if s.src_end <= range_start + 0.5
-                ][-4:]
-                held_tail: tuple[Sentence, str, float] | None = None
-                cursor = range_start
-
-                def _translator_stage_loop() -> None:
-                    def _trans_worker(job: tuple) -> list[str] | None:
-                        batch_segs, src_lang_arg, _ws, _we, _sb, prior_lines = job
-                        if self._is_stale(gen, token):
-                            return None
-                        return self._translate_batch_only(
-                            range_ctx,
-                            batch_segs,
-                            src_lang_arg,
-                            gen,
-                            token,
-                            prior_source_lines=prior_lines,
-                        )
-
-                    def _trans_commit(_seq: int, job: tuple, translated: list[str] | None) -> None:
-                        if translated is None or self._is_stale(gen, token):
-                            return
-                        batch_segs, _src, win_start_t, win_end_t, is_startup_batch, _prior = job
-                        for s, tr_text in zip(batch_segs, translated):
-                            s.dst_text = tr_text
-                            s.status = "translated"
-                        self._timeline.notify_segments_translated(batch_segs)
-                        if win_end_t > win_start_t:
-                            self._translated_coverage.add_interval(win_start_t, win_end_t)
-                        self.coverage_changed.emit()
-                        self._save_partial_sidecar_throttled()
-
-                        gap_s = self._cfg.dub.inter_sentence_gap_seconds
-                        bridge_s = self._cfg.dub.max_bridge_gap_seconds
-                        slot_map = {
-                            s.id: compute_target_slot_seconds(
-                                s.src_start,
-                                s.src_end,
-                                batch_segs[idx + 1].src_start if idx + 1 < len(batch_segs) else None,
-                                inter_sentence_gap=gap_s,
-                                max_bridge_gap=bridge_s,
-                            )
-                            for idx, s in enumerate(batch_segs)
-                        }
-                        tts_q.put((batch_segs, slot_map, win_start_t, win_end_t, is_startup_batch))
-
-                    trans_window: _OrderedSlidingWindow[tuple, list[str] | None] = _OrderedSlidingWindow(
-                        self._post_executor,
-                        3,
-                        _trans_worker,
-                        _trans_commit,
-                        lambda: self._is_stale(gen, token),
-                    )
-                    try:
-                        while not self._is_stale(gen, token):
-                            try:
-                                job = translate_q.get(timeout=0.12)
-                            except queue.Empty:
-                                continue
-                            if job is _STOP:
-                                break
-                            if not trans_window.submit(job):  # type: ignore[arg-type]
-                                break
-                        trans_window.drain()
-                    except Exception as exc:
-                        if not self._is_stale(gen, token):
-                            logger.exception("Translator stage error in gen=%d: %s", gen, exc)
-                    finally:
-                        tts_q.put(_STOP)
-
-                def _tts_stage_loop() -> None:
-                    def _tts_worker(titem: tuple) -> _TTSSynthOutcome:
-                        seg, target_dur_s, _bstate, _is_batch_last = titem
-                        return self._prepare_segment_tts(seg, target_dur_s, gen, token)
-
-                    def _tts_commit(_seq: int, titem: tuple, outcome: _TTSSynthOutcome) -> None:
-                        if self._is_stale(gen, token):
-                            return
-                        seg, target_dur_s, bstate, is_batch_last = titem
-                        ok = self._commit_segment_tts(outcome, gen, token)
-                        if not ok:
-                            bstate["ok"] = False
-                            if (
-                                not _is_sound_tag_text(seg.src_text)
-                                and (seg.dst_text or seg.src_text).strip()
-                            ):
-                                error_pool.enqueue(seg, target_dur_s)
-                        if (
-                            bstate["is_startup"]
-                            and not self._startup_emitted
-                            and not self._is_stale(gen, token)
-                            and seg.status in ("ready", "failed")
-                        ):
-                            self._startup_emitted = True
-                            self.startup_ready.emit(gen)
-                        if is_batch_last and not self._is_stale(gen, token):
-                            win_start_t = float(bstate["win_start"])
-                            win_end_t = float(bstate["win_end"])
-                            # Always record processed window span so healthy silences stay continuous;
-                            # get_dub_progress_intervals subtracts only active unrecovered failed spans.
-                            if win_end_t > win_start_t:
-                                self._coverage.add_interval(win_start_t, win_end_t)
-                                self.coverage_changed.emit()
-                            self._save_partial_sidecar_throttled()
-                            if is_forward_range:
-                                self._timeline.mark_asr_window_done(win_end_t, False)
-                            if bstate["is_startup"] and not self._startup_emitted:
-                                self._startup_emitted = True
-                                self.startup_ready.emit(gen)
-
-                    tts_window: _OrderedSlidingWindow[tuple, _TTSSynthOutcome] = _OrderedSlidingWindow(
-                        self._tts_executor,
-                        3,
-                        _tts_worker,
-                        _tts_commit,
-                        lambda: self._is_stale(gen, token),
-                    )
-                    try:
-                        while not self._is_stale(gen, token):
-                            try:
-                                tjob = tts_q.get(timeout=0.12)
-                            except queue.Empty:
-                                continue
-                            if tjob is _STOP:
-                                break
-                            batch_segs, slot_map, win_start_t, win_end_t, is_startup_batch = tjob  # type: ignore[misc]
-                            if self._is_stale(gen, token):
-                                break
-                            if not batch_segs:
-                                continue
-                            self.stage_changed.emit("dub.stage.tts")
-                            bstate: dict[str, object] = {
-                                "ok": True,
-                                "win_start": win_start_t,
-                                "win_end": win_end_t,
-                                "is_startup": is_startup_batch,
-                            }
-                            n_segs = len(batch_segs)
-                            submitted_all = True
-                            for idx, seg in enumerate(batch_segs):
-                                if not tts_window.submit(
-                                    (seg, slot_map.get(seg.id), bstate, idx == n_segs - 1)
-                                ):
-                                    submitted_all = False
-                                    break
-                            if not submitted_all:
-                                break
-                        tts_window.drain()
-                    except Exception as exc:
-                        if not self._is_stale(gen, token):
-                            logger.exception("TTS stage error in gen=%d: %s", gen, exc)
-
-                trans_thread = threading.Thread(
-                    target=_translator_stage_loop,
-                    name=f"DubTrans-g{gen}-r{range_idx}",
-                    daemon=True,
+            # Prefix backfill [0..start_pos) starts ONLY after all forward [start_pos..duration] primary work completes
+            if prefix_units and not self._is_stale(gen, token):
+                self._execute_zone_units(
+                    prefix_units,
+                    ordered_existing,
+                    id_to_idx,
+                    slot_map_all,
+                    0.0,
+                    is_forward=False,
+                    first_window_state=first_window_state,
+                    gen=gen,
+                    token=token,
+                    error_pool=error_pool,
                 )
-                tts_thread = threading.Thread(
-                    target=_tts_stage_loop,
-                    name=f"DubTTS-g{gen}-r{range_idx}",
-                    daemon=True,
-                )
-                trans_thread.start()
-                tts_thread.start()
-
-                def _dispatch_segments(
-                    all_segs: list[DubSegment],
-                    src_lang_arg: str,
-                    win_start_t: float,
-                    win_end_t: float,
-                    allow_startup_split: bool,
-                ) -> None:
-                    nonlocal prev_src_tail
-                    if not all_segs:
-                        return
-                    chunk_size = 5
-                    idx = 0
-                    chunk_cursor = win_start_t
-                    if allow_startup_split and len(all_segs) >= 2:
-                        startup_cnt = (
-                            2
-                            if (all_segs[0].src_end - all_segs[0].src_start) < 1.8
-                            else 1
-                        )
-                        startup_part = all_segs[:startup_cnt]
-                        startup_end_t = (
-                            win_end_t
-                            if startup_cnt == len(all_segs)
-                            else startup_part[-1].src_end
-                        )
-                        translate_q.put((
-                            startup_part,
-                            src_lang_arg,
-                            chunk_cursor,
-                            startup_end_t,
-                            True,
-                            list(prev_src_tail[-4:]),
-                        ))
-                        prev_src_tail = (prev_src_tail + [s.src_text for s in startup_part])[-4:]
-                        chunk_cursor = startup_end_t
-                        idx = startup_cnt
-                    elif allow_startup_split:
-                        translate_q.put((
-                            all_segs,
-                            src_lang_arg,
-                            chunk_cursor,
-                            win_end_t,
-                            True,
-                            list(prev_src_tail[-4:]),
-                        ))
-                        prev_src_tail = (prev_src_tail + [s.src_text for s in all_segs])[-4:]
-                        return
-
-                    while idx < len(all_segs):
-                        chunk = all_segs[idx : idx + chunk_size]
-                        b_start = chunk_cursor
-                        is_tail_end = (idx + chunk_size) >= len(all_segs)
-                        b_end = win_end_t if is_tail_end else chunk[-1].src_end
-                        translate_q.put((
-                            chunk,
-                            src_lang_arg,
-                            b_start,
-                            b_end,
-                            False,
-                            list(prev_src_tail[-4:]),
-                        ))
-                        prev_src_tail = (prev_src_tail + [s.src_text for s in chunk])[-4:]
-                        chunk_cursor = b_end
-                        idx += chunk_size
-
-                def _flush_held_tail() -> None:
-                    nonlocal held_tail
-                    if held_tail is None or self._is_stale(gen, token):
-                        held_tail = None
-                        return
-                    ht_sent, ht_lang, ht_start = held_tail
-                    held_tail = None
-                    if ht_sent.text.strip():
-                        seg = DubSegment(
-                            id=self._timeline.allocate_id(),
-                            src_start=ht_sent.start,
-                            src_end=ht_sent.end,
-                            src_text=ht_sent.text,
-                            status="pending",
-                        )
-                        self._timeline.add_segments([seg])
-                        self._asr_coverage.add_interval(ht_start, ht_sent.end)
-                        if is_forward_range:
-                            self._timeline.mark_asr_window_done(ht_sent.end, is_last=False)
-                        _dispatch_segments(
-                            [seg],
-                            ht_lang,
-                            ht_start,
-                            ht_sent.end,
-                            allow_startup_split=False,
-                        )
-                    elif ht_sent.end > ht_start:
-                        self._asr_coverage.add_interval(ht_start, ht_sent.end)
-                        self._coverage.add_interval(ht_start, ht_sent.end)
-                        self.coverage_changed.emit()
-
-                try:
-                    while cursor < range_end - 0.1 and not self._is_stale(gen, token):
-                        # Optional back-pressure: only pause between windows if continuous_processing is False
-                        if not first_window and not self._cfg.dub.continuous_processing:
-                            while not self._is_stale(gen, token):
-                                with self._playhead_cv:
-                                    ahead = self._timeline.ready_until - self._playhead
-                                    if ahead < float(self._cfg.dub.buffer_seconds):
-                                        break
-                                    self._playhead_cv.wait(timeout=0.4)
-
-                        if self._is_stale(gen, token):
-                            return
-
-                        win_len = (
-                            float(self._cfg.dub.startup_window_seconds)
-                            if first_window
-                            else min(22.0, float(self._cfg.dub.buffer_seconds))
-                        )
-                        end_t = min(cursor + win_len, range_end)
-                        if self._coverage.is_covered(cursor, end_t) or self._asr_coverage.is_covered(cursor, end_t):
-                            _flush_held_tail()
-                            if is_forward_range:
-                                self._timeline.mark_asr_window_done(end_t, is_last=False)
-                            if first_window and not self._startup_emitted:
-                                self._startup_emitted = True
-                                self.startup_ready.emit(gen)
-                            cursor = end_t
-                            first_window = False
-                            continue
-                        src_lang_cfg = self._cfg.dub.source_language
-                        effective_src = (
-                            self._detected_src_lang
-                            if (src_lang_cfg == "auto" and self._detected_src_lang)
-                            else src_lang_cfg
-                        )
-
-                        asr_key = make_asr_key(
-                            self._file_fingerprint,
-                            self._cfg.model.id,
-                            effective_src,
-                            self._cfg.dub.buffer_seconds,
-                            self._cfg.dub.startup_window_seconds,
-                            cursor,
-                        )
-
-                        streamed_startup_sents: list[Sentence] = []
-                        streamed_lock = threading.Lock()
-                        pcm_audible = False
-                        attempt_end = end_t
-                        cached = self._cache.get_asr_window(asr_key)
-                        if cached is not None:
-                            sents = [
-                                Sentence(
-                                    text=s["text"],
-                                    start=float(s["start"]),
-                                    end=float(s["end"]),
-                                    words=[],
-                                    ends_with_terminator=bool(s.get("term", True)),
-                                )
-                                for s in cached["sentences"]
-                            ]
-                            next_start = float(cached["next_start"])
-                            attempt_end = max(end_t, next_start)
-                            is_last = bool(cached.get("is_last", next_start >= range_end - 0.25))
-                            det_lang = cached.get("detected_lang", effective_src)
-                            det_prob = float(cached.get("detected_prob", 1.0))
-                        else:
-                            attempt_end = end_t
-                            max_extend_s = max(90.0, win_len * 3.0)
-                            extend_step_s = 15.0
-                            extract_retries = 0
-                            try:
-                                while True:
-                                    self.stage_changed.emit("dub.stage.extract")
-                                    try:
-                                        pcm = extract_audio_slice(
-                                            self._file_path,
-                                            cursor,
-                                            attempt_end - cursor,
-                                            audio_track_index=self._audio_track,
-                                            cancel_token=token,
-                                        )
-                                    except CancelledError:
-                                        raise
-                                    except Exception as ext_exc:
-                                        if (
-                                            extract_retries < 1
-                                            and not self._is_stale(gen, token)
-                                            and "ffmpeg binary not found" not in str(ext_exc)
-                                        ):
-                                            extract_retries += 1
-                                            logger.info(
-                                                "Transient extract error on [%.1f..%.1fs] (%s); retrying once.",
-                                                cursor, attempt_end, ext_exc,
-                                            )
-                                            token.sleep(0.35)
-                                            continue
-                                        raise
-                                    if self._is_stale(gen, token):
-                                        return
-
-                                    pcm_audible = has_audible_signal(pcm)
-                                    self.stage_changed.emit("dub.stage.asr")
-                                    target_base = self._cfg.dub.target_language.split("-")[0].lower()
-                                    abort_lang = (
-                                        target_base
-                                        if (self._cfg.dub.skip_when_same_language and src_lang_cfg == "auto" and not self._detected_src_lang)
-                                        else None
-                                    )
-                                    asr_inst = ASREngine.instance()
-
-                                    def _on_first_sentences_stream(first_sents: list[Sentence]) -> None:
-                                        if self._is_stale(gen, token) or not first_sents:
-                                            return
-                                        with streamed_lock:
-                                            if streamed_startup_sents:
-                                                return
-                                            take = (
-                                                first_sents[:2]
-                                                if (len(first_sents) >= 2 and first_sents[0].duration < 1.8)
-                                                else first_sents[:1]
-                                            )
-                                            streamed_startup_sents.extend(take)
-                                            early_segs = [
-                                                DubSegment(
-                                                    id=self._timeline.allocate_id(),
-                                                    src_start=s.start,
-                                                    src_end=s.end,
-                                                    src_text=s.text,
-                                                    status="pending",
-                                                )
-                                                for s in take
-                                                if s.text.strip()
-                                            ]
-                                        if not early_segs or self._is_stale(gen, token):
-                                            return
-                                        self._timeline.add_segments(early_segs)
-                                        self._asr_coverage.add_interval(cursor, early_segs[-1].src_end)
-                                        if is_forward_range:
-                                            self._timeline.mark_asr_window_done(early_segs[-1].src_end, is_last=False)
-                                        _dispatch_segments(
-                                            early_segs,
-                                            effective_src,
-                                            cursor,
-                                            early_segs[-1].src_end,
-                                            allow_startup_split=True,
-                                        )
-
-                                    if (
-                                        first_window
-                                        and isinstance(asr_inst, ASREngine)
-                                        and "on_first_sentences" in inspect.signature(asr_inst.transcribe).parameters
-                                    ):
-                                        asr_res = asr_inst.transcribe(
-                                            pcm,
-                                            time_offset=cursor,
-                                            language=None if effective_src == "auto" else effective_src,
-                                            beam_size=self._cfg.asr.beam_size,
-                                            vad_filter=self._cfg.asr.vad_filter,
-                                            abort_if_language=abort_lang,
-                                            cancel_token=token,
-                                            on_first_sentences=_on_first_sentences_stream,
-                                            max_sentence_seconds=self._cfg.dub.max_sentence_seconds,
-                                        )
-                                    else:
-                                        asr_res = asr_inst.transcribe(
-                                            pcm,
-                                            time_offset=cursor,
-                                            language=None if effective_src == "auto" else effective_src,
-                                            beam_size=self._cfg.asr.beam_size,
-                                            vad_filter=self._cfg.asr.vad_filter,
-                                            abort_if_language=abort_lang,
-                                            cancel_token=token,
-                                        )
-                                    if self._is_stale(gen, token):
-                                        return
-
-                                    det_lang = asr_res.language
-                                    det_prob = asr_res.language_probability
-                                    skipped_same = bool(
-                                        abort_lang
-                                        and det_lang
-                                        and det_lang.split("-")[0].lower() == abort_lang
-                                        and det_prob >= 0.6
-                                    )
-
-                                    # Self-healing retry without VAD if real audible speech was filtered out
-                                    if (
-                                        not skipped_same
-                                        and not asr_res.words
-                                        and self._cfg.asr.vad_filter
-                                        and pcm_audible
-                                    ):
-                                        logger.info(
-                                            "Audible audio [%.1f..%.1fs] yielded 0 words under VAD; retrying without VAD.",
-                                            cursor,
-                                            attempt_end,
-                                        )
-                                        asr_res = asr_inst.transcribe(
-                                            pcm,
-                                            time_offset=cursor,
-                                            language=None if effective_src == "auto" else effective_src,
-                                            beam_size=self._cfg.asr.beam_size,
-                                            vad_filter=False,
-                                            abort_if_language=abort_lang,
-                                            cancel_token=token,
-                                        )
-                                        if self._is_stale(gen, token):
-                                            return
-                                        det_lang = asr_res.language
-                                        det_prob = asr_res.language_probability
-                                        skipped_same = bool(
-                                            abort_lang
-                                            and det_lang
-                                            and det_lang.split("-")[0].lower() == abort_lang
-                                            and det_prob >= 0.6
-                                        )
-
-                                    if skipped_same:
-                                        sents = []
-                                        next_start = attempt_end
-                                        is_last = attempt_end >= range_end - 0.25
-                                        break
-
-                                    raw_sents = group_into_sentences(
-                                        asr_res.words,
-                                        max_sentence_seconds=self._cfg.dub.max_sentence_seconds,
-                                    )
-                                    commit_sents, next_start, is_last = compute_window_commit(
-                                        raw_sents,
-                                        cursor,
-                                        attempt_end,
-                                        range_end,
-                                        allow_incomplete=False,
-                                        boundary_guard_s=1.6,
-                                    )
-                                    has_unterminated = any(not s.ends_with_terminator for s in raw_sents)
-                                    needs_full_stop = (
-                                        not is_last
-                                        and bool(raw_sents)
-                                        and has_unterminated
-                                        and (not commit_sents or next_start <= cursor + 1.0)
-                                    )
-                                    can_extend = (
-                                        attempt_end < range_end - 0.25
-                                        and (attempt_end - cursor) < max_extend_s - 0.5
-                                    )
-                                    if needs_full_stop and can_extend:
-                                        new_end = min(range_end, attempt_end + extend_step_s, cursor + max_extend_s)
-                                        if new_end > attempt_end + 0.25:
-                                            logger.debug(
-                                                "Window [%.1f..%.1fs] ended before full stop; extending to %.1fs.",
-                                                cursor,
-                                                attempt_end,
-                                                new_end,
-                                            )
-                                            attempt_end = new_end
-                                            continue
-
-                                    if needs_full_stop:
-                                        commit_sents, next_start, is_last = compute_window_commit(
-                                            raw_sents,
-                                            cursor,
-                                            attempt_end,
-                                            range_end,
-                                            allow_incomplete=True,
-                                            boundary_guard_s=1.6,
-                                        )
-
-                                    sents = commit_sents
-                                    if sents or not pcm_audible:
-                                        self._cache.put_asr_window(
-                                            asr_key,
-                                            {
-                                                "sentences": [
-                                                    {"text": s.text, "start": s.start, "end": s.end, "term": s.ends_with_terminator}
-                                                    for s in sents
-                                                ],
-                                                "next_start": next_start,
-                                                "is_last": is_last,
-                                                "detected_lang": det_lang,
-                                                "detected_prob": det_prob,
-                                            },
-                                        )
-                                    break
-                            except CancelledError:
-                                raise
-                            except Exception as win_exc:
-                                if self._is_stale(gen, token):
-                                    return
-                                # Never paint a failed/errored window green — skip slice cleanly so rest continues
-                                if not first_window and "ffmpeg binary not found" not in str(win_exc):
-                                    logger.warning(
-                                        "Window [%.1f..%.1fs] extract/ASR failed (%s); skipping slice to keep pipeline alive.",
-                                        cursor,
-                                        attempt_end,
-                                        win_exc,
-                                    )
-                                    _flush_held_tail()
-                                    with self._lock:
-                                        self._skipped_error_spans.append((cursor, attempt_end))
-                                    sents = []
-                                    next_start = attempt_end
-                                    is_last = attempt_end >= range_end - 0.25
-                                    det_lang = effective_src
-                                    det_prob = 0.0
-                                    if is_forward_range:
-                                        self._timeline.mark_asr_window_done(next_start, is_last=False)
-                                    cursor = next_start
-                                    first_window = False
-                                    if is_last:
-                                        break
-                                    continue
-                                raise
-
-                        # Language detection tracking (§7.4)
-                        if src_lang_cfg == "auto" and det_lang:
-                            self._lang_votes[det_lang] = self._lang_votes.get(det_lang, 0) + 1
-                            if first_window and det_prob >= 0.6:
-                                self._detected_src_lang = det_lang
-                            else:
-                                self._detected_src_lang = max(
-                                    self._lang_votes.items(), key=lambda kv: kv[1]
-                                )[0]
-
-                            target_base = self._cfg.dub.target_language.split("-")[0].lower()
-                            det_base = self._detected_src_lang.split("-")[0].lower()
-                            if self._cfg.dub.skip_when_same_language and det_base == target_base:
-                                _flush_held_tail()
-                                lang_label = LANGUAGE_NAMES.get(det_base, self._detected_src_lang)
-                                self.same_language_detected.emit(lang_label)
-                                self._timeline.mark_asr_window_done(self._duration, True)
-                                if not self._startup_emitted:
-                                    self._startup_emitted = True
-                                    self.startup_ready.emit(gen)
-                                return
-
-                        if self._is_stale(gen, token):
-                            return
-
-                        with streamed_lock:
-                            already_streamed = list(streamed_startup_sents)
-
-                        eff_lang = det_lang or effective_src
-                        if already_streamed:
-                            _flush_held_tail()
-                            last_end = already_streamed[-1].end
-                            tail_sents = [
-                                s
-                                for s in sents
-                                if not (
-                                    s.end <= (last_end + 0.05)
-                                    or any((a.start - 0.05) <= 0.5 * (s.start + s.end) <= (a.end + 0.05) for a in already_streamed)
-                                )
-                            ]
-                            dispatch_win_start = last_end
-                            allow_split = False
-                        else:
-                            tail_sents = sents
-                            dispatch_win_start = cursor
-                            allow_split = first_window
-                            if held_tail is not None:
-                                if tail_sents:
-                                    ht_sent, _ht_lang, ht_start = held_tail
-                                    held_tail = None
-                                    tail_sents = reconcile_cross_window_boundary(
-                                        ht_sent,
-                                        tail_sents,
-                                        max_sentence_seconds=self._cfg.dub.max_sentence_seconds,
-                                    )
-                                    dispatch_win_start = ht_start
-                                else:
-                                    _flush_held_tail()
-
-                        tail_sents = [s for s in tail_sents if s.text.strip()]
-                        should_hold_last = (
-                            bool(tail_sents)
-                            and not first_window
-                            and not is_last
-                            and not already_streamed
-                            and (
-                                tail_sents[-1].text.rstrip().endswith(".")
-                                or tail_sents[-1].end > (attempt_end - 1.8)
-                                or tail_sents[-1].duration <= 1.2
-                                or len(tail_sents[-1].text.split()) <= 3
-                            )
-                        )
-                        if should_hold_last:
-                            held_sent = tail_sents[-1]
-                            dispatch_sents = tail_sents[:-1]
-                            if dispatch_sents:
-                                dispatch_end = dispatch_sents[-1].end
-                                held_tail = (held_sent, eff_lang, dispatch_end)
-                            else:
-                                dispatch_end = dispatch_win_start
-                                held_tail = (held_sent, eff_lang, dispatch_win_start)
-                        else:
-                            dispatch_sents = tail_sents
-                            dispatch_end = next_start
-
-                        # Create pending DubSegments and queue translation -> TTS strictly in order
-                        new_segs = [
-                            DubSegment(
-                                id=self._timeline.allocate_id(),
-                                src_start=s.start,
-                                src_end=s.end,
-                                src_text=s.text,
-                                status="pending",
-                            )
-                            for s in dispatch_sents
-                        ]
-                        if new_segs:
-                            self._timeline.add_segments(new_segs)
-
-                        if not new_segs and held_tail is None and not already_streamed:
-                            self._asr_coverage.add_interval(cursor, next_start)
-                            if not pcm_audible:
-                                self._coverage.add_interval(cursor, next_start)
-                            else:
-                                # Even without VAD Whisper found no speech (likely instrumental/music):
-                                # record non-blocking [Music] placeholder so original music stays audible if unmuted
-                                ph = DubSegment(
-                                    id=self._timeline.allocate_id(),
-                                    src_start=cursor,
-                                    src_end=next_start,
-                                    src_text="[Music]",
-                                    dst_text="",
-                                    status="failed",
-                                )
-                                self._timeline.add_segments([ph])
-                                self._coverage.add_interval(cursor, next_start)
-                            self._save_partial_sidecar_throttled()
-                            if is_forward_range:
-                                self._timeline.mark_asr_window_done(next_start, is_last=False)
-                            self.coverage_changed.emit()
-                            if first_window and not self._startup_emitted:
-                                self._startup_emitted = True
-                                self.startup_ready.emit(gen)
-                        else:
-                            if new_segs:
-                                self._asr_coverage.add_interval(dispatch_win_start, dispatch_end)
-                                self._save_partial_sidecar_throttled()
-                                if is_forward_range:
-                                    self._timeline.mark_asr_window_done(dispatch_end, is_last=False)
-                                _dispatch_segments(
-                                    new_segs,
-                                    eff_lang,
-                                    dispatch_win_start,
-                                    dispatch_end,
-                                    allow_startup_split=allow_split,
-                                )
-                            elif already_streamed and next_start > already_streamed[-1].end:
-                                self._asr_coverage.add_interval(already_streamed[-1].end, next_start)
-                                if is_forward_range:
-                                    self._timeline.mark_asr_window_done(next_start, is_last=False)
-                                self._coverage.add_interval(already_streamed[-1].end, next_start)
-                                self.coverage_changed.emit()
-
-                        cursor = next_start
-                        first_window = False
-                        if is_last:
-                            break
-                    _flush_held_tail()
-                finally:
-                    translate_q.put(_STOP)
-                    while trans_thread.is_alive() and not self._is_stale(gen, token):
-                        trans_thread.join(timeout=0.12)
-                    while tts_thread.is_alive() and not self._is_stale(gen, token):
-                        tts_thread.join(timeout=0.12)
-
-                if is_last_forward_range and not self._is_stale(gen, token):
-                    self._timeline.mark_forward_done()
-                    self.coverage_changed.emit()
 
             with self._lock:
                 if gen == self._generation:
                     self._active_range_ctxs.clear()
 
-            # All ranges (forward + prefix backfill) completed cleanly
+            # All ranges (forward + prefix backfill) and preserved resume completed cleanly
             if not self._is_stale(gen, token):
+                if self._heal_asr_silent_gaps_into_coverage():
+                    self.coverage_changed.emit()
                 self._timeline.mark_asr_window_done(self._duration, True)
                 error_pool.mark_discovery_done()
+                if self._duration > 0.0 and self._asr_coverage.is_fully_covered(self._duration, tolerance_s=2.0):
+                    asr_unload = getattr(ASREngine.instance(), "unload", None)
+                    if callable(asr_unload):
+                        asr_unload()
                 if error_pool.has_active_items():
                     self._save_partial_sidecar_throttled()
                 elif not self._degraded:
                     self._finalize_sidecar_and_export(gen, token, sidecar)
 
             # Guarantee startup_ready is emitted even if cursor >= duration (e.g. near EOF)
-            if not self._is_stale(gen, token) and not self._startup_emitted:
-                self._startup_emitted = True
-                self.startup_ready.emit(gen)
+            if not self._is_stale(gen, token):
+                self._emit_startup_ready_once(gen, token)
 
         except CancelledError:
             logger.debug("Pipeline gen=%d cancelled cleanly", gen)
@@ -2584,6 +3331,11 @@ class DubPipeline(QObject):
             if not self._is_stale(gen, token):
                 logger.exception("Pipeline error in gen=%d", gen)
                 self.error_occurred.emit(str(exc))
+                token.cancel()
+        finally:
+            if error_pool is not None:
+                error_pool.mark_discovery_done()
+            self._notify_tts_progress()
 
     def _translator_config_sig(self) -> tuple:
         tr = self._cfg.translate
@@ -2640,6 +3392,7 @@ class DubPipeline(QObject):
                     new_impl.push_context(batch)  # type: ignore[attr-defined]
             range_ctx.translator = new_impl
             range_ctx.cfg_sig = sig
+            _close_translator_safe(prev)
             return new_impl
 
     def _save_partial_sidecar_throttled(self) -> None:
@@ -2707,6 +3460,7 @@ class DubPipeline(QObject):
         if self._is_stale(gen, token):
             return
 
+        owns_range_ctx = range_ctx is None
         if range_ctx is None:
             range_ctx = _RangeTranslateContext()
 
@@ -2735,6 +3489,11 @@ class DubPipeline(QObject):
                     if range_ctx.next_seq <= window_seq:
                         range_ctx.next_seq = window_seq + 1
                     range_ctx.cv.notify_all()
+            if owns_range_ctx:
+                with range_ctx.lock:
+                    prev_tr = range_ctx.translator
+                    range_ctx.translator = None
+                _close_translator_safe(prev_tr)
 
         for s, tr_text in zip(segs, translated):
             s.dst_text = tr_text

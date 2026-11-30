@@ -41,4 +41,19 @@ if ! "$VENV_PYTHON" -c "import torch" 2>/dev/null; then
 fi
 
 export PYTHONPATH="${PWD}/src:${PYTHONPATH:-}"
+if [ "${KOVENCE_NO_SYSTEMD_SCOPE:-0}" != "1" ] \
+    && ! grep -Eq 'app\.slice/.*kovence(-|\\x2d)player' /proc/self/cgroup 2>/dev/null \
+    && command -v systemd-run >/dev/null 2>&1 \
+    && systemctl --user is-active --quiet basic.target >/dev/null 2>&1 \
+    && systemd-run --user --scope --quiet --collect \
+        --slice=app.slice \
+        --description="Kovence Player" \
+        --property=OOMPolicy=continue \
+        -- true >/dev/null 2>&1; then
+    exec systemd-run --user --scope --quiet --collect \
+        --slice=app.slice \
+        --description="Kovence Player" \
+        --property=OOMPolicy=continue \
+        -- "$VENV_PYTHON" -m livedub "$@"
+fi
 exec "$VENV_PYTHON" -m livedub "$@"

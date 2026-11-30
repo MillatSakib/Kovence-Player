@@ -77,6 +77,23 @@ unset MAMBA_ROOT_PREFIX _CONDA_SET_MAMBA_ROOT_PREFIX PYTHONHOME
 APP_DIR="/opt/kovence-player"
 export PATH="${APP_DIR}/.venv/bin:${PATH}"
 export PYTHONPATH="${APP_DIR}/src:${PYTHONPATH:-}"
+# Run inside an isolated user systemd scope (app.slice) so launching from a file
+# manager running inside dbus.service never links Kovence Player to dbus.service OOM kills.
+if [ "${KOVENCE_NO_SYSTEMD_SCOPE:-0}" != "1" ] \
+    && ! grep -Eq 'app\.slice/.*kovence(-|\\x2d)player' /proc/self/cgroup 2>/dev/null \
+    && command -v systemd-run >/dev/null 2>&1 \
+    && systemctl --user is-active --quiet basic.target >/dev/null 2>&1 \
+    && systemd-run --user --scope --quiet --collect \
+        --slice=app.slice \
+        --description="Kovence Player" \
+        --property=OOMPolicy=continue \
+        -- true >/dev/null 2>&1; then
+    exec systemd-run --user --scope --quiet --collect \
+        --slice=app.slice \
+        --description="Kovence Player" \
+        --property=OOMPolicy=continue \
+        -- "${APP_DIR}/.venv/bin/python" -m livedub "$@"
+fi
 exec "${APP_DIR}/.venv/bin/python" -m livedub "$@"
 EOF
 chmod 0755 "${BUILD_DIR}/usr/bin/kovence-player"

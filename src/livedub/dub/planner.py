@@ -12,6 +12,7 @@ class PlannerState:
     audio_free: float = 0.0
     prev_start: float = 0.0
     pending_slow: Slow | None = None
+    win_floor: float = 0.0
 
 
 @dataclass
@@ -74,12 +75,17 @@ def _plan_adaptive_segment(
     min_audio_speed: float,
     max_audio_speed: float,
     max_video_speed: float,
+    overflow_strategy: str = "pause_video",
+    min_video_speed: float = 0.80,
+    sync_tolerance: float = 2.0,
 ) -> tuple[float, Slow | None, float]:
     """Compute (tempo, next_fwd_slow, next_audio_free) between `start` and `nxt`.
 
     Prefers keeping the dubbed voice natural around 1.00× and fast-forwarding
     the video across the gap up to `max_video_speed`, only gently nudging voice
-    tempo down to `min_audio_speed` when video fast-forward hits its cap.
+    tempo down to `min_audio_speed` when video fast-forward hits its cap, or
+    proactively slowing video down to `min_video_speed` when overflowing beyond
+    `sync_tolerance` in `slow_video` mode.
     """
     rem_media = max(0.2, nxt - start)
     orig_gap = max(0.0, nxt - e)
@@ -105,7 +111,19 @@ def _plan_adaptive_segment(
     if need > rem_slot_1x:
         tempo = min(max_audio_speed, need / rem_slot_1x)
         eff = need / tempo
-        return tempo, None, start + eff + gap
+        voice_end = start + eff + gap
+        if (
+            overflow_strategy == "slow_video"
+            and min_video_speed < 0.999
+            and (voice_end - nxt) > sync_tolerance
+            and rem_media >= 0.4
+        ):
+            v_factor = max(min_video_speed, rem_media / max(0.2, voice_end - start))
+            v_factor = round(min(0.98, v_factor), 4)
+            fwd_slow = Slow(from_t=start, to_t=nxt, factor=v_factor)
+            video_wall = rem_media / v_factor
+            return tempo, fwd_slow, max(0.0, nxt + ((eff + gap) - video_wall))
+        return tempo, None, voice_end
 
     voice_wall_1x = need + gap
     ideal_v = rem_media / max(0.2, voice_wall_1x)
@@ -138,25 +156,47 @@ def plan_active_transition(
     st: PlannerState,
     cfg: PlannerConfig,
     user_speed: float = 1.0,
+    active_remaining_wall: float | None = None,
 ) -> None:
     """Populate `st` across an already-playing `_active_seg` and `all_ready[0]` during replanning."""
     if active_seg.plan is None:
         return
     spd = max(0.1, float(user_speed))
     gap = max(0.02, float(cfg.inter_sentence_gap))
+    min_video_speed = max(0.1, min(1.0, float(cfg.min_video_speed)))
     max_video_speed = max(1.0, float(cfg.max_video_speed))
     max_bridge = max(0.0, float(cfg.max_bridge_gap))
 
-    active_end = max(
-        cur_wall,
-        active_seg.plan.start + float(active_seg.clip_duration or 0.0) / max(0.5, active_seg.plan.tempo),
-    )
+    if active_remaining_wall is not None:
+        active_end = cur_wall + max(0.0, float(active_remaining_wall))
+    else:
+        active_end = max(
+            cur_wall,
+            active_seg.plan.start + float(active_seg.clip_duration or 0.0) / max(0.5, active_seg.plan.tempo),
+        )
     nxt = max(cur_wall, next_seg.src_start / spd)
     existing_sl = next_seg.plan.slow if next_seg.plan is not None else None
 
     fwd_slow: Slow | None = None
-    if existing_sl is not None and (existing_sl.from_t - 0.05) <= cur_wall <= existing_sl.to_t:
+    if (
+        existing_sl is not None
+        and (existing_sl.from_t - 0.05) <= cur_wall <= existing_sl.to_t
+        and (
+            existing_sl.factor <= 1.0
+            or (cur_wall + max(0.0, existing_sl.to_t - cur_wall) / max(0.25, existing_sl.factor))
+            >= (active_end + gap - 0.15)
+        )
+    ):
         fwd_slow = existing_sl
+    elif (
+        cfg.overflow_strategy == "slow_video"
+        and min_video_speed < 0.999
+        and (nxt - cur_wall) >= 0.25
+        and ((active_end + gap) - nxt) > cfg.sync_tolerance
+    ):
+        voice_rem = max(0.2, (active_end - cur_wall) + gap)
+        s_factor = max(min_video_speed, min(0.98, (nxt - cur_wall) / voice_rem))
+        fwd_slow = Slow(from_t=cur_wall, to_t=nxt, factor=round(s_factor, 4))
     elif (
         max_video_speed > 1.001
         and cfg.overflow_strategy != "none"
@@ -174,6 +214,7 @@ def plan_active_transition(
                 fwd_slow = Slow(from_t=cur_wall, to_t=nxt, factor=round(v_factor, 4))
 
     st.prev_start = active_seg.plan.start
+    st.win_floor = cur_wall
     st.pending_slow = fwd_slow
     if fwd_slow is not None:
         from_clamped = max(cur_wall, fwd_slow.from_t)
@@ -188,6 +229,7 @@ def plan_segments(
     st: PlannerState,
     cfg: PlannerConfig,
     user_speed: float = 1.0,
+    now_wall: float | None = None,
 ) -> None:
     """
     Incrementally plan ClipPlan for each DubSegment in `segments`.
@@ -221,54 +263,65 @@ def plan_segments(
         lateness = max(0.0, st.audio_free - s)
         hold = 0.0
 
-        if lateness > cfg.sync_tolerance and cfg.overflow_strategy != "none":
+        # When audio engine is already idle past `s`, no hold is needed — play immediately at `now_wall`
+        # and compress tempo to catch up instead of pretending `s` is in the future.
+        idle_late = now_wall is not None and s < now_wall and st.audio_free <= (now_wall + 0.05)
+
+        if not idle_late and lateness > cfg.sync_tolerance and cfg.overflow_strategy != "none":
             if cfg.overflow_strategy == "pause_video":
                 hold = lateness
             else:  # slow_video
-                win = max(0.0, s - st.prev_start)
+                win_start = max(st.prev_start, st.win_floor)
+                win = max(0.0, s - win_start)
                 r = win / (win + lateness) if win > 0.0 else 0.0
                 if win > 0.0 and r >= min_video_speed:
-                    slow = Slow(from_t=st.prev_start, to_t=s, factor=r)
+                    slow = Slow(from_t=win_start, to_t=s, factor=r)
                 else:
                     if win > 0.0:
-                        slow = Slow(from_t=st.prev_start, to_t=s, factor=min_video_speed)
+                        slow = Slow(from_t=win_start, to_t=s, factor=min_video_speed)
                     stretched = win * (1.0 / min_video_speed - 1.0)
                     hold = max(0.0, lateness - stretched)
             lateness = 0.0  # corrected
 
         start = s + lateness
+        eff_start = max(start, now_wall) if now_wall is not None else start
         next_fwd_slow: Slow | None = None
 
         if not adaptive:
-            available = max(0.2, (nxt - s - 0.05) if nxt is not None else (e - s + 1.0))
+            available = max(0.2, (nxt - eff_start - 0.05) if nxt is not None else (e - s + 1.0))
             tempo = 1.0 if need <= available else min(need / available, max_audio_speed)
             eff = need / tempo
-            audio_free_after = start + eff
+            audio_free_after = eff_start + eff
         elif nxt is not None and cfg.overflow_strategy != "none":
+            eff_nxt = max(eff_start + 0.05, nxt)
             tempo, next_fwd_slow, audio_free_after = _plan_adaptive_segment(
-                start,
+                eff_start,
                 e,
-                nxt,
+                eff_nxt,
                 need,
                 gap=gap,
                 max_bridge=max_bridge,
                 min_audio_speed=min_audio_speed,
                 max_audio_speed=max_audio_speed,
                 max_video_speed=max_video_speed,
+                overflow_strategy=cfg.overflow_strategy,
+                min_video_speed=min_video_speed,
+                sync_tolerance=cfg.sync_tolerance,
             )
         elif nxt is not None:
             # overflow_strategy == "none" under adaptive bounds: speed up only, no holds/video speedups
-            rem_slot = max(0.2, nxt - start - gap)
+            rem_slot = max(0.2, nxt - eff_start - gap)
             tempo = 1.0 if need <= rem_slot else min(max_audio_speed, need / rem_slot)
             eff = need / tempo
-            audio_free_after = start + eff + gap
+            audio_free_after = eff_start + eff + gap
         else:
-            slot_last = max(0.2, e - s)
+            slot_last = max(0.2, e - eff_start)
             tempo = 1.0 if need <= slot_last else min(max_audio_speed, need / slot_last)
             eff = need / tempo
-            audio_free_after = start + eff + gap
+            audio_free_after = eff_start + eff + gap
 
         seg.plan = ClipPlan(start=start, tempo=tempo, hold=hold, slow=slow)
         st.audio_free = audio_free_after
         st.pending_slow = next_fwd_slow
         st.prev_start = start
+        st.win_floor = start

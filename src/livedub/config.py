@@ -164,7 +164,7 @@ class ASRConfig:
 @dataclass
 class TranslateConfig:
     provider: str = "google"  # google | ai | mymemory | libretranslate
-    timeout_s: int = 20
+    timeout_s: int = 35
     retries: int = 3
     libretranslate_url: str = ""
     libretranslate_key: str = ""

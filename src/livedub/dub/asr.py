@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import logging
 import threading
 from collections.abc import Callable
@@ -34,6 +35,7 @@ class ASREngine:
         self._lock = threading.Lock()
         self._model = None
         self._loaded_dir: str = ""
+        self._loaded_sig: tuple[str, str, str, int] | None = None
         self._active_device: str = "cpu"
         self._active_compute_type: str = "int8"
         self._last_error: str = ""
@@ -62,10 +64,27 @@ class ASREngine:
     def last_error(self) -> str:
         return self._last_error
 
+    @staticmethod
+    def _reclaim_model_memory(was_cuda: bool) -> None:
+        gc.collect()
+        if was_cuda:
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+
     def unload(self) -> None:
         with self._lock:
+            had_model = self._model is not None
+            was_cuda = self._active_device == "cuda"
             self._model = None
             self._loaded_dir = ""
+            self._loaded_sig = None
+        if had_model:
+            self._reclaim_model_memory(was_cuda)
 
     def _resolve_device_and_compute(self, device: str, compute_type: str) -> tuple[str, str]:
         if device == "auto":
@@ -96,8 +115,17 @@ class ASREngine:
     ) -> None:
         with self._lock:
             dir_str = str(model_dir)
-            if self._model is not None and self._loaded_dir == dir_str:
+            req_sig = (dir_str, str(device), str(compute_type), int(cpu_threads))
+            if self._model is not None and self._loaded_sig == req_sig:
                 return
+
+            # Release existing weights before allocating replacements so RAM/VRAM never spikes 2x.
+            if self._model is not None:
+                prev_cuda = self._active_device == "cuda"
+                self._model = None
+                self._loaded_dir = ""
+                self._loaded_sig = None
+                self._reclaim_model_memory(prev_cuda)
 
             from faster_whisper import WhisperModel
 
@@ -110,6 +138,7 @@ class ASREngine:
                 logger.info("Loading WhisperModel from %s (device=%s, compute_type=%s)", dir_str, dev, ct)
                 self._model = WhisperModel(dir_str, **kwargs)
                 self._loaded_dir = dir_str
+                self._loaded_sig = req_sig
                 self._active_device = dev
                 self._active_compute_type = ct
                 self._last_error = ""
@@ -121,6 +150,7 @@ class ASREngine:
                         cpu_kwargs["cpu_threads"] = cpu_threads
                     self._model = WhisperModel(dir_str, **cpu_kwargs)
                     self._loaded_dir = dir_str
+                    self._loaded_sig = req_sig
                     self._active_device = "cpu"
                     self._active_compute_type = "int8"
                     self._last_error = ""

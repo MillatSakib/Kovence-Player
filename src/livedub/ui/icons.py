@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
+
 from PySide6.QtCore import QByteArray, QRectF, Qt
 from PySide6.QtGui import QIcon, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
@@ -176,10 +178,24 @@ _ICON_SVGS: dict[str, str] = {
     ),
 }
 
-_CACHE: dict[tuple[str, str, int, str], QIcon] = {}
-_PIXMAP_CACHE: dict[tuple[str, str, int, float], QPixmap] = {}
+_MAX_ICON_CACHE_ENTRIES = 256
+_CACHE: OrderedDict[tuple[str, str, int, str], QIcon] = OrderedDict()
+_PIXMAP_CACHE: OrderedDict[tuple[str, str, int, float], QPixmap] = OrderedDict()
 _APP_ICON_CACHE: QIcon | None = None
 _APP_ICON_SIZES: tuple[int, ...] = (16, 20, 24, 32, 40, 48, 64, 128, 256)
+
+
+def _lru_put(cache: OrderedDict, key, val) -> None:
+    cache[key] = val
+    cache.move_to_end(key)
+    while len(cache) > _MAX_ICON_CACHE_ENTRIES:
+        cache.popitem(last=False)
+
+
+def clear_icon_caches() -> None:
+    """Release cached SVG QIcon and QPixmap objects (e.g. on theme switch or shutdown)."""
+    _CACHE.clear()
+    _PIXMAP_CACHE.clear()
 
 
 def _render_pixmap(svg_text: str, size: int, dpr: float) -> QPixmap:
@@ -206,6 +222,7 @@ def make_icon(
     key = (name, color, size, disabled_color)
     cached = _CACHE.get(key)
     if cached is not None:
+        _CACHE.move_to_end(key)
         return cached
 
     template = _ICON_SVGS.get(name)
@@ -219,7 +236,7 @@ def make_icon(
         icon.addPixmap(_render_pixmap(normal_svg, size, dpr), QIcon.Mode.Normal, QIcon.State.Off)
         icon.addPixmap(_render_pixmap(normal_svg, size, dpr), QIcon.Mode.Normal, QIcon.State.On)
         icon.addPixmap(_render_pixmap(disabled_svg, size, dpr), QIcon.Mode.Disabled, QIcon.State.Off)
-    _CACHE[key] = icon
+    _lru_put(_CACHE, key, icon)
     return icon
 
 
@@ -234,12 +251,13 @@ def make_pixmap(
     key = (name, color, int(size), quant_dpr)
     cached = _PIXMAP_CACHE.get(key)
     if cached is not None:
+        _PIXMAP_CACHE.move_to_end(key)
         return cached
     template = _ICON_SVGS.get(name)
     if template is None:
         return QPixmap()
     pm = _render_pixmap(template.format(color=color), int(size), quant_dpr)
-    _PIXMAP_CACHE[key] = pm
+    _lru_put(_PIXMAP_CACHE, key, pm)
     return pm
 
 

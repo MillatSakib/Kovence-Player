@@ -9,6 +9,7 @@ import os
 import shutil
 import sys
 import time
+import weakref
 from pathlib import Path
 from typing import Any, Callable
 
@@ -71,6 +72,7 @@ class MpvBackend(QObject):
         self._pending_load: tuple[str, bool, float] | None = None
         self._pending_load_meta: tuple[str | None, str | None, dict[str, str]] | None = None
         self._last_error: str = ""
+        self._shutting_down: bool = False
 
         self._mpv = self._create_mpv()
         self._setup_observers()
@@ -95,6 +97,13 @@ class MpvBackend(QObject):
     def _create_mpv(self, vo_override: str | None = None):
         import mpv
 
+        self_ref = weakref.ref(self)
+
+        def _weak_log(lvl: str, comp: str, msg: str) -> None:
+            b = self_ref()
+            if b is not None:
+                b._on_mpv_log(lvl, comp, msg)
+
         ytdl_path = self._find_ytdl_path()
         base_kwargs: dict[str, Any] = {
             "hwdec": self._hwdec,
@@ -109,7 +118,7 @@ class MpvBackend(QObject):
             "osd_level": 1,
             "ytdl": True,
             "volume_max": 130,
-            "log_handler": self._on_mpv_log,
+            "log_handler": _weak_log,
         }
         if self._render_mode:
             base_kwargs["vo"] = "libmpv"
@@ -173,9 +182,41 @@ class MpvBackend(QObject):
         elif loglevel == "warn":
             logger.warning("mpv [%s] %s", component, msg)
 
+    @staticmethod
+    def _detach_mpv(inst: Any) -> None:
+        if inst is None:
+            return
+        try:
+            inst.terminate()
+        except Exception:
+            pass
+        ns = getattr(inst, "__dict__", {})
+        for attr in (
+            "_event_callbacks",
+            "_property_handlers",
+            "_command_reply_callbacks",
+            "_quit_handlers",
+            "_message_handlers",
+            "_key_binding_handlers",
+            "_stream_protocol_cbs",
+            "_stream_protocol_frontends",
+            "_python_streams",
+        ):
+            coll = ns.get(attr)
+            if isinstance(coll, (dict, list, set)):
+                coll.clear()
+        for attr in ("log_handler", "_log_handler"):
+            if attr in ns:
+                ns[attr] = None
+
     def _ensure_alive(self) -> None:
         """Recreate mpv instance if libmpv core shut down unexpectedly (e.g. VO failure)."""
-        if getattr(self._mpv, "core_shutdown", False):
+        if self._shutting_down:
+            return
+        if self._mpv is None or getattr(self._mpv, "core_shutdown", False):
+            old = self._mpv
+            self._mpv = None
+            self._detach_mpv(old)
             self._tracks = None
             self._audio_devices = None
             if self._render_mode:
@@ -301,10 +342,9 @@ class MpvBackend(QObject):
         self._pending_load = None
         self._pending_load_meta = None
         self.detach_render_context()
-        try:
-            self._mpv.terminate()
-        except Exception:
-            pass
+        old = self._mpv
+        self._mpv = None
+        self._detach_mpv(old)
         self._render_mode = False
         self._wid = int(wid)
         self._tracks = None
@@ -337,97 +377,123 @@ class MpvBackend(QObject):
         return True
 
     def _setup_observers(self) -> None:
-        @self._mpv.property_observer("time-pos")
+        inst = self._mpv
+        if inst is None:
+            return
+        self_ref = weakref.ref(self)
+
+        @inst.property_observer("time-pos")
         def _on_time(_name, val):
-            if val is not None:
-                pos = float(val)
-                if not math.isfinite(pos):
-                    return
-                pos = max(0.0, pos)
-                self._time_pos = pos
-                now = time.monotonic()
-                if (
-                    now - self._last_time_emit_ts >= 0.065
-                    or abs(pos - self._last_emitted_pos) >= 0.9
-                ):
-                    self._last_time_emit_ts = now
-                    self._last_emitted_pos = pos
-                    self.time_pos_changed.emit(pos)
+            b = self_ref()
+            if b is None or val is None:
+                return
+            pos = float(val)
+            if not math.isfinite(pos):
+                return
+            pos = max(0.0, pos)
+            b._time_pos = pos
+            now = time.monotonic()
+            if (
+                now - b._last_time_emit_ts >= 0.065
+                or abs(pos - b._last_emitted_pos) >= 0.9
+            ):
+                b._last_time_emit_ts = now
+                b._last_emitted_pos = pos
+                b.time_pos_changed.emit(pos)
 
-        @self._mpv.property_observer("duration")
+        @inst.property_observer("duration")
         def _on_dur(_name, val):
-            if val is not None:
-                dur = float(val)
-                if not math.isfinite(dur) or dur < 0.0:
-                    return
-                self._duration = dur
-                self.duration_changed.emit(self._duration)
+            b = self_ref()
+            if b is None or val is None:
+                return
+            dur = float(val)
+            if not math.isfinite(dur) or dur < 0.0:
+                return
+            b._duration = dur
+            b.duration_changed.emit(b._duration)
 
-        @self._mpv.property_observer("pause")
+        @inst.property_observer("pause")
         def _on_pause(_name, val):
-            if val is not None:
-                paused = bool(val)
-                if (
-                    paused != self._paused
-                    and not self._eof_reached
-                    and (time.monotonic() - self._pause_write_ts) < 0.25
-                ):
-                    return
-                self._paused = paused
-                if paused:
-                    self._last_time_emit_ts = time.monotonic()
-                    self._last_emitted_pos = self._time_pos
-                    self.time_pos_changed.emit(self._time_pos)
-                self.pause_changed.emit(paused)
+            b = self_ref()
+            if b is None or val is None:
+                return
+            paused = bool(val)
+            if (
+                paused != b._paused
+                and not b._eof_reached
+                and (time.monotonic() - b._pause_write_ts) < 0.25
+            ):
+                return
+            b._paused = paused
+            if paused:
+                b._last_time_emit_ts = time.monotonic()
+                b._last_emitted_pos = b._time_pos
+                b.time_pos_changed.emit(b._time_pos)
+            b.pause_changed.emit(paused)
 
-        @self._mpv.property_observer("eof-reached")
+        @inst.property_observer("eof-reached")
         def _on_eof(_name, val):
-            self._eof_reached = bool(val)
+            b = self_ref()
+            if b is None:
+                return
+            b._eof_reached = bool(val)
             if val:
-                self.eof_reached.emit()
+                b.eof_reached.emit()
 
-        @self._mpv.property_observer("speed")
+        @inst.property_observer("speed")
         def _on_speed(_name, val):
-            if val is not None:
-                spd = float(val)
-                if (
-                    abs(spd - self._speed) > 0.001
-                    and (time.monotonic() - self._speed_write_ts) < 0.25
-                ):
-                    return
-                self._speed = spd
+            b = self_ref()
+            if b is None or val is None:
+                return
+            spd = float(val)
+            if (
+                abs(spd - b._speed) > 0.001
+                and (time.monotonic() - b._speed_write_ts) < 0.25
+            ):
+                return
+            b._speed = spd
 
-        @self._mpv.property_observer("media-title")
+        @inst.property_observer("media-title")
         def _on_media_title(_name, val):
-            self._media_title = str(val or "")
+            b = self_ref()
+            if b is not None:
+                b._media_title = str(val or "")
 
-        @self._mpv.property_observer("track-list")
+        @inst.property_observer("track-list")
         def _on_tracks(_name, val):
-            if isinstance(val, list):
-                self._tracks = list(val)
-                self.tracks_changed.emit(val)
+            b = self_ref()
+            if b is not None and isinstance(val, list):
+                b._tracks = list(val)
+                b.tracks_changed.emit(val)
 
-        @self._mpv.property_observer("audio-device-list")
+        @inst.property_observer("audio-device-list")
         def _on_devs(_name, val):
-            if isinstance(val, list):
-                self._audio_devices = [
+            b = self_ref()
+            if b is not None and isinstance(val, list):
+                b._audio_devices = [
                     {"name": str(d.get("name", "")), "description": str(d.get("description", ""))}
                     for d in val
                 ]
-                self.audio_devices_changed.emit(val)
+                b.audio_devices_changed.emit(val)
 
-        @self._mpv.event_callback("file-loaded")
+        @inst.event_callback("file-loaded")
         def _on_loaded(_event):
+            b = self_ref()
+            if b is None:
+                return
             try:
-                mt = getattr(self._mpv, "media_title", None)
+                mt = getattr(b._mpv, "media_title", None)
                 if mt:
-                    self._media_title = str(mt)
+                    b._media_title = str(mt)
             except Exception:
                 pass
-            self.file_loaded.emit()
+            b.file_loaded.emit()
 
-        @self._mpv.event_callback("end-file")
+        @inst.event_callback("end-file")
         def _on_end_file(event):
+            b = self_ref()
+            if b is None:
+                return
             try:
                 data = event.as_dict() if hasattr(event, "as_dict") else (event if isinstance(event, dict) else {})
             except Exception:
@@ -439,8 +505,8 @@ class MpvBackend(QObject):
                 ferr = data.get("file_error") or data.get("error") or ""
                 if isinstance(ferr, bytes):
                     ferr = ferr.decode("utf-8", errors="replace")
-                detail = str(ferr or self._last_error or "Failed to load media stream")
-                self.error_occurred.emit(detail)
+                detail = str(ferr or b._last_error or "Failed to load media stream")
+                b.error_occurred.emit(detail)
 
     @property
     def mpv_version(self) -> str:
@@ -517,6 +583,8 @@ class MpvBackend(QObject):
         self._pending_load = None
         self._pending_load_meta = None
         self._ensure_alive()
+        if self._mpv is None:
+            return
         try:
             self._mpv.ab_loop_a = "no"
             self._mpv.ab_loop_b = "no"
@@ -549,6 +617,8 @@ class MpvBackend(QObject):
             return
         try:
             self._ensure_alive()
+            if self._mpv is None:
+                return
             self._eof_reached = False
             self._paused = False
             self._mpv.pause = False
@@ -868,16 +938,17 @@ class MpvBackend(QObject):
         return info
 
     def shutdown(self) -> None:
+        self._shutting_down = True
         self._pending_load = None
         self._pending_load_meta = None
         self.detach_render_context()
-        try:
-            if not getattr(self._mpv, "core_shutdown", False):
-                self._mpv.pause = True
-                self._mpv.mute = True
-        except Exception:
-            pass
-        try:
-            self._mpv.terminate()
-        except Exception:
-            pass
+        inst = self._mpv
+        self._mpv = None
+        if inst is not None:
+            try:
+                if not getattr(inst, "core_shutdown", False):
+                    inst.pause = True
+                    inst.mute = True
+            except Exception:
+                pass
+            self._detach_mpv(inst)

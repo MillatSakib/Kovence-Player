@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import weakref
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QMetaObject, QSize, Qt, QTimer, Signal, Slot
@@ -51,6 +52,7 @@ class GLVideoSurface(QOpenGLWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         self._backend: MpvBackend | None = None
@@ -78,6 +80,11 @@ class GLVideoSurface(QOpenGLWidget):
             return
 
         if self._bound_context is not gl_ctx:
+            if self._bound_context is not None:
+                try:
+                    self._bound_context.aboutToBeDestroyed.disconnect(self._on_gl_context_destroyed)
+                except Exception:
+                    pass
             self._bound_context = gl_ctx
             gl_ctx.aboutToBeDestroyed.connect(
                 self._on_gl_context_destroyed, Qt.ConnectionType.DirectConnection
@@ -93,20 +100,23 @@ class GLVideoSurface(QOpenGLWidget):
                 except Exception:
                     wl_display = None
 
+        surf_ref = weakref.ref(self)
+
         def _get_proc(_ctx, name: bytes) -> int:
             addr = gl_ctx.getProcAddress(name)
             return int(addr) if addr else 0
 
         def _on_mpv_update() -> None:
-            if self._redraw_queued or self._backend is None:
+            surf = surf_ref()
+            if surf is None or surf._redraw_queued or surf._backend is None:
                 return
-            self._redraw_queued = True
+            surf._redraw_queued = True
             try:
                 QMetaObject.invokeMethod(
-                    self, "_schedule_redraw", Qt.ConnectionType.QueuedConnection
+                    surf, "_schedule_redraw", Qt.ConnectionType.QueuedConnection
                 )
             except RuntimeError:
-                self._redraw_queued = False
+                surf._redraw_queued = False
 
         ok = self._backend.attach_render_context(
             get_proc_address=_get_proc,
@@ -158,6 +168,13 @@ class GLVideoSurface(QOpenGLWidget):
             )
 
     def shutdown(self) -> None:
+        ctx = self._bound_context
+        self._bound_context = None
+        if ctx is not None:
+            try:
+                ctx.aboutToBeDestroyed.disconnect(self._on_gl_context_destroyed)
+            except Exception:
+                pass
         backend = self._backend
         self._backend = None
         self._redraw_queued = False
@@ -334,6 +351,7 @@ class VideoWidget(QWidget):
             surf.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
         surf.setStyleSheet("background-color: #000000;")
         surf.setMouseTracking(True)
+        surf.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         surf.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         return surf
 

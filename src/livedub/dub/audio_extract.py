@@ -123,14 +123,13 @@ def extract_audio_slice(
             stderr=subprocess.PIPE,
             creationflags=creationflags,
         )
-        if cancel_token is not None:
-            cancel_token.register_process(proc)
-
         deadline = time.monotonic() + max_wait_s
         stdout_data = b""
         stderr_data = b""
         timed_out = False
         try:
+            if cancel_token is not None:
+                cancel_token.register_process(proc)
             while True:
                 if cancel_token is not None:
                     cancel_token.raise_if_cancelled()
@@ -155,7 +154,7 @@ def extract_audio_slice(
                 proc.kill()
                 try:
                     proc.communicate(timeout=1.0)
-                except (subprocess.TimeoutExpired, TypeError):
+                except (subprocess.TimeoutExpired, TypeError, ValueError):
                     pass
             except Exception:
                 pass
@@ -163,6 +162,19 @@ def extract_audio_slice(
         finally:
             if cancel_token is not None:
                 cancel_token.unregister_process(proc)
+            for pipe in (getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+            poll_fn = getattr(proc, "poll", None)
+            wait_fn = getattr(proc, "wait", None)
+            if callable(poll_fn) and callable(wait_fn) and poll_fn() is None:
+                try:
+                    wait_fn(timeout=1.0)
+                except Exception:
+                    pass
 
         if cancel_token is not None:
             cancel_token.raise_if_cancelled()

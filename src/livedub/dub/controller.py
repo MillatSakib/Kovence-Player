@@ -79,7 +79,7 @@ class SyncController(QObject):
 
         self._caption_hide_timer = QTimer(self)
         self._caption_hide_timer.setSingleShot(True)
-        self._caption_hide_timer.timeout.connect(lambda: self.caption_changed.emit("", ""))
+        self._caption_hide_timer.timeout.connect(self._on_caption_hide_timeout)
 
         self._retry_timer = QTimer(self)
         self._retry_timer.setInterval(15000)  # 15 s background retry on Degraded (§8.6)
@@ -153,7 +153,18 @@ class SyncController(QObject):
         )
         self._dub_player.set_volume(self._effective_dub_volume())
         self._sync_original_mute()
+        if not self._active:
+            return
+        if cfg.dub.overflow_strategy == "none":
+            if self._holding_video:
+                self._holding_video = False
+                if not self._user_paused:
+                    self._mpv.play()
+            if self._in_slow_zone:
+                self._in_slow_zone = False
+                self._mpv.set_speed(self._user_speed)
         self._replan_remaining()
+        self._sync_active_clip_tempo(self._effective_media_pos())
 
     def start_for_media(self, file_path: str, duration: float, start_pos: float, audio_track: int) -> None:
         self._active = True
@@ -196,6 +207,7 @@ class SyncController(QObject):
         self._dub_player.stop()
         self._pipeline.stop()
         self._queue.clear()
+        self._played_ids.clear()
         self._active_seg = None
         self._pending_clip = None
         self._pending_seek_pos = None
@@ -358,9 +370,14 @@ class SyncController(QObject):
                 dub_active=True,
             )
             self._replan_remaining()
+            self._sync_active_clip_tempo(self._effective_media_pos())
             self.toast_requested.emit("dub.speed_resumed")
         elif not self._speed_suspended:
             self._replan_remaining()
+            self._sync_active_clip_tempo(self._effective_media_pos())
+            if self._in_slow_zone and self._active_seg is None and not self._queue:
+                self._in_slow_zone = False
+                self._mpv.set_speed(self._user_speed)
 
     def handle_eof(self) -> bool:
         """Return True if dubbing still has a clip playing or queued and EOF should wait."""
@@ -407,21 +424,77 @@ class SyncController(QObject):
             and (self._active_seg is None or s.id != self._active_seg.id)
         ]
         cfg = self._planner_cfg()
-        st = PlannerState(audio_free=cur_wall, prev_start=cur_wall)
+        st = PlannerState(audio_free=cur_wall, prev_start=cur_wall, win_floor=cur_wall)
+        rem_wall_fn = getattr(self._dub_player, "remaining_wall_seconds", None)
+        active_rem = rem_wall_fn() if callable(rem_wall_fn) else None
         if self._active_seg and self._active_seg.plan and all_ready:
-            plan_active_transition(cur_wall, self._active_seg, all_ready[0], st, cfg, user_speed=spd)
+            plan_active_transition(
+                cur_wall,
+                self._active_seg,
+                all_ready[0],
+                st,
+                cfg,
+                user_speed=spd,
+                active_remaining_wall=active_rem,
+            )
         elif self._active_seg and self._active_seg.plan:
-            rem = float(self._active_seg.clip_duration or 0.0) / max(0.5, self._active_seg.plan.tempo)
             gap = max(0.02, float(self._cfg.dub.inter_sentence_gap_seconds))
-            st.audio_free = max(st.audio_free, self._active_seg.plan.start + rem + gap)
+            if active_rem is not None:
+                st.audio_free = max(st.audio_free, cur_wall + max(0.0, active_rem) + gap)
+            else:
+                rem = float(self._active_seg.clip_duration or 0.0) / max(0.5, self._active_seg.plan.tempo)
+                st.audio_free = max(st.audio_free, self._active_seg.plan.start + rem + gap)
             st.prev_start = self._active_seg.plan.start
         elif all_ready and all_ready[0].plan and all_ready[0].plan.slow:
             existing_sl = all_ready[0].plan.slow
             if (existing_sl.from_t - 0.05) <= cur_wall <= existing_sl.to_t:
                 st.pending_slow = existing_sl
 
-        plan_segments(all_ready, st, cfg, user_speed=spd)
+        plan_segments(all_ready, st, cfg, user_speed=spd, now_wall=cur_wall)
         self._queue = all_ready
+
+    def _sync_active_clip_tempo(self, media_pos: float) -> None:
+        """Dynamically adjust the currently playing clip's tempo within [min_audio_speed, max_audio_speed]."""
+        seg = self._active_seg
+        if seg is None or seg.plan is None or self._dub_player.is_idle:
+            return
+        set_tempo_fn = getattr(self._dub_player, "set_tempo", None)
+        rem_audio_fn = getattr(self._dub_player, "remaining_audio_seconds", None)
+        if not callable(set_tempo_fn) or not callable(rem_audio_fn):
+            return
+        rem_audio = rem_audio_fn()
+        if rem_audio is None or rem_audio <= 0.15:
+            return
+
+        min_a = max(0.50, min(1.00, float(self._cfg.dub.min_audio_speed)))
+        max_a = max(1.00, float(self._cfg.dub.max_audio_speed))
+        max_v = max(1.00, float(self._cfg.dub.max_video_speed))
+        spd = max(0.1, float(self._user_speed))
+        gap = max(0.02, float(self._cfg.dub.inter_sentence_gap_seconds))
+        offset_s = self._cfg.dub.audio_offset_ms / 1000.0
+        zone_pos = media_pos - offset_s
+
+        nxt_pos = self._queue[0].src_start if self._queue else max(zone_pos, seg.src_end)
+        avail_wall = (nxt_pos - zone_pos) / spd - gap
+        cur_tempo = max(0.5, float(seg.plan.tempo))
+
+        if avail_wall <= 0.15:
+            target = max_a
+        else:
+            needed = rem_audio / avail_wall
+            if needed > cur_tempo + 0.04:
+                target = min(max_a, needed)
+            elif needed < cur_tempo - 0.04 and cur_tempo > 1.02 and rem_audio <= avail_wall * 0.92:
+                target = max(1.0, min(max_a, needed))
+            elif max_v <= 1.001 and min_a < 0.999 and needed < cur_tempo - 0.04:
+                target = max(min_a, min(1.0, needed))
+            else:
+                target = max(min_a, min(max_a, cur_tempo))
+
+        target = max(min_a, min(max_a, target))
+        if abs(target - cur_tempo) >= 0.03:
+            seg.plan.tempo = round(target, 4)
+            set_tempo_fn(seg.plan.tempo)
 
     def _on_segments_ready(self, segs: list[DubSegment]) -> None:
         if not self._active:
@@ -444,6 +517,7 @@ class SyncController(QObject):
             and not self._buffering
             and not self._holding_video
             and not self._eof_pending
+            and self._pipeline.is_degraded
         ):
             # If an Error-Pool segment recovers mid-sentence well after English audio already started,
             # avoid talking late over it right now (seeking back later will clear _played_ids and play it).
@@ -566,11 +640,21 @@ class SyncController(QObject):
             if was_paused_for_dub and not self._user_paused:
                 self._mpv.play()
 
+    def _on_caption_hide_timeout(self) -> None:
+        if self._active_seg is None:
+            self.caption_changed.emit("", "")
+
     def _on_dub_clip_finished(self, seg_id: int) -> None:
         if not self._active:
             return
-        if self._active_seg and self._active_seg.id == seg_id:
+        if self._active_seg is not None and self._active_seg.id != seg_id:
+            # Ignore stale queued finished signals after a newer clip has already started.
+            return
+        if self._active_seg is not None and self._active_seg.id == seg_id:
+            if self._active_seg.clip_key:
+                self._active_seg.clip_bytes = None
             self._active_seg = None
+        self._pending_wait_since = None
         self._caption_hide_timer.start(300)  # hide +0.3s after clip ends (§8.5.10)
 
         # If holding video or a clip was waiting for engine to become idle, start it immediately
@@ -641,13 +725,13 @@ class SyncController(QObject):
         # Safety recovery: if video was held for dub sync and dub engine is now idle, resume immediately
         if self._holding_video and self._dub_player.is_idle:
             self._holding_video = False
+            self._pending_wait_since = None
             self.status_message.emit("Dubbing active")
             if not self._user_paused:
                 self._mpv.play()
             if self._pending_clip is not None:
                 nxt = self._pending_clip
                 self._pending_clip = None
-                self._pending_wait_since = None
                 self._start_clip(nxt)
 
         # 1. Underrun / Buffering hysteresis with Hard Synchronization Barrier
@@ -705,25 +789,68 @@ class SyncController(QObject):
                     return
 
         offset_s = self._cfg.dub.audio_offset_ms / 1000.0
+        zone_pos = media_pos - offset_s
 
-        # 2. Dynamic video speed zone check (§8.5.4: fast-forward gaps or slow-video overflow)
+        # 2a. Closed-loop dynamic voice tempo adaptation on the active clip
+        self._sync_active_clip_tempo(media_pos)
+
+        # 2b. Dynamic video speed zone check (§8.5.4: fast-forward gaps or slow-video overflow)
         slow_active = False
+        eff_factor = 1.0
         zone_segs = [s for s in (self._active_seg, *self._queue[:3]) if s is not None]
         for seg in zone_segs:
             if seg.plan and seg.plan.slow:
                 sl = seg.plan.slow
-                if (sl.from_t * self._user_speed) <= media_pos <= (sl.to_t * self._user_speed):
+                if (sl.from_t * self._user_speed) <= zone_pos <= (sl.to_t * self._user_speed):
                     slow_active = True
-                    target_spd = self._user_speed * sl.factor
-                    if not self._in_slow_zone or abs(self._mpv.speed - target_spd) > 0.02:
-                        self._in_slow_zone = True
-                        self._mpv.set_speed(target_spd)
-                        if sl.factor > 1.01:
-                            self.status_message.emit(f"Syncing: fast-forwarding video to {target_spd:.2f}×")
-                        else:
-                            self.status_message.emit(f"Syncing: slowing video to {target_spd:.2f}×")
+                    eff_factor = float(sl.factor)
                     break
-        if self._in_slow_zone and not slow_active:
+
+        rem_wall_fn = getattr(self._dub_player, "remaining_wall_seconds", None)
+        active_rem_wall = rem_wall_fn() if callable(rem_wall_fn) else None
+        if (
+            slow_active
+            and eff_factor > 1.001
+            and not self._dub_player.is_idle
+            and active_rem_wall is not None
+            and self._queue
+        ):
+            nxt_src = self._queue[0].src_start
+            gap = max(0.02, float(self._cfg.dub.inter_sentence_gap_seconds))
+            if nxt_src <= zone_pos:
+                slow_active = False
+                eff_factor = 1.0
+            else:
+                safe_max_v = ((nxt_src - zone_pos) / max(0.2, active_rem_wall + gap)) / max(0.1, self._user_speed)
+                eff_factor = max(1.0, min(eff_factor, safe_max_v))
+                if eff_factor <= 1.02:
+                    slow_active = False
+                    eff_factor = 1.0
+
+        if (
+            not slow_active
+            and not self._dub_player.is_idle
+            and not self._holding_video
+            and self._cfg.dub.overflow_strategy == "slow_video"
+            and self._queue
+        ):
+            nxt = self._queue[0]
+            if nxt.plan is not None and media_pos >= (nxt.plan.start * self._user_speed + offset_s - 0.15):
+                min_v = max(0.1, min(1.0, float(self._cfg.dub.min_video_speed)))
+                if min_v < 0.999:
+                    slow_active = True
+                    eff_factor = min_v
+
+        if slow_active:
+            target_spd = self._user_speed * eff_factor
+            if not self._in_slow_zone or abs(self._mpv.speed - target_spd) > 0.02:
+                self._in_slow_zone = True
+                self._mpv.set_speed(target_spd)
+                if eff_factor > 1.01:
+                    self.status_message.emit(f"Syncing: fast-forwarding video to {target_spd:.2f}×")
+                else:
+                    self.status_message.emit(f"Syncing: slowing video to {target_spd:.2f}×")
+        elif self._in_slow_zone:
             self._in_slow_zone = False
             self._mpv.set_speed(self._user_speed)
             self.status_message.emit("Dubbing active")
@@ -745,20 +872,22 @@ class SyncController(QObject):
                             self._pause_video_internally(
                                 f"Sync hold ({nxt.plan.hold:.1f}s): waiting for current sentence to finish"
                             )
-                        elif self._pending_clip is None or self._pending_clip.id != nxt.id:
-                            self._pending_clip = nxt
-                            self._pending_wait_since = media_pos
-                        elif (
-                            self._pending_wait_since is not None
-                            and (media_pos - self._pending_wait_since) > (self._cfg.dub.sync_tolerance_seconds + 0.5)
-                            and self._cfg.dub.overflow_strategy != "none"
-                            and not self._holding_video
-                        ):
-                            # Reactive safety net (§8.5.5)
-                            self._holding_video = True
-                            self._pause_video_internally(
-                                "Sync hold: dubbing lagged behind threshold, waiting for clip"
-                            )
+                        else:
+                            if self._pending_clip is None or self._pending_clip.id != nxt.id:
+                                self._pending_clip = nxt
+                                if self._pending_wait_since is None:
+                                    self._pending_wait_since = min(media_pos, trigger_pos)
+                            if (
+                                self._pending_wait_since is not None
+                                and (media_pos - self._pending_wait_since) > self._cfg.dub.sync_tolerance_seconds
+                                and self._cfg.dub.overflow_strategy != "none"
+                                and not self._holding_video
+                            ):
+                                # Reactive safety net (§8.5.5)
+                                self._holding_video = True
+                                self._pause_video_internally(
+                                    "Sync hold: dubbing lagged behind threshold, waiting for clip"
+                                )
 
         # 4. Auto-ducking (§8.5.9 & §8.6)
         span = self._timeline.get_active_speech_span(media_pos, pad=0.15)

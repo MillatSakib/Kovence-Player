@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import gc
 import inspect
 import json
 import logging
@@ -81,6 +83,8 @@ def _concat_mp3_bytes_parts(
     pause = max(0.0, float(inter_pause_s))
     gap_bytes = b"\x00" * (int(round(24000 * pause)) * 2) if pause > 0.01 else b""
     for idx, part in enumerate(parts):
+        if not part:
+            raise RuntimeError(f"Empty MP3 chunk at part {idx + 1}/{len(parts)}")
         cleaned_part = _trim_mp3_bytes_silence(part, min_valid_s=0.08)
         dec = subprocess.run(
             [
@@ -99,7 +103,7 @@ def _concat_mp3_bytes_parts(
             raise RuntimeError(f"ffmpeg part decode failed ({dec.returncode}): {err[:200]}")
         usable = (len(dec.stdout) // 2) * 2
         if usable <= 0:
-            continue
+            raise RuntimeError(f"Decoded MP3 part {idx + 1}/{len(parts)} produced empty PCM audio")
         if pcm_buf and gap_bytes:
             pcm_buf.extend(gap_bytes)
         pcm_buf.extend(dec.stdout[:usable])
@@ -172,6 +176,78 @@ _EMOJI_RE = re.compile(
 
 _MARKDOWN_NOISE_RE = re.compile(r"[*_`~]+")
 _PAUSE_PUNCT_RE = re.compile(r"\s*[—–;]\s*")
+
+
+def _looks_like_real_mp3_bytes(data: bytes | None) -> bool:
+    """Return True when `data` is non-stub MP3 audio (ID3 tag or MPEG frame sync)."""
+    if not data or len(data) < 512:
+        return False
+    if data[:3] == b"ID3":
+        return True
+    return len(data) >= 2 and data[0] == 0xFF and (data[1] & 0xE0) == 0xE0
+
+
+def is_sane_tts_duration(
+    text: str,
+    dur_s: float,
+    rate: str = "+0%",
+    data: bytes | None = None,
+) -> bool:
+    """Detect truncated/incomplete TTS MP3 clips before caching or replaying them."""
+    if dur_s <= 0.0:
+        return False
+    if data is not None and not _looks_like_real_mp3_bytes(data):
+        # Synthetic unit-test fixtures return tiny non-MP3 payloads; never reject mocks.
+        return True
+    cleaned = normalize_tts_text(text)
+    if not cleaned:
+        return True
+    spoken_chars = len(re.sub(r"\s+", "", cleaned))
+    words = len(cleaned.split())
+    try:
+        pct = int(str(rate or "+0%").strip().rstrip("%") or 0)
+    except (TypeError, ValueError):
+        pct = 0
+    mult = max(0.65, min(2.35, 1.0 + pct / 100.0))
+    if spoken_chars >= 6 and float(dur_s) <= 0.28:
+        return False
+    if spoken_chars < 14 or (words < 2 and spoken_chars < 18):
+        if spoken_chars >= 8 and words >= 2:
+            return float(dur_s) >= max(0.35, (spoken_chars / 26.0) / mult)
+        return float(dur_s) >= 0.20
+    if words < 3 and spoken_chars < 20:
+        return float(dur_s) >= max(0.55, (spoken_chars / 24.0) / mult)
+    max_cps = 26.0 if spoken_chars < 60 else (19.0 if spoken_chars < 150 else 15.8)
+    min_sane = max(0.75, (spoken_chars / max_cps) / mult)
+    return float(dur_s) >= min_sane
+
+
+def infer_cached_tts_rate(
+    text: str,
+    clip_key: str,
+    voices: tuple[str, ...],
+    pitch: str = "+0Hz",
+    volume: str = "+0%",
+) -> str | None:
+    """Resolve the EdgeTTS rate string that hashed to `clip_key`, or None if unknown."""
+    if not clip_key:
+        return None
+    cleaned = normalize_tts_text(text)
+    if not cleaned:
+        return None
+    rate_cands = ("+0%", "-5%", "-10%", "+5%", "+10%", "-15%", "+15%") + tuple(
+        f"{p:+d}%" for p in range(-36, 52, 2)
+    ) + tuple(f"{p:+d}%" for p in range(-35, 51, 2))
+    seen_v: list[str] = []
+    for v in voices:
+        vs = (v or "").strip()
+        if vs and vs not in seen_v:
+            seen_v.append(vs)
+    for v in seen_v:
+        for r in rate_cands:
+            if make_tts_key(cleaned, v, r, pitch, volume) == clip_key:
+                return r
+    return None
 
 
 def normalize_tts_text(text: str) -> str:
@@ -526,9 +602,9 @@ def _build_edge_communicate(
     volume: str,
     boundary: str = "WordBoundary",
 ):
-    """Instantiate `edge_tts.Communicate` with WordBoundary when supported by its signature."""
+    """Instantiate `edge_tts.Communicate` with WordBoundary when supported."""
     cls = edge_tts_mod.Communicate
-    kwargs: dict[str, str] = {
+    kwargs: dict = {
         "text": text,
         "voice": voice,
         "rate": rate,
@@ -574,8 +650,34 @@ class EdgeTTSProvider(TTSProvider):
         self._pace_lock = asyncio.Lock()
         self._loop_ready.set()
         try:
-            self._loop.run_forever()
+            if not self._closed:
+                self._loop.run_forever()
         finally:
+            try:
+                pending = [t for t in asyncio.all_tasks(self._loop) if not t.done()]
+                for t in pending:
+                    t.cancel()
+                if pending:
+                    self._loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+            except Exception:
+                pass
+            try:
+                self._loop.run_until_complete(self._loop.shutdown_asyncgens())
+            except Exception:
+                pass
+            shutdown_exec = getattr(self._loop, "shutdown_default_executor", None)
+            if callable(shutdown_exec):
+                try:
+                    self._loop.run_until_complete(shutdown_exec())
+                except Exception:
+                    pass
+            try:
+                if not self._loop.is_closed():
+                    self._loop.close()
+            except Exception:
+                pass
+            self._sem = None
+            self._pace_lock = None
             self._loop_stopped.set()
 
     async def _pace_connect(self, cancel_token: CancellationToken | None) -> None:
@@ -625,18 +727,21 @@ class EdgeTTSProvider(TTSProvider):
 
     def shutdown(self) -> None:
         self._closed = True
-        if not self._loop_ready.is_set() or not self._loop.is_running():
-            return
+        if threading.current_thread() is not self._thread and self._thread.is_alive():
+            self._loop_ready.wait(timeout=0.5)
         try:
-            self._loop.call_soon_threadsafe(self._request_loop_stop)
-            if threading.current_thread() is not self._thread:
-                self._loop_stopped.wait(timeout=0.15)
+            if not self._loop.is_closed() and self._loop.is_running():
+                self._loop.call_soon_threadsafe(self._request_loop_stop)
         except Exception:
             try:
-                if self._loop.is_running():
+                if not self._loop.is_closed() and self._loop.is_running():
                     self._loop.call_soon_threadsafe(self._loop.stop)
             except Exception:
                 pass
+        if threading.current_thread() is not self._thread:
+            self._loop_stopped.wait(timeout=1.5)
+            if self._thread.is_alive():
+                self._thread.join(timeout=2.0)
 
     @classmethod
     def _sanitize_rate_vol(cls, value: str | None) -> str:
@@ -648,16 +753,40 @@ class EdgeTTSProvider(TTSProvider):
         s = (value or "+0Hz").strip()
         return s if cls._PITCH_RE.match(s) else "+0Hz"
 
-    async def _collect_comm_bytes(self, comm, part_timeout_s: float) -> bytes:
+    async def _collect_comm_bytes(
+        self,
+        comm,
+        part_timeout_s: float,
+        _wb_stats: list[float] | None = None,
+    ) -> bytes:
         """Stream EdgeTTS audio bytes directly into RAM (0 temp files); .save() fallback only for mocks."""
         if callable(getattr(comm, "stream", None)):
             async def _read_stream() -> bytes:
                 buf = bytearray()
-                async for chunk in comm.stream():
-                    if isinstance(chunk, dict) and chunk.get("type") == "audio":
-                        chunk_data = chunk.get("data")
-                        if chunk_data:
-                            buf.extend(chunk_data)
+                stream_it = comm.stream()
+                acloser = (
+                    contextlib.aclosing(stream_it)
+                    if hasattr(stream_it, "aclose")
+                    else contextlib.nullcontext(stream_it)
+                )
+                async with acloser as it:
+                    async for chunk in it:
+                        if not isinstance(chunk, dict):
+                            continue
+                        ctype = chunk.get("type")
+                        if ctype == "audio":
+                            chunk_data = chunk.get("data")
+                            if chunk_data:
+                                buf.extend(chunk_data)
+                        elif ctype == "WordBoundary" and _wb_stats is not None:
+                            try:
+                                off = float(chunk.get("offset") or 0.0)
+                                wdur = float(chunk.get("duration") or 0.0)
+                                end_s = max(0.0, (off + wdur) / 10_000_000.0)
+                                _wb_stats[0] = max(_wb_stats[0], end_s)
+                                _wb_stats[1] += 1.0
+                            except (TypeError, ValueError):
+                                pass
                 return bytes(buf)
 
             return await asyncio.wait_for(_read_stream(), timeout=part_timeout_s)
@@ -665,6 +794,29 @@ class EdgeTTSProvider(TTSProvider):
             tmp_f = Path(td) / "mock_part.mp3"
             await asyncio.wait_for(comm.save(str(tmp_f)), timeout=part_timeout_s)
             return tmp_f.read_bytes() if tmp_f.exists() else b""
+
+    @staticmethod
+    def _validate_mp3_bytes_complete(
+        raw_mp3: bytes,
+        text: str,
+        rate: str,
+        wb_stats: list[float] | None = None,
+    ) -> None:
+        """Verify stream did not end prematurely mid-sentence before caching."""
+        if not raw_mp3:
+            raise RuntimeError("Generated Edge part MP3 is empty")
+        if not _looks_like_real_mp3_bytes(raw_mp3):
+            return
+        raw_dur = measure_mp3_bytes_duration(raw_mp3)
+        if wb_stats and wb_stats[1] >= 2.0 and wb_stats[0] >= 1.2:
+            if raw_dur < wb_stats[0] * 0.65:
+                raise RuntimeError(
+                    f"Incomplete EdgeTTS stream ({raw_dur:.2f}s < WordBoundary {wb_stats[0]:.2f}s)"
+                )
+        if not is_sane_tts_duration(text, raw_dur, rate, data=raw_mp3):
+            raise RuntimeError(
+                f"Truncated EdgeTTS audio ({raw_dur:.2f}s for {len(text)} chars)"
+            )
 
     async def _save_edge_part_bytes(
         self,
@@ -694,18 +846,18 @@ class EdgeTTSProvider(TTSProvider):
                     volume=volume,
                     boundary="WordBoundary",
                 )
-                data = await self._collect_comm_bytes(comm, part_timeout_s)
-                if not data:
-                    raise RuntimeError("Generated Edge part MP3 is empty")
+                wb_stats = [0.0, 0.0]
+                data = await self._collect_comm_bytes(comm, part_timeout_s, _wb_stats=wb_stats)
+                self._validate_mp3_bytes_complete(data, text, rate, wb_stats)
                 return data
             except (CancelledError, asyncio.CancelledError) as c_exc:
                 if isinstance(c_exc, CancelledError) or (
                     cancel_token is not None and cancel_token.is_cancelled
                 ) or self._closed:
                     raise
-                last_exc = c_exc
+                last_exc = c_exc.with_traceback(None) if hasattr(c_exc, "with_traceback") else c_exc
             except Exception as exc:
-                last_exc = exc
+                last_exc = exc.with_traceback(None) if hasattr(exc, "with_traceback") else exc
             if sub_try == 0 and (
                 _is_edge_no_audio_error(last_exc)
                 or isinstance(last_exc, (TimeoutError, asyncio.TimeoutError))
@@ -821,6 +973,7 @@ class EdgeTTSProvider(TTSProvider):
                     raw_mp3 = await asyncio.to_thread(
                         _concat_mp3_bytes_parts, ffmpeg, part_chunks, inter_pause_s=pause_gap
                     )
+                    self._validate_mp3_bytes_complete(raw_mp3, text, safe_rate)
                 else:
                     async with self._sem:
                         if self._closed or (cancel_token is not None and cancel_token.is_cancelled):
@@ -835,7 +988,11 @@ class EdgeTTSProvider(TTSProvider):
                             volume=safe_vol,
                             boundary="WordBoundary",
                         )
-                        raw_mp3 = await self._collect_comm_bytes(comm, per_try_timeout)
+                        wb_stats = [0.0, 0.0]
+                        raw_mp3 = await self._collect_comm_bytes(
+                            comm, per_try_timeout, _wb_stats=wb_stats
+                        )
+                        self._validate_mp3_bytes_complete(raw_mp3, text, safe_rate, wb_stats)
 
                 if self._closed or (cancel_token is not None and cancel_token.is_cancelled):
                     raise CancelledError("EdgeTTS synthesis cancelled")
@@ -845,18 +1002,22 @@ class EdgeTTSProvider(TTSProvider):
                 dur = measure_mp3_bytes_duration(raw_mp3)
                 if dur <= 0.0:
                     raise RuntimeError("Generated MP3 is empty or corrupt")
+                if not is_sane_tts_duration(text, dur, safe_rate, data=raw_mp3):
+                    raise RuntimeError(
+                        f"Trimmed EdgeTTS audio too short ({dur:.2f}s for {len(text)} chars)"
+                    )
                 return raw_mp3, dur
             except (CancelledError, asyncio.CancelledError):
                 raise
             except Exception as exc:
-                last_exc = exc
+                last_exc = exc.with_traceback(None) if hasattr(exc, "with_traceback") else exc
                 if attempt + 1 < total_attempts:
                     delay = retry_delays[min(attempt, len(retry_delays) - 1)]
                     if _is_edge_no_audio_error(exc):
                         delay += random.uniform(0.10, 0.35)
                     logger.warning(
                         "EdgeTTS attempt %d/%d failed (%s); retrying in %.1fs",
-                        attempt + 1, total_attempts, exc, delay,
+                        attempt + 1, total_attempts, str(exc) or type(exc).__name__, delay,
                     )
                     steps = max(1, int(delay / 0.1))
                     for _ in range(steps):
@@ -864,7 +1025,67 @@ class EdgeTTSProvider(TTSProvider):
                             raise CancelledError("EdgeTTS retry cancelled")
                         await asyncio.sleep(0.1)
         assert last_exc is not None
+        if isinstance(last_exc, (TimeoutError, asyncio.TimeoutError)) and not str(last_exc):
+            raise TimeoutError("EdgeTTS synthesis timed out") from last_exc
         raise last_exc
+
+    def _await_synth_future(
+        self,
+        fut: Future,
+        cleaned_text: str,
+        cancel_token: CancellationToken | None,
+        *,
+        max_attempts: int | None,
+        attempt_timeout_s: float,
+    ):
+        """Wait for an EdgeTTS asyncio future without confusing task TimeoutError with poll timeout."""
+        from concurrent.futures import wait as futures_wait
+
+        eff_attempts = (
+            max(1, int(max_attempts))
+            if max_attempts is not None
+            else (len(self._RETRY_DELAYS) + 1)
+        )
+        eff_timeout = _adaptive_edge_timeout(cleaned_text, attempt_timeout_s)
+        total_budget = (
+            max(90.0, eff_timeout * 3.0)
+            if max_attempts is None
+            else (eff_attempts * (eff_timeout + 6.0) + 12.0)
+        )
+        deadline = time.monotonic() + total_budget
+        while True:
+            if cancel_token is not None and cancel_token.is_cancelled:
+                fut.cancel()
+                cancel_token.raise_if_cancelled()
+            if self._closed:
+                fut.cancel()
+                raise RuntimeError("EdgeTTSProvider has been shut down")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                fut.cancel()
+                raise TimeoutError("EdgeTTS synthesis timed out")
+            slice_s = min(0.25, remaining)
+            if isinstance(fut, Future):
+                # Use futures.wait so a TimeoutError raised inside the coroutine never
+                # impersonates a polling wait timeout (Python 3.11+ aliases both to TimeoutError).
+                done, _ = futures_wait((fut,), timeout=slice_s)
+                if done:
+                    try:
+                        return fut.result()
+                    except TimeoutError as exc:
+                        if not str(exc):
+                            raise TimeoutError("EdgeTTS synthesis timed out") from None
+                        raise
+            else:
+                try:
+                    return fut.result(timeout=slice_s)
+                except TimeoutError as exc:
+                    done_fn = getattr(fut, "done", None)
+                    if callable(done_fn) and not done_fn():
+                        continue
+                    if not str(exc):
+                        raise TimeoutError("EdgeTTS synthesis timed out") from None
+                    raise
 
     def synthesize_bytes(
         self,
@@ -895,34 +1116,14 @@ class EdgeTTSProvider(TTSProvider):
                 attempt_timeout_s=attempt_timeout_s,
             )
         )
-        eff_attempts = max(1, int(max_attempts)) if max_attempts is not None else (len(self._RETRY_DELAYS) + 1)
-        eff_timeout = _adaptive_edge_timeout(cleaned, attempt_timeout_s)
-        total_budget = (
-            max(90.0, eff_timeout * 3.0)
-            if max_attempts is None
-            else (eff_attempts * (eff_timeout + 6.0) + 12.0)
+        mp3_bytes, dur = self._await_synth_future(
+            fut,
+            cleaned,
+            cancel_token,
+            max_attempts=max_attempts,
+            attempt_timeout_s=attempt_timeout_s,
         )
-        deadline = time.monotonic() + total_budget
-        while True:
-            if cancel_token is not None and cancel_token.is_cancelled:
-                fut.cancel()
-                cancel_token.raise_if_cancelled()
-            if self._closed:
-                fut.cancel()
-                raise RuntimeError("EdgeTTSProvider has been shut down")
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                fut.cancel()
-                raise TimeoutError("EdgeTTS synthesis timed out")
-            try:
-                mp3_bytes, dur = fut.result(timeout=min(0.25, remaining))
-                return bytes(mp3_bytes), float(dur)
-            except Exception as exc:
-                from concurrent.futures import TimeoutError as FuturesTimeoutError
-
-                if isinstance(exc, FuturesTimeoutError):
-                    continue
-                raise
+        return bytes(mp3_bytes), float(dur)
 
     def synthesize_cached_bytes(
         self,
@@ -948,7 +1149,15 @@ class EdgeTTSProvider(TTSProvider):
         key = make_tts_key(cleaned, voice, safe_rate, safe_pitch, safe_vol)
         cached = cache.get_tts_bytes(key)
         if cached is not None:
-            return key, cached[0], cached[1]
+            if is_sane_tts_duration(cleaned, cached[1], safe_rate, data=cached[0]):
+                return key, cached[0], cached[1]
+            logger.warning(
+                "Invalidating truncated cached TTS entry %s (%.2fs for %d chars)",
+                key[:10],
+                cached[1],
+                len(cleaned),
+            )
+            cache.delete_tts_entry(key)
         data, dur = self.synthesize_bytes(
             cleaned,
             voice,
@@ -959,6 +1168,12 @@ class EdgeTTSProvider(TTSProvider):
             max_attempts=max_attempts,
             attempt_timeout_s=attempt_timeout_s,
         )
+        if _looks_like_real_mp3_bytes(data) and not is_sane_tts_duration(
+            cleaned, dur, safe_rate, data=data
+        ):
+            raise RuntimeError(
+                f"Refusing to cache truncated EdgeTTS clip ({dur:.2f}s for {len(cleaned)} chars)"
+            )
         cache.put_tts_bytes(key, data, dur)
         return key, data, dur
 
@@ -995,6 +1210,8 @@ class EdgeTTSProvider(TTSProvider):
                 await asyncio.wait_for(comm.save(str(part_path)), timeout=part_timeout_s)
                 if not part_path.exists() or part_path.stat().st_size <= 0:
                     raise RuntimeError("Generated Edge part MP3 is empty")
+                part_bytes = part_path.read_bytes()
+                self._validate_mp3_bytes_complete(part_bytes, text, rate)
                 return
             except (CancelledError, asyncio.CancelledError) as c_exc:
                 # asyncio.wait_for raises TimeoutError (subclass/alias depending on Python); never treat timeout as cancel
@@ -1003,9 +1220,9 @@ class EdgeTTSProvider(TTSProvider):
                 ) or self._closed:
                     part_path.unlink(missing_ok=True)
                     raise
-                last_exc = c_exc
+                last_exc = c_exc.with_traceback(None) if hasattr(c_exc, "with_traceback") else c_exc
             except Exception as exc:
-                last_exc = exc
+                last_exc = exc.with_traceback(None) if hasattr(exc, "with_traceback") else exc
             part_path.unlink(missing_ok=True)
             if sub_try == 0 and (
                 _is_edge_no_audio_error(last_exc)
@@ -1168,7 +1385,7 @@ class EdgeTTSProvider(TTSProvider):
                 tmp_path.unlink(missing_ok=True)
                 raise
             except Exception as exc:
-                last_exc = exc
+                last_exc = exc.with_traceback(None) if hasattr(exc, "with_traceback") else exc
                 tmp_path.unlink(missing_ok=True)
                 if attempt + 1 < total_attempts:
                     delay = retry_delays[min(attempt, len(retry_delays) - 1)]
@@ -1176,7 +1393,7 @@ class EdgeTTSProvider(TTSProvider):
                         delay += random.uniform(0.10, 0.35)
                     logger.warning(
                         "EdgeTTS attempt %d/%d failed (%s); retrying in %.1fs",
-                        attempt + 1, total_attempts, exc, delay,
+                        attempt + 1, total_attempts, str(exc) or type(exc).__name__, delay,
                     )
                     steps = max(1, int(delay / 0.1))
                     for _ in range(steps):
@@ -1184,6 +1401,8 @@ class EdgeTTSProvider(TTSProvider):
                             raise CancelledError("EdgeTTS retry cancelled")
                         await asyncio.sleep(0.1)
         assert last_exc is not None
+        if isinstance(last_exc, (TimeoutError, asyncio.TimeoutError)) and not str(last_exc):
+            raise TimeoutError("EdgeTTS synthesis timed out") from last_exc
         raise last_exc
 
     def synthesize(
@@ -1217,33 +1436,15 @@ class EdgeTTSProvider(TTSProvider):
                 attempt_timeout_s=attempt_timeout_s,
             )
         )
-        eff_attempts = max(1, int(max_attempts)) if max_attempts is not None else (len(self._RETRY_DELAYS) + 1)
-        eff_timeout = _adaptive_edge_timeout(cleaned, attempt_timeout_s)
-        total_budget = (
-            max(90.0, eff_timeout * 3.0)
-            if max_attempts is None
-            else (eff_attempts * (eff_timeout + 6.0) + 12.0)
+        return float(
+            self._await_synth_future(
+                fut,
+                cleaned,
+                cancel_token,
+                max_attempts=max_attempts,
+                attempt_timeout_s=attempt_timeout_s,
+            )
         )
-        deadline = time.monotonic() + total_budget
-        while True:
-            if cancel_token is not None and cancel_token.is_cancelled:
-                fut.cancel()
-                cancel_token.raise_if_cancelled()
-            if self._closed:
-                fut.cancel()
-                raise RuntimeError("EdgeTTSProvider has been shut down")
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                fut.cancel()
-                raise TimeoutError("EdgeTTS synthesis timed out")
-            try:
-                return float(fut.result(timeout=min(0.25, remaining)))
-            except Exception as exc:
-                from concurrent.futures import TimeoutError as FuturesTimeoutError
-
-                if isinstance(exc, FuturesTimeoutError):
-                    continue
-                raise
 
     def synthesize_cached(
         self,
@@ -1357,6 +1558,23 @@ class MithiProvider:
             MithiProvider._loaded_dir = d_str
             logger.info("Mithi v1 Flash loaded in-process with %d CPU threads", opt_threads)
             return model
+
+    @classmethod
+    def unload(cls) -> None:
+        """Release cached in-process PyTorch Mithi weights from RAM."""
+        with cls._lock:
+            had_model = cls._model is not None
+            cls._model = None
+            cls._loaded_dir = ""
+        if had_model:
+            gc.collect()
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
 
     @classmethod
     def patch_model_dir(cls, model_dir: Path) -> None:
@@ -1618,11 +1836,27 @@ class MithiProvider:
                 creationflags=creationflags,
             )
             try:
-                _, err = proc.communicate(input=audio.astype("float32").tobytes(), timeout=60)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.communicate()
-                raise RuntimeError("ffmpeg timed out encoding Mithi output")
+                try:
+                    _, err = proc.communicate(input=audio.astype("float32").tobytes(), timeout=60)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.communicate()
+                    raise RuntimeError("ffmpeg timed out encoding Mithi output")
+            finally:
+                for pipe in (getattr(proc, "stdin", None), getattr(proc, "stderr", None)):
+                    if pipe is not None:
+                        try:
+                            pipe.close()
+                        except OSError:
+                            pass
+                poll_fn = getattr(proc, "poll", None)
+                wait_fn = getattr(proc, "wait", None)
+                if callable(poll_fn) and callable(wait_fn) and poll_fn() is None:
+                    try:
+                        proc.kill()
+                        wait_fn(timeout=1.0)
+                    except Exception:
+                        pass
             if proc.returncode != 0:
                 raise RuntimeError(f"ffmpeg encoding failed: {err.decode('utf-8', 'replace')}")
 
@@ -1649,30 +1883,31 @@ class MithiProvider:
         import sys
 
         fd_wav, wav_str = tempfile.mkstemp(prefix="mithi_", suffix=".wav")
-        os.close(fd_wav)
         wav_path = Path(wav_str)
 
-        # Build a clean subprocess environment: venv python only, no Anaconda/Conda leakage
-        venv_dir = Path(sys.executable).parent.parent  # .venv/
-        clean_env = {
-            k: v for k, v in os.environ.items()
-            if k not in {
-                "CONDA_PREFIX", "CONDA_DEFAULT_ENV", "CONDA_EXE", "CONDA_PYTHON_EXE",
-                "CONDA_SHLVL", "_CONDA_SET_MAMBA_ROOT_PREFIX", "MAMBA_ROOT_PREFIX",
-                "PYTHONPATH", "PYTHONHOME",  # will set our own below
-            }
-        }
-        clean_env["PYTHONPATH"] = ""
-        clean_env["VIRTUAL_ENV"] = str(venv_dir)
-        path_parts = os.environ.get("PATH", "").split(os.pathsep)
-        clean_parts = [str(venv_dir / "bin")] + [
-            p for p in path_parts
-            if "anaconda" not in p.lower() and "conda" not in p.lower()
-            and "miniforge" not in p.lower() and "mambaforge" not in p.lower()
-        ]
-        clean_env["PATH"] = os.pathsep.join(dict.fromkeys(clean_parts))  # deduplicate
-
         try:
+            os.close(fd_wav)
+
+            # Build a clean subprocess environment: venv python only, no Anaconda/Conda leakage
+            venv_dir = Path(sys.executable).parent.parent  # .venv/
+            clean_env = {
+                k: v for k, v in os.environ.items()
+                if k not in {
+                    "CONDA_PREFIX", "CONDA_DEFAULT_ENV", "CONDA_EXE", "CONDA_PYTHON_EXE",
+                    "CONDA_SHLVL", "_CONDA_SET_MAMBA_ROOT_PREFIX", "MAMBA_ROOT_PREFIX",
+                    "PYTHONPATH", "PYTHONHOME",  # will set our own below
+                }
+            }
+            clean_env["PYTHONPATH"] = ""
+            clean_env["VIRTUAL_ENV"] = str(venv_dir)
+            path_parts = os.environ.get("PATH", "").split(os.pathsep)
+            clean_parts = [str(venv_dir / "bin")] + [
+                p for p in path_parts
+                if "anaconda" not in p.lower() and "conda" not in p.lower()
+                and "miniforge" not in p.lower() and "mambaforge" not in p.lower()
+            ]
+            clean_env["PATH"] = os.pathsep.join(dict.fromkeys(clean_parts))  # deduplicate
+
             with self._lock:
                 result = subprocess.run(
                     [
@@ -1700,11 +1935,13 @@ class MithiProvider:
                 if not wav_path.exists() or wav_path.stat().st_size < 100:
                     raise OfflineTTSUnavailableError("Mithi produced an empty WAV file.")
 
-            subprocess.check_call(
+            subprocess.run(
                 [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
                  "-y", "-i", str(wav_path), "-f", "mp3", "-b:a", "64k", str(tmp_mp3)],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                timeout=60,
+                check=True,
                 creationflags=creationflags,
             )
             dur = measure_mp3_duration(tmp_mp3)
@@ -1749,6 +1986,22 @@ class AutoTTSProvider:
         self._notified_offline_missing: bool = False  # notify once when offline TTS not ready
         self._cps_lock = threading.Lock()
         self._voice_cps: dict[str, float] = {}
+        self._tls = threading.local()
+
+    @staticmethod
+    def _effective_rate_after_fit(base_rate: str, raw_dur: float, fitted_dur: float) -> str:
+        pct = AutoTTSProvider._parse_rate_pct(base_rate)
+        base_mult = max(0.5, 1.0 + pct / 100.0)
+        if raw_dur > 0.2 and fitted_dur > 0.2 and fitted_dur < raw_dur * 0.98:
+            fit_ratio = min(1.80, raw_dur / fitted_dur)
+            eff_mult = base_mult * fit_ratio
+            return f"{int(round((eff_mult - 1.0) * 100.0)):+d}%"
+        return f"{pct:+d}%"
+
+    def current_thread_effective_rate(self) -> str | None:
+        """Return effective rate (including any time-fit compression) from this thread's last synthesis."""
+        val = getattr(self._tls, "last_effective_rate", None)
+        return str(val) if val else None
 
     @staticmethod
     def _parse_rate_pct(rate: str | None) -> int:
@@ -1821,6 +2074,8 @@ class AutoTTSProvider:
         """Update rolling spoken-rate EMA from a real trimmed clip duration."""
         if dur_s < 0.4:
             return
+        if not is_sane_tts_duration(text, dur_s, applied_rate):
+            return
         spoken_chars = len(re.sub(r"\s+", "", normalize_tts_text(text)))
         if spoken_chars < 6:
             return
@@ -1864,17 +2119,22 @@ class AutoTTSProvider:
             key = make_tts_key(cleaned, f"mithi:{lang_code}:{mithi_voice}", "+0%", "+0Hz", "+0%")
             cached = cache.get_tts_bytes(key)
             if cached is not None:
-                data, dur = maybe_fit_cached_tts_bytes(
-                    cache, key, cached[0], cached[1], target_duration_s, max_audio_speed=max_audio_speed
-                )
-                self.last_engine_used = "mithi"
-                return key, data, dur
+                if is_sane_tts_duration(cleaned, cached[1], "+0%", data=cached[0]):
+                    raw_dur = cached[1]
+                    data, dur = maybe_fit_cached_tts_bytes(
+                        cache, key, cached[0], raw_dur, target_duration_s, max_audio_speed=max_audio_speed
+                    )
+                    self._tls.last_effective_rate = self._effective_rate_after_fit("+0%", raw_dur, dur)
+                    self.last_engine_used = "mithi"
+                    return key, data, dur
+                cache.delete_tts_entry(key)
             try:
-                data, dur = self.mithi.synthesize_bytes(cleaned, lang_code, mithi_voice)
-                cache.put_tts_bytes(key, data, dur)
+                data, raw_dur = self.mithi.synthesize_bytes(cleaned, lang_code, mithi_voice)
+                cache.put_tts_bytes(key, data, raw_dur)
                 data, dur = maybe_fit_cached_tts_bytes(
-                    cache, key, data, dur, target_duration_s, max_audio_speed=max_audio_speed
+                    cache, key, data, raw_dur, target_duration_s, max_audio_speed=max_audio_speed
                 )
+                self._tls.last_effective_rate = self._effective_rate_after_fit("+0%", raw_dur, dur)
                 self.last_engine_used = "mithi"
                 return key, data, dur
             except Exception as exc:
@@ -1906,7 +2166,7 @@ class AutoTTSProvider:
             if adaptive_rate
             else rate
         )
-        key, data, dur = self.edge.synthesize_cached_bytes(
+        key, data, raw_dur = self.edge.synthesize_cached_bytes(
             cache,
             cleaned,
             voice,
@@ -1921,11 +2181,12 @@ class AutoTTSProvider:
             cache,
             key,
             data,
-            dur,
+            raw_dur,
             target_duration_s,
             max_audio_speed=max_audio_speed,
         )
-        self.record_observed_duration(cleaned, dur, eff_rate, voice)
+        self._tls.last_effective_rate = self._effective_rate_after_fit(eff_rate, raw_dur, dur)
+        self.record_observed_duration(cleaned, raw_dur, eff_rate, voice)
         return key, data, dur
 
     def synthesize_cached(

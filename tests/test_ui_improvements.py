@@ -2126,6 +2126,215 @@ def test_caption_label_dark_background_stays_legible_over_white_video(qapp):
         vw.close()
 
 
+def test_windows_fullscreen_exit_clears_stuck_popup_topmost_and_restores_maximized(qapp, tmp_path: Path, monkeypatch):
+    import ctypes
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from livedub.ui.main_window import MainWindow
+    from livedub.utils.win_shell import set_windows_fullscreen_border_hint
+
+    # 1. Native Win32 helper cleans up stuck WS_POPUP | WS_BORDER + WS_EX_TOPMOST on exit
+    style_state = {-16: 0x90800000, -20: 0x00000008}  # WS_VISIBLE | WS_POPUP | WS_BORDER, WS_EX_TOPMOST
+    set_pos_calls: list[tuple[int | None, int]] = []
+    dwm_colors: list[int] = []
+
+    class _GetLong:
+        argtypes = None
+        restype = None
+
+        def __call__(self, _hwnd, idx):
+            return style_state.get(int(idx), 0)
+
+    class _SetLong:
+        argtypes = None
+        restype = None
+
+        def __call__(self, _hwnd, idx, val):
+            prev = style_state.get(int(idx), 0)
+            style_state[int(idx)] = int(val)
+            return prev
+
+    class _SetPos:
+        argtypes = None
+        restype = None
+
+        def __call__(self, _hwnd, ins, _x, _y, _cx, _cy, flags):
+            ins_val = int(ins.value) if getattr(ins, "value", None) is not None else None
+            set_pos_calls.append((ins_val, int(flags)))
+            return 1
+
+    class _DwmSetAttr:
+        argtypes = None
+        restype = None
+
+        def __call__(self, _hwnd, _attr, val_ptr, _size):
+            val = ctypes.cast(val_ptr, ctypes.POINTER(ctypes.c_uint32)).contents.value
+            dwm_colors.append(int(val))
+            return 0
+
+    fake_windll = SimpleNamespace(
+        user32=SimpleNamespace(
+            GetWindowLongPtrW=_GetLong(),
+            SetWindowLongPtrW=_SetLong(),
+            SetWindowPos=_SetPos(),
+        ),
+        dwmapi=SimpleNamespace(DwmSetWindowAttribute=_DwmSetAttr()),
+    )
+    monkeypatch.setattr("sys.platform", "win32")
+    monkeypatch.setattr(ctypes, "windll", fake_windll, raising=False)
+
+    assert set_windows_fullscreen_border_hint(999, False, always_on_top=False) is True
+    assert bool(style_state[-16] & 0x80000000) is False  # WS_POPUP stripped
+    assert (style_state[-16] & 0x00CF0000) == 0x00CF0000  # WS_OVERLAPPEDWINDOW restored
+    assert set_pos_calls[-1][0] is not None  # HWND_NOTOPMOST used
+    assert bool(set_pos_calls[-1][1] & 0x0020) is True  # SWP_FRAMECHANGED
+    assert dwm_colors[-1] == 0xFFFFFFFF
+
+    # 2. MainWindow maximized -> fullscreen -> exit on Windows transitions through showNormal() before showMaximized()
+    monkeypatch.setattr("sys.platform", "linux")
+    paths = AppPaths(config_override=tmp_path / "cfg_win_max_fs.json")
+    win = MainWindow(cfg=AppConfig(), paths=paths, no_dub_cli=True)
+    win.showMaximized()
+
+    monkeypatch.setattr("sys.platform", "win32")
+    call_seq: list[str] = []
+    orig_normal = win.showNormal
+    orig_max = win.showMaximized
+
+    def _rec_normal():
+        call_seq.append("showNormal")
+        return orig_normal()
+
+    def _rec_max():
+        call_seq.append("showMaximized")
+        return orig_max()
+
+    with (
+        patch.object(win, "_apply_windows_fullscreen_border_hint") as mock_hint,
+        patch.object(win, "showNormal", side_effect=_rec_normal),
+        patch.object(win, "showMaximized", side_effect=_rec_max),
+        patch("livedub.ui.main_window.bring_windows_window_to_front"),
+    ):
+        win.action_toggle_fullscreen()
+        assert win.isFullScreen() is True
+        assert win._in_fullscreen is True
+
+        # Even if updatesEnabled is checked mid/post exit, it stays True and exits cleanly via showNormal -> showMaximized
+        win._exit_fullscreen()
+        assert win.isFullScreen() is False
+        assert win._in_fullscreen is False
+        assert win.isMaximized() is True
+        assert win.updatesEnabled() is True
+        assert call_seq == ["showNormal", "showMaximized"]
+        assert mock_hint.call_args_list[-1].args == (False,)
+
+        # Simulate desynced state where _in_fullscreen=True even if isFullScreen() reads False
+        win.menuBar().hide()
+        win._in_fullscreen = True
+        with patch.object(win, "isFullScreen", return_value=False):
+            win._exit_fullscreen()
+        assert win._in_fullscreen is False
+        assert win.menuBar().isVisible() is True
+
+    win.close()
+
+
+def test_fullscreen_exit_via_escape_and_f_after_autohide_and_hover_guard(qapp, tmp_path: Path, monkeypatch):
+    from PySide6.QtCore import QEvent
+    from PySide6.QtGui import QKeyEvent
+    from PySide6.QtWidgets import QDialog
+    from livedub.ui.main_window import MainWindow
+
+    paths = AppPaths(config_override=tmp_path / "cfg_fs_keys.json")
+    win = MainWindow(cfg=AppConfig(), paths=paths, no_dub_cli=True)
+    try:
+        win.show()
+        win.action_toggle_fullscreen()
+        assert win.isFullScreen() is True
+
+        # 1. Hovering or pending mouse click must NOT hide control_bar
+        monkeypatch.setattr(win.control_bar, "underMouse", lambda: True)
+        win._hide_controls_in_fullscreen()
+        assert win.control_bar.isVisible() is True
+
+        # 2. Hiding controls while focused on btn_fullscreen transfers focus safely to video_widget
+        monkeypatch.setattr(win.control_bar, "underMouse", lambda: False)
+        win.control_bar.btn_fullscreen.setFocus()
+        win._hide_controls_in_fullscreen()
+        assert win.control_bar.isVisible() is False
+
+        # 3. Modal widget open blocks Escape/F from exiting fullscreen underneath
+        modal = QDialog(win)
+        monkeypatch.setattr(QApplication, "activeModalWidget", staticmethod(lambda: modal))
+        ev_esc_modal = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier)
+        assert win.eventFilter(win.video_widget, ev_esc_modal) is False
+        assert win.isFullScreen() is True
+
+        # 4. Closing modal lets Esc exit cleanly via eventFilter even from a child control
+        monkeypatch.setattr(QApplication, "activeModalWidget", staticmethod(lambda: None))
+        ev_esc = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier)
+        assert win.eventFilter(win.video_widget, ev_esc) is True
+        assert win.isFullScreen() is False
+        assert win._in_fullscreen is False
+
+        # 5. Entering fullscreen again and pressing configured F exits cleanly via eventFilter (without toggling back)
+        win.action_toggle_fullscreen()
+        assert win.isFullScreen() is True
+        ev_f = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_F, Qt.KeyboardModifier.NoModifier)
+        assert win.eventFilter(win.control_bar.btn_fullscreen, ev_f) is True
+        assert win.isFullScreen() is False
+        assert win._in_fullscreen is False
+    finally:
+        win.close()
+
+
+def test_mainwindow_invalidates_corrupt_pregenerated_opus_for_healing(qapp, tmp_path: Path, monkeypatch):
+    """Fast-path must unlink stale .dub.opus and invoke live healing when cache clips are corrupt."""
+    from livedub.dub.audio_export import dub_audio_sidecar_path
+    from livedub.dub.pipeline import DubPipeline
+    from livedub.ui.main_window import MainWindow
+
+    video = tmp_path / "lesson.mp4"
+    video.write_bytes(b"video")
+    opus = dub_audio_sidecar_path(str(video))
+    sidecar = DubPipeline._dub_sidecar_path(str(video))
+    assert opus is not None and sidecar is not None
+    opus.write_bytes(b"OggS-stale-opus")
+    sidecar.write_text(
+        '{"version": 3, "target_language": "bn", "complete": true, "duration": 60.0, '
+        '"segments": [{"src_start": 0.0, "src_end": 5.0, "src_text": "Hi", "dst_text": "হাই"}]}',
+        encoding="utf-8",
+    )
+
+    paths = AppPaths(config_override=tmp_path / "cfg_heal.json")
+    cfg = AppConfig()
+    cfg.dub.enabled = True
+    cfg.dub.target_language = "bn"
+    win = MainWindow(cfg=cfg, paths=paths, no_dub_cli=True)
+    started: list[tuple[str, float, int]] = []
+    try:
+        win.cfg.dub.enabled = True
+        win._current_source = str(video)
+        win._current_duration = 60.0
+        monkeypatch.setattr(win.mpv, "get_audio_tracks", lambda: [{"id": 1, "external": False}])
+        monkeypatch.setattr(win.mpv, "get_current_audio_track_index", lambda: 0)
+        monkeypatch.setattr(win.sync, "start_for_media", lambda src, d, p, t: started.append((src, d, t)))
+
+        # 1. Intact cache keeps .dub.opus fast-path valid
+        monkeypatch.setattr(win.pipeline, "has_corrupt_saved_clips", lambda *_a: False)
+        assert win._valid_pregenerated_opus_path(str(video), 60.0, 0) == opus
+        assert opus.exists()
+
+        # 2. Corrupt/missing cache clips invalidate .dub.opus and route into live self-healing pipeline
+        monkeypatch.setattr(win.pipeline, "has_corrupt_saved_clips", lambda *_a: True)
+        win._start_dub_after_duration()
+        assert not opus.exists()
+        assert started == [(str(video), 60.0, 0)]
+    finally:
+        win.close()
+
+
+
 
 
 

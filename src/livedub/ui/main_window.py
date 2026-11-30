@@ -12,17 +12,21 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import QByteArray, QCoreApplication, QEvent, QObject, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QCloseEvent, QGuiApplication, QKeySequence, QShortcut, QShowEvent
+from PySide6.QtGui import QAction, QCloseEvent, QGuiApplication, QKeyEvent, QKeySequence, QShortcut, QShowEvent
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
     QHBoxLayout,
+    QKeySequenceEdit,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMenu,
     QMessageBox,
+    QPlainTextEdit,
     QSplitter,
     QStatusBar,
+    QTextEdit,
     QToolTip,
     QVBoxLayout,
     QWidget,
@@ -50,7 +54,7 @@ from ..dub.model_manager import ModelManager
 from ..dub.pipeline import DubPipeline
 from ..dub.stream import PlaybackStream, StreamManager
 from ..dub.timeline import DubTimeline
-from ..dub.tts import EdgeTTSProvider, list_voices_cached, pick_default_voice
+from ..dub.tts import EdgeTTSProvider, MithiProvider, list_voices_cached, pick_default_voice
 from ..i18n import set_language, tr
 from ..logging_setup import set_log_level
 from ..paths import AppPaths
@@ -70,7 +74,7 @@ from ..utils.win_shell import (
     set_windows_window_app_properties,
 )
 from .control_bar import ControlBar
-from .icons import load_app_icon
+from .icons import clear_icon_caches, load_app_icon
 from .dialogs import (
     DiagnosticsDialog,
     MediaInfoDialog,
@@ -225,6 +229,9 @@ class MainWindow(QMainWindow):
         self._closing: bool = False
         self._fullscreen_filter_installed: bool = False
         self._fullscreen_mouse_pending: bool = False
+        self._in_fullscreen: bool = False
+        self._fullscreen_transitioning: bool = False
+        self._fullscreen_key_seq: QKeySequence = QKeySequence()
         self._did_initial_show: bool = False
         self._pending_restore_screen = None
         self._pending_restore_rect = None
@@ -251,6 +258,12 @@ class MainWindow(QMainWindow):
         self._autohide_timer = QTimer(self)
         self._autohide_timer.setSingleShot(True)
         self._autohide_timer.timeout.connect(self._hide_controls_in_fullscreen)
+
+        # Release idle ML model weights after dubbing stays off for 45s
+        self._ml_idle_timer = QTimer(self)
+        self._ml_idle_timer.setSingleShot(True)
+        self._ml_idle_timer.setInterval(45_000)
+        self._ml_idle_timer.timeout.connect(self._unload_idle_ml_weights)
 
         self._build_menus()
         self._connect_signals()
@@ -523,10 +536,20 @@ class MainWindow(QMainWindow):
                 sc.activated.connect(fn)
                 self._shortcuts_list.append(sc)
 
-        # Esc always exits fullscreen
+        fs_seq_str = (self.cfg.shortcuts.get("fullscreen", "") or "").strip()
+        self._fullscreen_key_seq = QKeySequence(fs_seq_str) if fs_seq_str else QKeySequence()
+
+        # Esc always exits fullscreen across child/native widgets unless a modal/popup is open
         esc = QShortcut(QKeySequence("Escape"), self)
-        esc.activated.connect(self._exit_fullscreen)
+        esc.setContext(Qt.ShortcutContext.ApplicationShortcut)
+        esc.activated.connect(self._exit_fullscreen_from_shortcut)
         self._shortcuts_list.append(esc)
+
+    def _exit_fullscreen_from_shortcut(self) -> None:
+        if QApplication.activeModalWidget() is not None or QApplication.activePopupWidget() is not None:
+            return
+        if self.isFullScreen() or self._in_fullscreen:
+            self._exit_fullscreen()
 
     # ------------------------------------------------------------------ Media loading
     @staticmethod
@@ -777,6 +800,42 @@ class MainWindow(QMainWindow):
             return
         self._start_dub_after_duration()
 
+    def _valid_pregenerated_opus_path(
+        self,
+        source_path: str,
+        duration: float,
+        track_idx: int,
+    ) -> Path | None:
+        """Return validated `.dub.opus` path, unlinking it for self-healing if clips are corrupt."""
+        opus_path = dub_audio_sidecar_path(source_path)
+        if opus_path is None or not opus_path.exists() or opus_path.stat().st_size <= 0:
+            return None
+        sidecar_path = DubPipeline._dub_sidecar_path(source_path)
+        sidecar_valid = (
+            sidecar_path is None
+            or not sidecar_path.exists()
+            or DubPipeline._load_dub_sidecar(
+                sidecar_path,
+                self.cfg.dub.target_language,
+                duration=duration,
+                require_complete=True,
+            ) is not None
+        )
+        if not sidecar_valid:
+            return None
+        chk_corrupt = getattr(getattr(self, "pipeline", None), "has_corrupt_saved_clips", None)
+        if callable(chk_corrupt) and chk_corrupt(source_path, duration, track_idx):
+            logger.info(
+                "Saved dub cache has missing/truncated clips for %s; invalidating .dub.opus to self-heal.",
+                source_path,
+            )
+            try:
+                opus_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return None
+        return opus_path
+
     def _start_dub_after_duration(self) -> None:
         if not self.cfg.dub.enabled or not self._current_source:
             return
@@ -791,20 +850,11 @@ class MainWindow(QMainWindow):
             pos = 0.0
             self.mpv.seek(0.0, relative=False)
 
-        # Fast-path: if compressed .dub.opus exists AND matches a COMPLETE .dub script (v3+), play directly
-        opus_path = dub_audio_sidecar_path(self._current_source)
-        sidecar_path = DubPipeline._dub_sidecar_path(self._current_source)
-        sidecar_valid = (
-            sidecar_path is None
-            or not sidecar_path.exists()
-            or DubPipeline._load_dub_sidecar(
-                sidecar_path,
-                self.cfg.dub.target_language,
-                duration=dur,
-                require_complete=True,
-            ) is not None
-        )
-        if opus_path is not None and opus_path.exists() and opus_path.stat().st_size > 0 and sidecar_valid:
+        track_idx = self.mpv.get_current_audio_track_index()
+        # Fast-path: if compressed .dub.opus exists, matches a COMPLETE .dub script, and clips are intact
+        opus_path = self._valid_pregenerated_opus_path(self._current_source, dur, track_idx)
+        if opus_path is not None:
+            self._unload_idle_ml_weights()
             self._using_pregenerated_opus = True
             atracks = self.mpv.get_audio_tracks()
             ext_track = next((t for t in atracks if t.get("external")), None)
@@ -823,7 +873,7 @@ class MainWindow(QMainWindow):
             self.mpv.play()
             return
 
-        track_idx = self.mpv.get_current_audio_track_index()
+        self._ml_idle_timer.stop()
         self.sync.start_for_media(self._current_source, dur, pos, track_idx)
 
     def _load_pregenerated_captions(self, video_path: str) -> None:
@@ -859,10 +909,26 @@ class MainWindow(QMainWindow):
         if folder:
             self.open_sources([folder])
 
+    def _unload_idle_ml_weights(self) -> None:
+        """Unload Whisper/Mithi weights when dubbing is idle, disabled, or using `.dub.opus`."""
+        if self.sync.is_active:
+            return
+        try:
+            ASREngine.instance().unload()
+        except Exception:
+            pass
+        try:
+            MithiProvider.unload()
+        except Exception:
+            pass
+
     def action_open_url(self) -> None:
         dlg = OpenUrlDialog(self)
-        if dlg.exec() and dlg.url():
-            self.open_sources([dlg.url()])
+        try:
+            if dlg.exec() and dlg.url():
+                self.open_sources([dlg.url()])
+        finally:
+            dlg.deleteLater()
 
     def action_stop(self) -> None:
         self._reset_seek_state()
@@ -1170,6 +1236,7 @@ class MainWindow(QMainWindow):
                 self.control_bar.set_dub_enabled(False)
                 return
             self.cfg.dub.enabled = True
+            self._ml_idle_timer.stop()
             self.act_dub_toggle.setChecked(True)
             self.control_bar.set_dub_enabled(True)
             if self._current_source:
@@ -1182,20 +1249,11 @@ class MainWindow(QMainWindow):
                 if not atracks:
                     self.video_widget.show_toast(tr("dub.no_audio_track"))
                 else:
-                    opus_path = dub_audio_sidecar_path(self._current_source)
-                    sidecar_path = DubPipeline._dub_sidecar_path(self._current_source)
                     dur = self._current_duration or self.mpv.duration or 3600.0
-                    sidecar_valid = (
-                        sidecar_path is None
-                        or not sidecar_path.exists()
-                        or DubPipeline._load_dub_sidecar(
-                            sidecar_path,
-                            self.cfg.dub.target_language,
-                            duration=dur,
-                            require_complete=True,
-                        ) is not None
-                    )
-                    if opus_path is not None and opus_path.exists() and opus_path.stat().st_size > 0 and sidecar_valid:
+                    track_idx = self.mpv.get_current_audio_track_index()
+                    opus_path = self._valid_pregenerated_opus_path(self._current_source, dur, track_idx)
+                    if opus_path is not None:
+                        self._unload_idle_ml_weights()
                         self._using_pregenerated_opus = True
                         ext_track = next((t for t in atracks if t.get("external")), None)
                         if ext_track is not None:
@@ -1215,9 +1273,9 @@ class MainWindow(QMainWindow):
                         self.mpv.pause()
                         self.sync.start_for_media(
                             self._current_source,
-                            self._current_duration or self.mpv.duration or 3600.0,
+                            dur,
                             self.mpv.time_pos,
-                            self.mpv.get_current_audio_track_index(),
+                            track_idx,
                         )
                         self.video_widget.show_toast("Dubbing enabled", 1500)
         else:
@@ -1243,6 +1301,7 @@ class MainWindow(QMainWindow):
             self.mpv.set_volume(self.cfg.player.volume)
             if was_internal_pause:
                 self.mpv.play()
+            self._ml_idle_timer.start()
             self.video_widget.show_toast("Dubbing disabled — state & subtitles preserved", 1800)
             self.status_bar.showMessage("Dubbing disabled — playing original audio (state preserved)", 3000)
 
@@ -1253,6 +1312,7 @@ class MainWindow(QMainWindow):
         self.control_bar.dub_chip.set_state("off")
         self._using_pregenerated_opus = False
         self.sync.stop()
+        self._ml_idle_timer.start()
         self._pre_dub_seek_pos = None
         self._refresh_dub_coverage_bar()
         self.video_widget.loading_overlay.hide_overlay()
@@ -1323,7 +1383,8 @@ class MainWindow(QMainWindow):
         self._finish_deferred_fullscreen_toggle(retries_left=12)
 
     def _finish_deferred_fullscreen_toggle(self, retries_left: int = 0) -> None:
-        if not self._fullscreen_mouse_pending:
+        if not self._fullscreen_mouse_pending or self._closing:
+            self._fullscreen_mouse_pending = False
             return
         if retries_left > 0 and (QApplication.mouseButtons() & Qt.MouseButton.LeftButton):
             QTimer.singleShot(15, lambda r=retries_left - 1: self._finish_deferred_fullscreen_toggle(r))
@@ -1331,7 +1392,8 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(0, self._run_deferred_fullscreen_toggle)
 
     def _run_deferred_fullscreen_toggle(self) -> None:
-        if not self._fullscreen_mouse_pending:
+        if not self._fullscreen_mouse_pending or self._closing:
+            self._fullscreen_mouse_pending = False
             return
         self._fullscreen_mouse_pending = False
         self.action_toggle_fullscreen()
@@ -1340,12 +1402,12 @@ class MainWindow(QMainWindow):
         if not sys.platform.startswith("win"):
             return
         win_handle = self.windowHandle()
-        if win_handle is not None and enabled:
+        if win_handle is not None:
             try:
                 ni = win_handle.nativeInterface()
                 set_border = getattr(ni, "setHasBorderInFullScreen", None)
                 if callable(set_border):
-                    set_border(True)
+                    set_border(bool(enabled))
             except Exception:
                 pass
         try:
@@ -1353,25 +1415,27 @@ class MainWindow(QMainWindow):
         except Exception:
             hwnd = 0
         if hwnd:
-            set_windows_fullscreen_border_hint(hwnd, enabled)
+            set_windows_fullscreen_border_hint(
+                hwnd, enabled, always_on_top=bool(self.cfg.window.always_on_top)
+            )
 
     def action_toggle_fullscreen(self) -> None:
         self._fullscreen_mouse_pending = False
-        if self.isFullScreen():
+        if self.isFullScreen() or self._in_fullscreen:
             self._exit_fullscreen()
         else:
-            self._pre_fullscreen_was_maximized = self.isMaximized()
-            self._pre_fullscreen_geom = self.normalGeometry() if self.isMaximized() else self.geometry()
-
-            target_screen = detect_window_screen(self)
-
-            win_handle = self.windowHandle()
-            if win_handle is not None and target_screen is not None and win_handle.screen() != target_screen:
-                win_handle.setScreen(target_screen)
-
-            # Batch chrome hiding + fullscreen transition into a single paint/FBO resize
-            self.setUpdatesEnabled(False)
+            self._fullscreen_transitioning = True
             try:
+                self._pre_fullscreen_was_maximized = self.isMaximized()
+                self._pre_fullscreen_geom = self.normalGeometry() if self.isMaximized() else self.geometry()
+
+                target_screen = detect_window_screen(self)
+
+                win_handle = self.windowHandle()
+                if win_handle is not None and target_screen is not None and win_handle.screen() != target_screen:
+                    win_handle.setScreen(target_screen)
+
+                self._in_fullscreen = True
                 self.menuBar().hide()
                 self.status_bar.hide()
                 self.control_bar.show()
@@ -1380,21 +1444,28 @@ class MainWindow(QMainWindow):
                 if app_inst and not self._fullscreen_filter_installed:
                     app_inst.installEventFilter(self)
                     self._fullscreen_filter_installed = True
-                if sys.platform.startswith("win"):
-                    self._apply_windows_fullscreen_border_hint(True)
+
+                # Keep updates enabled across showFullScreen() on Windows so DWM + QOpenGLWidget
+                # never drop swapchain/backing-store resizes, then apply WS_BORDER onto popup style.
                 self.showFullScreen()
                 if sys.platform.startswith("win"):
                     self._apply_windows_fullscreen_border_hint(True)
+                self.raise_()
                 self.activateWindow()
+                self.video_widget.setFocus(Qt.FocusReason.OtherFocusReason)
                 self.unsetCursor()
                 self.video_widget.unsetCursor()
             finally:
-                self.setUpdatesEnabled(True)
+                self._fullscreen_transitioning = False
             self.video_widget.update()
             self._autohide_timer.start(int(max(1, getattr(self.cfg.player, "controls_autohide_s", 2)) * 1000))
 
     def _exit_fullscreen(self) -> None:
-        if self.isFullScreen():
+        if not (self.isFullScreen() or self._in_fullscreen) or self._fullscreen_transitioning:
+            return
+        self._fullscreen_transitioning = True
+        try:
+            self._fullscreen_mouse_pending = False
             self._autohide_timer.stop()
             QToolTip.hideText()
             app_inst = QCoreApplication.instance()
@@ -1402,49 +1473,78 @@ class MainWindow(QMainWindow):
                 app_inst.removeEventFilter(self)
                 self._fullscreen_filter_installed = False
 
-            # Batch chrome restoration + window un-fullscreen into ONE atomic resize/repaint
-            # (eliminates multi-step layout jumps, white background flashes, and repeated GL FBO reallocs).
-            self.setUpdatesEnabled(False)
-            try:
-                self.menuBar().show()
-                self.status_bar.show()
-                self.control_bar.show()
-                self.control_bar.set_fullscreen(False)
-                if getattr(self, "_pre_fullscreen_was_maximized", False):
+            self._in_fullscreen = False
+            self.menuBar().show()
+            self.status_bar.show()
+            self.control_bar.show()
+            self.control_bar.set_fullscreen(False)
+
+            was_max = bool(getattr(self, "_pre_fullscreen_was_maximized", False))
+            pre_geom = getattr(self, "_pre_fullscreen_geom", None)
+
+            if sys.platform.startswith("win"):
+                # Clear WindowFullScreen -> showNormal() -> reset Win32 DWM/frame BEFORE any maximize,
+                # avoiding Qt6 Windows direct FullScreen->Maximized DWM/OpenGL lockups.
+                if self.windowState() & Qt.WindowState.WindowFullScreen:
+                    self.setWindowState(self.windowState() & ~Qt.WindowState.WindowFullScreen)
+                self.showNormal()
+                self._apply_windows_fullscreen_border_hint(False)
+                if pre_geom is not None and pre_geom.isValid() and self.geometry() != pre_geom:
+                    self.setGeometry(pre_geom)
+                if was_max:
+                    self.showMaximized()
+                    self._apply_windows_fullscreen_border_hint(False)
+                self.raise_()
+                self.activateWindow()
+                if self.isVisible():
+                    try:
+                        bring_windows_window_to_front(int(self.winId()))
+                    except Exception:
+                        pass
+            else:
+                if was_max:
                     self.setWindowState(
                         (self.windowState() & ~Qt.WindowState.WindowFullScreen)
                         | Qt.WindowState.WindowMaximized
                     )
                 else:
                     self.showNormal()
-                    pre_geom = getattr(self, "_pre_fullscreen_geom", None)
                     if pre_geom is not None and pre_geom.isValid():
                         if QGuiApplication.platformName().startswith("wayland"):
                             if self.size() != pre_geom.size():
                                 self.resize(pre_geom.size())
                         elif self.geometry() != pre_geom:
                             self.setGeometry(pre_geom)
-                if sys.platform.startswith("win"):
-                    self._apply_windows_fullscreen_border_hint(False)
-                self.unsetCursor()
-                self.video_widget.unsetCursor()
-            finally:
-                self.setUpdatesEnabled(True)
-            self.video_widget.update()
+
+            self.unsetCursor()
+            self.video_widget.unsetCursor()
+            self.video_widget.setFocus(Qt.FocusReason.OtherFocusReason)
+        finally:
+            self._fullscreen_transitioning = False
+        self.update()
+        self.video_widget.update()
 
     def _hide_controls_in_fullscreen(self) -> None:
-        if not self.isFullScreen():
+        if not (self.isFullScreen() or self._in_fullscreen):
             return
-        if QApplication.activePopupWidget() is not None or QApplication.activeModalWidget() is not None:
+        if (
+            QApplication.activePopupWidget() is not None
+            or QApplication.activeModalWidget() is not None
+            or self._fullscreen_mouse_pending
+            or self.control_bar.underMouse()
+        ):
             self._autohide_timer.start(int(max(1, getattr(self.cfg.player, "controls_autohide_s", 2)) * 1000))
             return
         QToolTip.hideText()
+        focus_w = QApplication.focusWidget()
+        if focus_w is not None and (focus_w is self.control_bar or self.control_bar.isAncestorOf(focus_w)):
+            self.video_widget.setFocus(Qt.FocusReason.OtherFocusReason)
         self.control_bar.hide()
         self.setCursor(Qt.CursorShape.BlankCursor)
         self.video_widget.setCursor(Qt.CursorShape.BlankCursor)
 
     def _on_fullscreen_user_activity(self) -> None:
-        if self.isFullScreen():
+        if self.isFullScreen() or self._in_fullscreen:
             if not self.control_bar.isVisible():
                 self.control_bar.show()
             self.unsetCursor()
@@ -1454,20 +1554,65 @@ class MainWindow(QMainWindow):
     def _on_video_mouse_move(self) -> None:
         self._on_fullscreen_user_activity()
 
+    def _is_fullscreen_exit_key(self, event: QKeyEvent) -> bool:
+        if not (self.isFullScreen() or self._in_fullscreen):
+            return False
+        if QApplication.activeModalWidget() is not None or QApplication.activePopupWidget() is not None:
+            return False
+        focus_w = QApplication.focusWidget()
+        if isinstance(focus_w, (QLineEdit, QTextEdit, QPlainTextEdit, QKeySequenceEdit)):
+            return False
+        if event.key() == Qt.Key.Key_Escape:
+            return True
+        if not self._fullscreen_key_seq.isEmpty():
+            mods = event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier & ~Qt.KeyboardModifier.GroupSwitchModifier
+            try:
+                from PySide6.QtCore import QKeyCombination
+
+                kc = QKeyCombination(mods, Qt.Key(event.key()))
+                if QKeySequence(kc) == self._fullscreen_key_seq:
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if self._is_fullscreen_exit_key(event):
+            self._exit_fullscreen()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def changeEvent(self, event: QEvent) -> None:
+        super().changeEvent(event)
+        if (
+            event.type() == QEvent.Type.WindowStateChange
+            and not self._fullscreen_transitioning
+            and self._in_fullscreen
+            and not self.isFullScreen()
+        ):
+            self._exit_fullscreen()
+
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
-        if self.isFullScreen():
-            if event.type() in (
-                QEvent.Type.MouseMove,
-                QEvent.Type.MouseButtonPress,
-                QEvent.Type.MouseButtonRelease,
-                QEvent.Type.Wheel,
-            ):
-                belongs_to_self = (
-                    watched is self
-                    or watched is self.windowHandle()
-                    or (isinstance(watched, QWidget) and watched.window() is self)
-                )
-                if belongs_to_self:
+        if self.isFullScreen() or self._in_fullscreen:
+            belongs_to_self = (
+                watched is self
+                or watched is self.windowHandle()
+                or (isinstance(watched, QWidget) and watched.window() is self)
+            )
+            if belongs_to_self:
+                ev_type = event.type()
+                if ev_type == QEvent.Type.KeyPress and isinstance(event, QKeyEvent):
+                    if self._is_fullscreen_exit_key(event):
+                        self._exit_fullscreen()
+                        event.accept()
+                        return True
+                elif ev_type in (
+                    QEvent.Type.MouseMove,
+                    QEvent.Type.MouseButtonPress,
+                    QEvent.Type.MouseButtonRelease,
+                    QEvent.Type.Wheel,
+                ):
                     self._on_fullscreen_user_activity()
         return super().eventFilter(watched, event)
 
@@ -1500,17 +1645,27 @@ class MainWindow(QMainWindow):
         ontop = not self.cfg.window.always_on_top
         self.cfg.window.always_on_top = ontop
         self.act_ontop.setChecked(ontop)
-        was_fullscreen = self.isFullScreen()
-        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, ontop)
-        if was_fullscreen:
-            self.showFullScreen()
-        else:
-            self.show()
+        was_fullscreen = self.isFullScreen() or self._in_fullscreen
+        self._fullscreen_transitioning = True
+        try:
+            self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, ontop)
+            if was_fullscreen:
+                self._in_fullscreen = True
+                self.showFullScreen()
+                if sys.platform.startswith("win"):
+                    self._apply_windows_fullscreen_border_hint(True)
+            else:
+                self.show()
+        finally:
+            self._fullscreen_transitioning = False
 
     def open_model_manager(self, banner_msg: str = "") -> None:
         dlg = ModelManagerDialog(self.model_manager, self.cfg, banner_msg=banner_msg, parent=self)
         dlg.enable_dub_requested.connect(self.action_toggle_dub)
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     def open_settings(self, tab: int = 0) -> None:
         dlg = self._settings_dlg
@@ -1581,6 +1736,7 @@ class MainWindow(QMainWindow):
             self.action_toggle_dub()
         elif not self.cfg.dub.enabled and was_dub_enabled:
             self.sync.stop()
+            self._ml_idle_timer.start()
             self.video_widget.loading_overlay.hide_overlay()
         elif reanchor_needed and self.sync.is_active and self._current_source:
             self.sync.reanchor(
@@ -1588,12 +1744,25 @@ class MainWindow(QMainWindow):
                 self._current_duration or 3600.0,
                 self.mpv.get_current_audio_track_index(),
             )
+        if self.cfg.tts.engine == "edge":
+            try:
+                MithiProvider.unload()
+            except Exception:
+                pass
 
     def action_media_info(self) -> None:
-        MediaInfoDialog(self.mpv.get_media_info(), self).exec()
+        dlg = MediaInfoDialog(self.mpv.get_media_info(), self)
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     def action_diagnostics(self) -> None:
-        DiagnosticsDialog(self.mpv.mpv_version, self.cfg, self.model_manager, self.tts, self).exec()
+        dlg = DiagnosticsDialog(self.mpv.mpv_version, self.cfg, self.model_manager, self.tts, self)
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     # ------------------------------------------------------------------ Event handlers
     def _update_preserved_caption(self, pos: float) -> None:
@@ -1764,6 +1933,7 @@ class MainWindow(QMainWindow):
         if is_strict:
             # Strict (mithi) mode: show a dialog so user knows why their choice wasn't honoured
             dlg = QMessageBox(self)
+            dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
             dlg.setWindowTitle("Mithi TTS Unavailable")
             dlg.setIcon(QMessageBox.Icon.Warning)
             dlg.setText(
@@ -1875,7 +2045,10 @@ class MainWindow(QMainWindow):
         menu.addAction(tr("menu.screenshot"), self.action_screenshot)
         menu.addSeparator()
         menu.addAction(tr("menu.settings"), lambda: self.open_settings(tab=0))
-        menu.exec(global_pos)
+        try:
+            menu.exec(global_pos)
+        finally:
+            menu.deleteLater()
 
     def _restore_geometry(self) -> None:
         wcfg = self.cfg.window
@@ -2017,6 +2190,17 @@ class MainWindow(QMainWindow):
         self._closing = True
         self._reset_seek_state()
         self._autohide_timer.stop()
+        self._ml_idle_timer.stop()
+        self._dub_coverage_timer.stop()
+        self._pregenerated_captions.clear()
+        self._pregen_starts.clear()
+        if self._settings_dlg is not None:
+            try:
+                self._settings_dlg.close()
+                self._settings_dlg.deleteLater()
+            except Exception:
+                pass
+            self._settings_dlg = None
         app_inst = QCoreApplication.instance()
         if app_inst and self._fullscreen_filter_installed:
             app_inst.removeEventFilter(self)
@@ -2066,4 +2250,6 @@ class MainWindow(QMainWindow):
 
         self.mpv.shutdown()
         self.cache.close()
+        self._unload_idle_ml_weights()
+        clear_icon_caches()
         super().closeEvent(event)

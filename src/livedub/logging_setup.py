@@ -18,9 +18,13 @@ def setup_logging(logs_dir: Path, level_name: str = "INFO", debug_cli: bool = Fa
     root = logging.getLogger()
     root.setLevel(level)
 
-    # Clear existing handlers to avoid duplicates on re-init
+    # Clear existing handlers to avoid duplicates and leaked FDs on re-init
     for h in list(root.handlers):
         root.removeHandler(h)
+        try:
+            h.close()
+        except Exception:
+            pass
 
     fmt = logging.Formatter(
         "%(asctime)s [%(levelname)s] %(name)s (%(threadName)s): %(message)s",

@@ -2723,6 +2723,536 @@ def test_pipeline_preserves_state_subtitles_and_resumes_after_stop_and_reopen(tm
         cache2.close()
 
 
+def test_edge_voice_inline_sibling_rescue_and_unhealthy_prefer_sibling(tmp_path):
+    from livedub.config import AppConfig
+    from livedub.dub.cache import CacheManager
+    from livedub.dub.pipeline import DubPipeline
+    from livedub.dub.timeline import DubSegment, DubTimeline
+    from livedub.dub.tts import EdgeTTSProvider
+    from livedub.utils.cancel import CancellationToken
+
+    voice_calls: list[str] = []
+
+    class _VoiceAwareAutoTTS:
+        def __init__(self):
+            self.edge = EdgeTTSProvider(concurrency=1)
+            self._mithi = type("M", (), {"is_available": staticmethod(lambda _l: False)})()
+            self.last_engine_used = "edge"
+
+        def synthesize_cached(self, cache, txt, voice, rate, pitch, volume, **_kw):
+            voice_calls.append(voice)
+            if voice == "bn-BD-PradeepNeural":
+                raise RuntimeError("No audio was received.")
+            p = cache.tts_clip_path(f"sib_{abs(hash(txt))}_{voice}")
+            p.write_bytes(b"mp3-sibling")
+            return p, 2.0
+
+    cfg = AppConfig()
+    cfg.tts.engine = "edge"
+    cfg.tts.voice = "bn-BD-PradeepNeural"
+    cache = CacheManager(tmp_path / "cache")
+    timeline = DubTimeline()
+    auto_mock = _VoiceAwareAutoTTS()
+    pipe = DubPipeline(cfg, cache, auto_mock.edge, timeline, tmp_path / "models")
+    pipe._auto_tts = auto_mock  # type: ignore[assignment]
+    try:
+        tok = CancellationToken(1)
+        pipe._generation = 1
+        pipe._cancel_token = tok
+
+        for idx in range(3):
+            seg = DubSegment(
+                id=idx + 1,
+                src_start=float(idx * 3),
+                src_end=float(idx * 3 + 2.5),
+                src_text=f"Line {idx}",
+                dst_text=f"লাইন {idx}।",
+                status="translated",
+            )
+            out = pipe._prepare_segment_tts(seg, 2.5, 1, tok)
+            assert out.new_status == "ready"
+            assert out.had_failure is False
+
+        # Seg 0 & Seg 1: failed Pradeep -> rescued inline by Bashkar;
+        # Seg 2: went straight to Bashkar once fail_streak reached 2!
+        assert voice_calls == [
+            "bn-BD-PradeepNeural",
+            "bn-IN-BashkarNeural",
+            "bn-BD-PradeepNeural",
+            "bn-IN-BashkarNeural",
+            "bn-IN-BashkarNeural",
+        ]
+    finally:
+        pipe.shutdown()
+        auto_mock.edge.shutdown()
+        cache.close()
+
+
+def test_resume_runs_concurrently_without_blocking_asr_and_heals_fragmented_gaps(tmp_path, monkeypatch):
+    import numpy as np
+    from livedub.config import AppConfig
+    from livedub.dub import pipeline as pipe_mod
+    from livedub.dub.asr import ASRResult, ASREngine
+    from livedub.dub.cache import CacheManager
+    from livedub.dub.pipeline import DubPipeline
+    from livedub.dub.sentences import Word
+    from livedub.dub.timeline import DubSegment, DubTimeline
+    from livedub.dub.tts import EdgeTTSProvider
+    from livedub.utils.cancel import CancellationToken
+
+    cache = CacheManager(tmp_path / "cache")
+    vid = tmp_path / "concurrent_resume.mp4"
+    vid.write_bytes(b"0" * 4096)
+    cfg = AppConfig()
+    cfg.dub.source_language = "en"
+    cfg.dub.target_language = "bn"
+    cfg.dub.startup_window_seconds = 10
+    cfg.dub.buffer_seconds = 10
+    cfg.dub.continuous_processing = True
+
+    resumed_tts_started = threading.Event()
+    asr_scanned_tail = threading.Event()
+
+    class _ConcurrentAutoTTS:
+        def __init__(self):
+            self.edge = EdgeTTSProvider(concurrency=1)
+            self._mithi = type("M", (), {"is_available": staticmethod(lambda _l: False)})()
+            self.last_engine_used = "edge"
+
+        def synthesize_cached(self, c, txt, *_a, **_kw):
+            if txt == "গ্যাপ।" and not asr_scanned_tail.is_set():
+                resumed_tts_started.set()
+                # Wait briefly for tail ASR to prove ASR wasn't blocked by resumed TTS!
+                assert asr_scanned_tail.wait(timeout=3.0)
+            p = c.tts_clip_path(f"c_{abs(hash(txt))}")
+            p.write_bytes(b"mp3")
+            return p, 1.5
+
+    class _TailASR:
+        is_loaded = True
+
+        def ensure_loaded(self, *a, **kw):
+            pass
+
+        def transcribe(self, _pcm, time_offset=0.0, **_kw):
+            asr_scanned_tail.set()
+            return ASRResult(
+                words=[Word("Tail.", time_offset + 1.0, time_offset + 4.0)],
+                language="en",
+                language_probability=0.99,
+                raw_segments=[],
+            )
+
+    class _MockTranslator:
+        name = "mock"
+        provider_name = "mock"
+
+        def translate(self, texts, _src, _dst, **_kw):
+            return ["শেষ।" for _ in texts]
+
+    monkeypatch.setattr(pipe_mod, "extract_audio_slice", lambda *_a, **_kw: np.full(3200, 0.05, dtype=np.float32))
+    monkeypatch.setattr(ASREngine, "instance", classmethod(lambda cls: _TailASR()))
+    monkeypatch.setattr(pipe_mod, "build_translator", lambda *_a, **_kw: _MockTranslator())
+
+    tl = DubTimeline()
+    auto_tts = _ConcurrentAutoTTS()
+    pipe = DubPipeline(cfg, cache, auto_tts.edge, tl, tmp_path / "models")
+    pipe._auto_tts = auto_tts  # type: ignore[assignment]
+    try:
+        fp = pipe_mod.compute_file_fingerprint(str(vid))
+        pipe._state_owner_key = pipe._compute_owner_key(fp, 0)
+        pipe._file_fingerprint = fp
+        pipe._file_path = str(vid)
+        pipe._duration = 25.0
+
+        ready_clip = tmp_path / "r0.mp3"
+        ready_clip.write_bytes(b"mp3-0")
+        ready_clip2 = tmp_path / "r2.mp3"
+        ready_clip2.write_bytes(b"mp3-2")
+
+        s1 = DubSegment(id=tl.allocate_id(), src_start=1.0, src_end=4.0, src_text="Start.", dst_text="শুরু।", status="ready", clip_path=ready_clip, clip_duration=1.5)
+        s2 = DubSegment(id=tl.allocate_id(), src_start=7.0, src_end=9.0, src_text="Gap.", dst_text="গ্যাপ।", status="translated")
+        s3 = DubSegment(id=tl.allocate_id(), src_start=12.0, src_end=14.0, src_text="Mid.", dst_text="মাঝে।", status="ready", clip_path=ready_clip2, clip_duration=1.5)
+        tl.add_segments([s1, s2, s3])
+        pipe._asr_coverage.add_interval(0.0, 15.0)
+        # Fragmented islands with silent gaps [4..7] and [9..12]
+        pipe._coverage.add_interval(0.0, 4.0)
+        pipe._coverage.add_interval(12.0, 14.0)
+
+        pipe.start(str(vid), 25.0, start_pos=0.0, audio_track=0)
+        pipe._asr_thread.join(timeout=6.0)  # type: ignore[union-attr]
+
+        assert asr_scanned_tail.is_set()
+        assert s2.status == "ready"
+        ready_ranges, _ = pipe.get_dub_progress_intervals()
+        assert len(ready_ranges) == 1
+        assert ready_ranges[0][0] <= 0.1 and ready_ranges[0][1] >= 24.9
+    finally:
+        pipe.shutdown()
+        auto_tts.edge.shutdown()
+        cache.close()
+
+
+def test_ai_fallback_timeout_retry_two_strike_cooldown_and_tokenharbor_reasoning_off():
+    import requests
+    from concurrent.futures import ThreadPoolExecutor
+
+    prov = AITranslatorProvider(
+        ai_provider="custom",
+        base_url="https://primary.invalid/v1",
+        model="p-model",
+        api_key="p-key",
+        timeout_s=20,
+        fallback_enabled=True,
+        fallback_ai_provider="custom",
+        fallback_base_url="https://tokenharbor.ai/v1",
+        fallback_model="mimo-v2.6-flash:free",
+        fallback_api_key="fb-key",
+        recovery_check_s=45,
+        min_request_gap_s=0.0,
+    )
+    fb_modes = ["ok", "ok", "ok"]
+    seen_payloads: list[tuple[str, int, dict]] = []
+    call_idx = 0
+    lock = threading.Lock()
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        nonlocal call_idx
+        model = json["model"]
+        with lock:
+            seen_payloads.append((model, int(timeout), dict(json)))
+        if model == "p-model":
+            err_resp = MagicMock()
+            err_resp.status_code = 401
+            raise requests.HTTPError("401 Unauthorized", response=err_resp)
+
+        with lock:
+            mode = fb_modes[min(call_idx, len(fb_modes) - 1)]
+            call_idx += 1
+        if mode == "timeout":
+            raise requests.exceptions.ReadTimeout("timed out")
+        return _make_openai_resp(["ফলব্যাক সফল।"])
+
+    with (
+        patch.object(prov._session, "post", side_effect=fake_post),
+        patch.object(prov._fallback, "translate", return_value=["গুগল।"]) as mock_google,
+    ):
+        # 1. Three concurrent workers hitting dead primary at startup must NOT triple-bump primary_failures
+        with ThreadPoolExecutor(max_workers=3) as ex:
+            r_conc = list(ex.map(lambda s: prov.translate([s], "en", "bn"), ["A", "B", "C"]))
+        assert r_conc == [["ফলব্যাক সফল।"], ["ফলব্যাক সফল।"], ["ফলব্যাক সফল।"]]
+        assert prov._primary_failures == 1
+        assert any(p.get("reasoning") == {"enabled": False} and to >= 35 for m, to, p in seen_payloads if m == "mimo-v2.6-flash:free")
+
+        # 2. Single ReadTimeout retries once and succeeds; 1 full batch fail does NOT trigger 45s cooldown;
+        #    2 consecutive batch failures trigger 45s cooldown.
+        call_idx = 0
+        fb_modes[:] = ["timeout", "ok", "timeout", "timeout", "ok", "timeout", "timeout", "timeout", "timeout"]
+        assert prov.translate(["Retry timeout."], "en", "bn") == ["ফলব্যাক সফল।"]
+        assert mock_google.call_count == 0
+
+        assert prov.translate(["Strike one."], "en", "bn") == ["গুগল।"]
+        assert mock_google.call_count == 1
+        assert prov._fallback_failures == 1
+        assert prov._fallback_cooldown_until == 0.0
+
+        assert prov.translate(["Back on fallback."], "en", "bn") == ["ফলব্যাক সফল।"]
+        assert prov._fallback_failures == 0
+
+        assert prov.translate(["Strike 1b."], "en", "bn") == ["গুগল।"]
+        assert prov.translate(["Strike 2."], "en", "bn") == ["গুগল।"]
+        assert prov._fallback_failures == 2
+        assert prov._fallback_cooldown_until > time.monotonic()
+
+        # Verify cooldown actively skips Fallback AI until expiry
+        calls_before = len(seen_payloads)
+        assert prov.translate(["During cooldown."], "en", "bn") == ["গুগল।"]
+        assert len(seen_payloads) == calls_before
+
+
+def test_edge_tts_timeout_no_busy_spin_or_traceback_leak(tmp_path, monkeypatch):
+    """Ensure EdgeTTS TimeoutError propagates immediately without Python 3.11+ busy-spin or TB leak."""
+    import asyncio
+    import sys
+    import time
+    import types
+    import pytest
+    from livedub.dub import tts as tts_mod
+    from livedub.dub.tts import EdgeTTSProvider
+
+    class _TimeoutStreamCommunicate:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def stream(self):
+            await asyncio.sleep(0.01)
+            raise TimeoutError()
+            if False:  # pragma: no cover - make async generator
+                yield {}
+
+        async def save(self, _out_file: str):
+            await asyncio.sleep(0.01)
+            raise TimeoutError()
+
+    monkeypatch.setitem(
+        sys.modules,
+        "edge_tts",
+        types.SimpleNamespace(Communicate=_TimeoutStreamCommunicate),
+    )
+
+    provider = EdgeTTSProvider(concurrency=1)
+    try:
+        # 1. synthesize_bytes must fail immediately (well under total_budget ~19s) with zero CPU spin
+        t_wall0 = time.monotonic()
+        t_cpu0 = time.thread_time()
+        with pytest.raises(TimeoutError, match="timed out") as exc_bytes:
+            provider.synthesize_bytes(
+                "hello",
+                "bn-BD-PradeepNeural",
+                "+0%",
+                "+0Hz",
+                "+0%",
+                max_attempts=1,
+                attempt_timeout_s=1.0,
+            )
+        wall_b = time.monotonic() - t_wall0
+        cpu_b = time.thread_time() - t_cpu0
+        assert wall_b < 2.5
+        assert cpu_b < 0.25
+
+        tb = exc_bytes.value.__traceback__
+        tb_depth = 0
+        while tb is not None:
+            tb_depth += 1
+            tb = tb.tb_next
+        assert tb_depth < 20
+
+        # 2. synthesize() file path must share the same bounded behavior
+        t_wall1 = time.monotonic()
+        t_cpu1 = time.thread_time()
+        with pytest.raises(TimeoutError, match="timed out") as exc_file:
+            provider.synthesize(
+                "hello",
+                "bn-BD-PradeepNeural",
+                "+0%",
+                "+0Hz",
+                "+0%",
+                tmp_path / "out.mp3",
+                max_attempts=1,
+                attempt_timeout_s=1.0,
+            )
+        assert (time.monotonic() - t_wall1) < 2.5
+        assert (time.thread_time() - t_cpu1) < 0.25
+        assert exc_file.value.__traceback__ is not None
+
+        # 3. Normal multi-slice polling (> 0.25s slice) still waits and succeeds
+        class _SlowSuccessCommunicate:
+            def __init__(self, **_kwargs):
+                pass
+
+            async def stream(self):
+                await asyncio.sleep(0.35)
+                yield {"type": "audio", "data": b"mp3-ok"}
+
+        monkeypatch.setitem(
+            sys.modules,
+            "edge_tts",
+            types.SimpleNamespace(Communicate=_SlowSuccessCommunicate),
+        )
+        monkeypatch.setattr(tts_mod, "_trim_mp3_bytes_silence", lambda b, min_valid_s=0.15: b)
+        monkeypatch.setattr(tts_mod, "measure_mp3_bytes_duration", lambda b: 1.5)
+        data, dur = provider.synthesize_bytes(
+            "hello",
+            "bn-BD-PradeepNeural",
+            "+0%",
+            "+0Hz",
+            "+0%",
+            max_attempts=1,
+            attempt_timeout_s=5.0,
+        )
+        assert data == b"mp3-ok"
+        assert dur == 1.5
+    finally:
+        provider.shutdown()
+
+
+def test_edge_tts_no_shared_connector_and_rejects_truncated_stream(tmp_path, monkeypatch):
+    """EdgeTTSProvider never shares aiohttp connector across streams and rejects/heals truncated audio."""
+    import sys
+    import types
+    import pytest
+    from livedub.dub import tts as tts_mod
+    from livedub.dub.tts import EdgeTTSProvider, is_sane_tts_duration
+
+    seen_kwargs: list[dict] = []
+    attempt_calls = 0
+
+    fake_mp3_hdr = b"ID3\x04\x00\x00\x00\x00\x00\x22TSSE" + (b"\x00" * 600)
+
+    class _TruncatingCommunicate:
+        def __init__(self, **kwargs):
+            seen_kwargs.append(dict(kwargs))
+
+        async def stream(self):
+            nonlocal attempt_calls
+            attempt_calls += 1
+            if attempt_calls == 1:
+                # Simulate mid-stream websocket drop after 0.55s even though WordBoundary reaches 4.2s
+                yield {"type": "WordBoundary", "offset": 1000000, "duration": 2000000, "text": "এক"}
+                yield {"type": "WordBoundary", "offset": 38000000, "duration": 4000000, "text": "শেষ"}
+                yield {"type": "audio", "data": fake_mp3_hdr}
+                return
+            yield {"type": "WordBoundary", "offset": 38000000, "duration": 4000000, "text": "শেষ"}
+            yield {"type": "audio", "data": fake_mp3_hdr + b"\xff" * 600}
+
+    monkeypatch.setitem(sys.modules, "edge_tts", types.SimpleNamespace(Communicate=_TruncatingCommunicate))
+    monkeypatch.setattr(tts_mod, "_trim_mp3_bytes_silence", lambda b, min_valid_s=0.15: b)
+    monkeypatch.setattr(
+        tts_mod,
+        "measure_mp3_bytes_duration",
+        lambda b: 0.55 if len(b) < 900 else 4.2,
+    )
+
+    long_sentence = "তাহলে আমরা সাধারণ সার্ভারে এনজিনএক্স ইনস্টল করার সম্পূর্ণ পদ্ধতি দেখব।"
+    assert is_sane_tts_duration(long_sentence, 0.55, "+0%", data=fake_mp3_hdr) is False
+    assert is_sane_tts_duration(long_sentence, 4.2, "+0%", data=fake_mp3_hdr) is True
+
+    cache = CacheManager(tmp_path / "cache")
+    prov = EdgeTTSProvider(concurrency=2)
+    try:
+        # 1. Poisoned cache entry is purged & cleanly re-synthesized; shared connector is never passed
+        poisoned_key = "poisoned"
+        from livedub.dub.cache import make_tts_key
+
+        real_key = make_tts_key(long_sentence, "bn-IN-BashkarNeural", "+0%", "+0Hz", "+0%")
+        cache.put_tts_bytes(real_key, fake_mp3_hdr, 0.55)
+        k, out_bytes, dur = prov.synthesize_cached_bytes(
+            cache,
+            long_sentence,
+            "bn-IN-BashkarNeural",
+            "+0%",
+            "+0Hz",
+            "+0%",
+            max_attempts=2,
+            attempt_timeout_s=5.0,
+        )
+        assert k == real_key
+        assert dur == pytest.approx(4.2)
+        assert len(out_bytes) > 900
+        assert attempt_calls == 2  # first truncated stream rejected, second full stream accepted
+        assert all("connector" not in kw for kw in seen_kwargs)
+    finally:
+        prov.shutdown()
+        cache.close()
+
+
+def test_concat_mp3_bytes_parts_raises_instead_of_dropping_clause(monkeypatch):
+    """_concat_mp3_bytes_parts must never silently skip an empty or ultra-short clause."""
+    import subprocess
+    import pytest
+    from livedub.dub import tts as tts_mod
+
+    monkeypatch.setattr(tts_mod, "_trim_mp3_bytes_silence", lambda b, min_valid_s=0.08: b)
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, input=b"", **_kw: subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=(b"\x00" if input == b"short-clause" else b"\x00\x01" * 100),
+            stderr=b"",
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="Empty MP3 chunk at part 2/2"):
+        tts_mod._concat_mp3_bytes_parts("/usr/bin/ffmpeg", [b"good-clause", b""])
+
+    with pytest.raises(RuntimeError, match="part 2/2 produced empty PCM"):
+        tts_mod._concat_mp3_bytes_parts("/usr/bin/ffmpeg", [b"good-clause", b"short-clause"])
+
+
+def test_sane_tts_duration_tiers_and_infer_cached_rate():
+    """Verify exact tiered CPS bounds (26/19/15.8), <=0.28s floor, atempo cap, and rate lookup."""
+    from livedub.dub.cache import make_tts_key
+    from livedub.dub.tts import infer_cached_tts_rate, is_sane_tts_duration, normalize_tts_text
+
+    real_mp3 = b"ID3\x04\x00\x00\x00\x00\x00\x22TSSE" + (b"\x00" * 600)
+
+    # 1. Near-empty <= 0.28s rejected for >= 6 spoken chars
+    assert is_sane_tts_duration("এটা দেখুন", 0.25, "+0%", data=real_mp3) is False
+    assert is_sane_tts_duration("হ্যাঁ", 0.22, "+0%", data=real_mp3) is True
+
+    # 2. Clause-dropped long sentences (modeled on real Whisper-verified truncations #18 and #29)
+    txt_18 = " ".join(["কখগঘঙ"] * 59)  # 295 spoken chars at -5%: healthy ~24.5s, Clause-0 dropped 19.46s
+    assert is_sane_tts_duration(txt_18, 19.46, "-5%", data=real_mp3) is False
+    assert is_sane_tts_duration(txt_18, 24.53, "-5%", data=real_mp3) is True
+
+    txt_29 = " ".join(["চছজঝঞট"] * 31)  # 186 spoken chars at +0%: healthy ~14.78s, middle-clause dropped 10.39s
+    assert is_sane_tts_duration(txt_29, 10.39, "+0%", data=real_mp3) is False
+    assert is_sane_tts_duration(txt_29, 14.78, "+0%", data=real_mp3) is True
+
+    # 3. Legitimate maybe_fit_cached_tts_bytes atempo-compressed clip with combined clip_rate (+90%)
+    assert is_sane_tts_duration(txt_29, 6.50, "+90%", data=real_mp3) is True
+
+    # 4. Synthetic tiny unit-test payloads are never rejected as truncated MP3s
+    assert is_sane_tts_duration(txt_29, 0.20, "+0%", data=b"mp3") is True
+
+    # 5. Exact cached rate resolution across primary and sibling voices
+    sample_txt = "পরবর্তী সেকশনে স্বাগতম, আজ আমরা ওয়েব সার্ভার কনফিগার করবো।"
+    cleaned = normalize_tts_text(sample_txt)
+    key_sib = make_tts_key(cleaned, "bn-BD-PradeepNeural", "-5%", "+0Hz", "+0%")
+    resolved = infer_cached_tts_rate(
+        sample_txt,
+        key_sib,
+        ("bn-BD-NabanitaNeural", "bn-BD-PradeepNeural"),
+    )
+    assert resolved == "-5%"
+
+
+def test_auto_tts_thread_local_effective_rate_tracks_fit(tmp_path, monkeypatch):
+    """AutoTTSProvider.current_thread_effective_rate includes adaptive rate and atempo compression."""
+    import pytest
+    from livedub.dub import tts as tts_mod
+    from livedub.dub.tts import AutoTTSProvider, EdgeTTSProvider
+
+    fake_mp3 = b"ID3\x04\x00\x00\x00\x00\x00\x22TSSE" + (b"\x00" * 600)
+    edge = EdgeTTSProvider(concurrency=1)
+    auto = AutoTTSProvider(edge, tmp_path / "models")
+    cache = CacheManager(tmp_path / "cache")
+    try:
+        monkeypatch.setattr(auto.mithi, "is_available", lambda _l: False)
+        monkeypatch.setattr(
+            edge,
+            "synthesize_cached_bytes",
+            lambda _c, txt, voice, rate, pitch, volume, **_kw: ("k_test", fake_mp3, 12.0),
+        )
+        monkeypatch.setattr(
+            tts_mod,
+            "maybe_fit_cached_tts_bytes",
+            lambda _c, _k, data, dur, target_s, max_audio_speed=1.40: (data + b"\x01", 8.0),
+        )
+        k, _b, dur = auto.synthesize_cached_bytes(
+            cache,
+            "লম্বা বাংলা বাক্য এখানে থাকবে টেস্ট করার জন্য।",
+            "bn-BD-NabanitaNeural",
+            "+0%",
+            "+0Hz",
+            "+0%",
+            engine="edge",
+            target_duration_s=7.0,
+            adaptive_rate=False,
+        )
+        assert k == "k_test"
+        assert dur == pytest.approx(8.0)
+        # 12.0s compressed to 8.0s at base +0% => 1.50x => +50%
+        assert auto.current_thread_effective_rate() == "+50%"
+    finally:
+        edge.shutdown()
+        cache.close()
+
+
+
+
 
 
 

@@ -32,8 +32,9 @@ def create_session(timeout: int = 15) -> requests.Session:
 def check_internet(url: str = "https://huggingface.co", timeout: float = 4.0) -> tuple[bool, str]:
     """Quick connectivity check for Diagnostics."""
     try:
-        resp = create_session().head(url, timeout=timeout, allow_redirects=True)
-        return True, f"HTTP {resp.status_code}"
+        with create_session() as sess:
+            with sess.head(url, timeout=timeout, allow_redirects=True) as resp:
+                return True, f"HTTP {resp.status_code}"
     except Exception as exc:
         return False, str(exc)
 

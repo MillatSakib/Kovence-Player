@@ -183,3 +183,48 @@ def test_adaptive_caps_video_ff_and_fast_forwards_long_screen_pause():
     assert segs[1].plan.slow.factor == pytest.approx(1.50)
     assert segs[1].plan.start == pytest.approx(20.0)
 
+
+def test_adaptive_slow_video_overflow_proactive_and_replan_no_double_count():
+    from livedub.dub.planner import plan_active_transition
+
+    cfg = PlannerConfig(
+        min_audio_speed=0.95,
+        max_audio_speed=1.40,
+        min_video_speed=0.80,
+        max_video_speed=1.50,
+        overflow_strategy="slow_video",
+        sync_tolerance=2.0,
+        inter_sentence_gap=0.22,
+        max_bridge_gap=6.0,
+    )
+    # 1. Single long clip (11.2s in 5.0s slot) speeds voice up to max 1.40x (8.0s) and proactively
+    # slows video across [0.0..5.0] to min_video_speed=0.80x so lag drains smoothly.
+    segs = [_seg(1, 0.0, 4.8, 11.2), _seg(2, 5.0, 9.0, 2.0)]
+    st = PlannerState()
+    plan_segments(segs, st, cfg)
+    assert segs[0].plan is not None and segs[0].plan.tempo == pytest.approx(1.40)
+    assert segs[1].plan is not None and segs[1].plan.slow is not None
+    assert segs[1].plan.slow.from_t == pytest.approx(0.0)
+    assert segs[1].plan.slow.to_t == pytest.approx(5.0)
+    assert segs[1].plan.slow.factor == pytest.approx(0.80)
+
+    # 2. Mid-clip replanning at cur_wall=3.0s must never double-count already-elapsed [0..3s] window
+    segs_re = [_seg(1, 0.0, 2.0, 9.0), _seg(2, 4.0, 8.0, 3.0)]
+    segs_re[0].plan = segs[0].plan
+    segs_re[0].plan.tempo = 1.0  # force overflow past sync_tolerance at cur_wall=3.0
+    st2 = PlannerState(audio_free=3.0, prev_start=3.0, win_floor=3.0)
+    plan_active_transition(3.0, segs_re[0], segs_re[1], st2, cfg, active_remaining_wall=4.0)
+    plan_segments([segs_re[1]], st2, cfg, now_wall=3.0)
+    assert segs_re[1].plan is not None
+    assert segs_re[1].plan.slow is not None
+    assert segs_re[1].plan.slow.from_t >= 3.0 - 1e-6
+
+    # 3. Idle late segment arriving past src_start speeds up toward max_audio_speed instead of 1.0x
+    late_seg = [_seg(10, 40.0, 44.0, 3.5), _seg(11, 44.5, 48.0, 2.0)]
+    st3 = PlannerState(audio_free=42.0, prev_start=42.0, win_floor=42.0)
+    plan_segments(late_seg, st3, cfg, now_wall=42.0)
+    assert late_seg[0].plan is not None
+    assert late_seg[0].plan.hold == 0.0
+    assert late_seg[0].plan.tempo == pytest.approx(1.40)
+
+

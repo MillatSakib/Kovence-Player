@@ -95,6 +95,9 @@ class CacheManager:
         self._lock = threading.RLock()
         self._db_path = self.cache_dir / "livedub_cache.db"
         self._conn: sqlite3.Connection | None = None
+        self._closed: bool = False
+        self._active_state_key: str | None = None
+        self._evict_write_counter: int = 0
         self._open_and_init_db()
 
     def _cleanup_stale_temp_files(self) -> None:
@@ -126,6 +129,15 @@ class CacheManager:
                 conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         except Exception:
             pass
+        try:
+            av_row = conn.execute("PRAGMA auto_vacuum").fetchone()
+            has_tables = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1"
+            ).fetchone()
+            if av_row and int(av_row[0]) == 0 and has_tables is None:
+                conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
+        except Exception:
+            pass
         conn.execute("PRAGMA journal_mode=MEMORY")
         conn.execute("PRAGMA temp_store=MEMORY")
         conn.execute("PRAGMA synchronous=NORMAL")
@@ -149,6 +161,7 @@ class CacheManager:
                 self._db_path.unlink(missing_ok=True)
             for suffix in ("-wal", "-shm", "-journal"):
                 Path(f"{self._db_path}{suffix}").unlink(missing_ok=True)
+            self._closed = False
             self._conn = sqlite3.connect(str(self._db_path), timeout=10.0, check_same_thread=False)
             self._configure_single_file_pragmas(self._conn)
             self._init_db()
@@ -158,7 +171,9 @@ class CacheManager:
             self.max_bytes = max(10 * 1024 * 1024, int(max_gb * 1024 * 1024 * 1024))
 
     def _connect(self) -> sqlite3.Connection:
-        # Return the single persistent connection. Reconnect if it was closed.
+        # Return the single persistent connection. Never resurrect after explicit close().
+        if self._closed:
+            raise RuntimeError("CacheManager is closed")
         if self._conn is None:
             self._conn = sqlite3.connect(str(self._db_path), timeout=10.0, check_same_thread=False)
             self._configure_single_file_pragmas(self._conn)
@@ -166,6 +181,7 @@ class CacheManager:
 
     def close(self) -> None:
         with self._lock:
+            self._closed = True
             try:
                 if self._conn is not None:
                     self._conn.close()
@@ -173,6 +189,34 @@ class CacheManager:
                 pass
             finally:
                 self._conn = None
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def set_active_dub_state_key(self, state_key: str | None) -> None:
+        with self._lock:
+            self._active_state_key = state_key
+
+    def _maybe_evict_throttled(self, weight: int = 1) -> None:
+        should_check = False
+        with self._lock:
+            if self._closed:
+                return
+            self._evict_write_counter += max(1, int(weight))
+            if self._evict_write_counter >= 16:
+                self._evict_write_counter = 0
+                should_check = True
+        if not should_check:
+            try:
+                if self._db_path.exists() and self._db_path.stat().st_size > self.max_bytes:
+                    should_check = True
+            except OSError:
+                pass
+        if should_check:
+            self.evict_if_needed()
 
     def _init_db(self) -> None:
         with self._lock, self._connect() as conn:
@@ -284,6 +328,7 @@ class CacheManager:
                 (key, dst_text, size, now),
             )
             conn.commit()
+        self._maybe_evict_throttled(weight=1)
 
     # --- Persistent Dub Session State (single container DB) ---
 
@@ -313,6 +358,7 @@ class CacheManager:
                 (state_key, raw, size, now),
             )
             conn.commit()
+        self._maybe_evict_throttled(weight=4)
 
     def delete_dub_state(self, state_key: str) -> None:
         with self._lock, self._connect() as conn:
@@ -456,6 +502,23 @@ class CacheManager:
             conn.commit()
         self.evict_if_needed()
 
+    def delete_tts_entry(self, key: str) -> None:
+        """Delete a single TTS entry from SQLite (and remove any legacy MP3)."""
+        if not key:
+            return
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT filename FROM tts_index WHERE key = ?",
+                (key,),
+            ).fetchone()
+            conn.execute("DELETE FROM tts_index WHERE key = ?", (key,))
+            conn.commit()
+        fname = str(row[0]) if (row and row[0]) else f"{key}.mp3"
+        try:
+            (self.tts_dir / fname).unlink(missing_ok=True)
+        except OSError:
+            pass
+
     # --- Size & LRU Eviction ---
 
     def get_cache_size_bytes(self) -> int:
@@ -472,6 +535,8 @@ class CacheManager:
 
     def evict_if_needed(self) -> None:
         with self._lock:
+            if self._closed:
+                return
             current = self.get_cache_size_bytes()
             if current <= self.max_bytes:
                 return
@@ -482,7 +547,8 @@ class CacheManager:
                     "SELECT "
                     "(SELECT COALESCE(SUM(size_bytes), 0) FROM tts_index) + "
                     "(SELECT COALESCE(SUM(size_bytes), 0) FROM asr_cache) + "
-                    "(SELECT COALESCE(SUM(size_bytes), 0) FROM translate_cache)"
+                    "(SELECT COALESCE(SUM(size_bytes), 0) FROM translate_cache) + "
+                    "(SELECT COALESCE(SUM(size_bytes), 0) FROM dub_state)"
                 ).fetchone()
                 removable_bytes = int(payload_row[0] or 0) if payload_row else 0
                 fixed_db_bytes = max(0, current - removable_bytes)
@@ -490,54 +556,103 @@ class CacheManager:
                     self.max_bytes,
                     fixed_db_bytes + int(max(0, self.max_bytes - fixed_db_bytes) * 0.85),
                 )
-                rows = conn.execute(
-                    "SELECT key, filename, size_bytes, (audio_data IS NOT NULL) FROM tts_index ORDER BY last_used ASC"
-                ).fetchall()
-                for key, fname, sz, has_blob in rows:
-                    if current <= target:
+
+                while current > target:
+                    rows = conn.execute(
+                        "SELECT key, filename, size_bytes, (audio_data IS NOT NULL) "
+                        "FROM tts_index ORDER BY last_used ASC LIMIT 250"
+                    ).fetchall()
+                    if not rows:
                         break
-                    if not has_blob and fname:
-                        p = self.tts_dir / fname
-                        try:
-                            if p.exists():
-                                p.unlink()
-                        except OSError:
-                            pass
+                    del_keys: list[tuple[str]] = []
+                    for key, fname, sz, has_blob in rows:
+                        if current <= target:
+                            break
+                        if not has_blob and fname:
+                            p = self.tts_dir / fname
+                            try:
+                                if p.exists():
+                                    p.unlink()
+                            except OSError:
+                                pass
+                        else:
+                            evicted_blob = True
+                        del_keys.append((key,))
+                        current -= int(sz or 0)
+                    if not del_keys:
+                        break
+                    conn.executemany("DELETE FROM tts_index WHERE key = ?", del_keys)
+
+                def _evict_simple_table(sql_select: str, sql_delete: str, *params: object) -> None:
+                    nonlocal current, evicted_blob
+                    while current > target:
+                        batch = conn.execute(sql_select, params).fetchall()
+                        if not batch:
+                            break
+                        del_keys: list[tuple[str]] = []
+                        for k, sz in batch:
+                            if current <= target:
+                                break
+                            del_keys.append((k,))
+                            current -= int(sz or 0)
+                            evicted_blob = True
+                        if not del_keys:
+                            break
+                        conn.executemany(sql_delete, del_keys)
+
+                if current > target:
+                    _evict_simple_table(
+                        "SELECT key, size_bytes FROM asr_cache ORDER BY last_used ASC LIMIT 250",
+                        "DELETE FROM asr_cache WHERE key = ?",
+                    )
+                if current > target:
+                    _evict_simple_table(
+                        "SELECT key, size_bytes FROM translate_cache ORDER BY last_used ASC LIMIT 250",
+                        "DELETE FROM translate_cache WHERE key = ?",
+                    )
+                if current > target:
+                    if self._active_state_key:
+                        _evict_simple_table(
+                            "SELECT state_key, size_bytes FROM dub_state WHERE state_key != ? ORDER BY updated_at ASC LIMIT 250",
+                            "DELETE FROM dub_state WHERE state_key = ?",
+                            self._active_state_key,
+                        )
                     else:
-                        evicted_blob = True
-                    conn.execute("DELETE FROM tts_index WHERE key = ?", (key,))
-                    current -= int(sz or 0)
-
-                if current > target:
-                    asr_rows = conn.execute(
-                        "SELECT key, size_bytes FROM asr_cache ORDER BY last_used ASC"
-                    ).fetchall()
-                    for key, sz in asr_rows:
-                        if current <= target:
-                            break
-                        conn.execute("DELETE FROM asr_cache WHERE key = ?", (key,))
-                        current -= int(sz or 0)
-
-                if current > target:
-                    tr_rows = conn.execute(
-                        "SELECT key, size_bytes FROM translate_cache ORDER BY last_used ASC"
-                    ).fetchall()
-                    for key, sz in tr_rows:
-                        if current <= target:
-                            break
-                        conn.execute("DELETE FROM translate_cache WHERE key = ?", (key,))
-                        current -= int(sz or 0)
+                        _evict_simple_table(
+                            "SELECT state_key, size_bytes FROM dub_state ORDER BY updated_at ASC LIMIT 250",
+                            "DELETE FROM dub_state WHERE state_key = ?",
+                        )
 
                 conn.commit()
             if evicted_blob:
-                try:
-                    with self._connect() as conn:
+                self._reclaim_db_space_locked()
+
+    def _reclaim_db_space_locked(self) -> None:
+        try:
+            with self._connect() as conn:
+                av_row = conn.execute("PRAGMA auto_vacuum").fetchone()
+                if av_row and int(av_row[0]) == 2:
+                    # Must step the PRAGMA cursor via .fetchall() so SQLite frees all eligible pages.
+                    conn.execute("PRAGMA incremental_vacuum(2048)").fetchall()
+                    conn.commit()
+                    return
+                page_size = int((conn.execute("PRAGMA page_size").fetchone() or (4096,))[0] or 4096)
+                free_pages = int((conn.execute("PRAGMA freelist_count").fetchone() or (0,))[0] or 0)
+                free_bytes = free_pages * page_size
+                db_size = self._db_path.stat().st_size if self._db_path.exists() else 0
+                if free_bytes >= max(8 * 1024 * 1024, db_size // 4):
+                    conn.execute("PRAGMA temp_store=FILE")
+                    try:
                         conn.execute("VACUUM")
-                except Exception:
-                    pass
+                    finally:
+                        conn.execute("PRAGMA temp_store=MEMORY")
+        except Exception:
+            pass
 
     def clear_all(self) -> None:
         with self._lock:
+            if self._closed:
+                return
             if self.tts_dir.exists():
                 shutil.rmtree(self.tts_dir, ignore_errors=True)
             with self._connect() as conn:
@@ -548,6 +663,10 @@ class CacheManager:
                 conn.commit()
             try:
                 with self._connect() as conn:
-                    conn.execute("VACUUM")
+                    conn.execute("PRAGMA temp_store=FILE")
+                    try:
+                        conn.execute("VACUUM")
+                    finally:
+                        conn.execute("PRAGMA temp_store=MEMORY")
             except Exception:
                 pass

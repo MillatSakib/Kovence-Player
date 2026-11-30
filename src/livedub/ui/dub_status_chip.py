@@ -174,4 +174,7 @@ class DubStatusChip(QPushButton):
         menu.addSeparator()
         act_set = menu.addAction(tr("menu.dub_settings"))
         act_set.triggered.connect(self.open_dub_settings_requested.emit)
-        menu.exec(pos)
+        try:
+            menu.exec(pos)
+        finally:
+            menu.deleteLater()

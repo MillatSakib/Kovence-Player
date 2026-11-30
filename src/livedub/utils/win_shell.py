@@ -305,12 +305,16 @@ def bring_windows_window_to_front(hwnd: int) -> bool:
         return False
 
 
-def set_windows_fullscreen_border_hint(hwnd: int, enabled: bool) -> bool:
-    """Prevent Windows OpenGL exclusive-fullscreen flicker on QOpenGLWidget windows.
+def set_windows_fullscreen_border_hint(
+    hwnd: int, enabled: bool, *, always_on_top: bool = False
+) -> bool:
+    """Prevent Windows OpenGL exclusive-fullscreen lockup on QOpenGLWidget windows.
 
     Adding WS_BORDER in fullscreen keeps the WGL swapchain in smooth DWM borderless
     composition instead of triggering an exclusive-mode monitor flip, while setting
     DWMWA_BORDER_COLOR to DWMWA_COLOR_NONE hides any visible 1px frame on Windows 11.
+    On exit (`enabled=False`), explicitly clear any temporary WS_BORDER/WS_POPUP/TOPMOST
+    style and trigger SWP_FRAMECHANGED so DWM exits fullscreen presentation cleanly.
     """
     if not sys.platform.startswith("win") or not hwnd:
         return False
@@ -321,34 +325,60 @@ def set_windows_fullscreen_border_hint(hwnd: int, enabled: bool) -> bool:
         h = ctypes.c_void_p(int(hwnd))
         ok = False
 
-        if enabled and user32 is not None:
+        if user32 is not None:
             gwl_style = -16
+            gwl_exstyle = -20
             ws_border = 0x00800000
-            swp_flags = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020  # NOSIZE|NOMOVE|NOZORDER|NOACTIVATE|FRAMECHANGED
+            ws_dlgframe = 0x00400000
+            ws_popup = 0x80000000
+            ws_overlappedwindow = 0x00CF0000
+            ws_ex_topmost = 0x00000008
+            swp_base = 0x0001 | 0x0002 | 0x0010 | 0x0020  # NOSIZE|NOMOVE|NOACTIVATE|FRAMECHANGED
+            swp_nozorder = 0x0004
+            hwnd_notopmost = ctypes.c_void_p(-2 & ((1 << (ctypes.sizeof(ctypes.c_void_p) * 8)) - 1))
 
             get_long = getattr(user32, "GetWindowLongPtrW", None) or getattr(user32, "GetWindowLongW", None)
             set_long = getattr(user32, "SetWindowLongPtrW", None) or getattr(user32, "SetWindowLongW", None)
+            set_pos = getattr(user32, "SetWindowPos", None)
+            if set_pos is not None:
+                set_pos.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_uint,
+                ]
+                set_pos.restype = ctypes.c_int
+
             if get_long is not None and set_long is not None:
                 get_long.argtypes = [ctypes.c_void_p, ctypes.c_int]
                 get_long.restype = ctypes.c_ssize_t
                 set_long.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
                 set_long.restype = ctypes.c_ssize_t
                 style = int(get_long(h, gwl_style))
-                if not (style & ws_border):
-                    set_long(h, gwl_style, style | ws_border)
-                    set_pos = getattr(user32, "SetWindowPos", None)
+
+                if enabled:
+                    if not (style & ws_border):
+                        set_long(h, gwl_style, style | ws_border)
+                        if set_pos is not None:
+                            set_pos(h, None, 0, 0, 0, 0, swp_base | swp_nozorder)
+                else:
+                    new_style = style
+                    if style & ws_popup:
+                        new_style = (style & ~ws_popup) | ws_overlappedwindow
+                    elif (style & ws_border) and not (style & ws_dlgframe):
+                        new_style = style & ~ws_border
+                    if new_style != style:
+                        set_long(h, gwl_style, new_style)
+                    ex_style = int(get_long(h, gwl_exstyle))
+                    drop_topmost = (not always_on_top) and bool(ex_style & ws_ex_topmost)
                     if set_pos is not None:
-                        set_pos.argtypes = [
-                            ctypes.c_void_p,
-                            ctypes.c_void_p,
-                            ctypes.c_int,
-                            ctypes.c_int,
-                            ctypes.c_int,
-                            ctypes.c_int,
-                            ctypes.c_uint,
-                        ]
-                        set_pos.restype = ctypes.c_int
-                        set_pos(h, None, 0, 0, 0, 0, swp_flags)
+                        if drop_topmost:
+                            set_pos(h, hwnd_notopmost, 0, 0, 0, 0, swp_base)
+                        else:
+                            set_pos(h, None, 0, 0, 0, 0, swp_base | swp_nozorder)
                 ok = True
 
         if dwmapi is not None:
