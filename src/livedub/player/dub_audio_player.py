@@ -6,6 +6,7 @@ import io
 import logging
 import math
 import threading
+import time
 import weakref
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -70,6 +71,8 @@ class DubAudioPlayer(QObject):
         self._audio_dur: float = 0.0
         self._shutting_down: bool = False
         self._active_entry_id: int | None = None
+        self._pending_seek_offset: float = 0.0
+        self._play_started_ts: float = 0.0
 
     def set_cache(self, cache: CacheManager | None) -> None:
         self._cache = cache
@@ -145,6 +148,15 @@ class DubAudioPlayer(QObject):
                 if math.isfinite(pos) and pos >= 0.0:
                     with player._lock:
                         if not player._is_idle:
+                            # Guard against transient 0.0 callback immediately after start=<offset> loadfile.
+                            if (
+                                player._pending_seek_offset > 0.5
+                                and pos < (player._pending_seek_offset - 1.0)
+                                and (time.monotonic() - player._play_started_ts) < 0.35
+                            ):
+                                return
+                            if player._pending_seek_offset > 0.0 and pos >= (player._pending_seek_offset - 0.5):
+                                player._pending_seek_offset = 0.0
                             player._audio_pos = pos
 
             @inst.property_observer("duration")
@@ -249,6 +261,8 @@ class DubAudioPlayer(QObject):
         *,
         audio_bytes: bytes | None = None,
         clip_key: str | None = None,
+        start_offset_s: float = 0.0,
+        known_duration: float | None = None,
     ) -> None:
         self._desired_volume = max(0, min(150, int(volume)))
         resolved_bytes = audio_bytes
@@ -293,6 +307,19 @@ class DubAudioPlayer(QObject):
             f_tempo = 1.0
         safe_tempo = f_tempo if math.isfinite(f_tempo) else 1.0
         clamped_tempo = max(0.5, min(2.5, safe_tempo))
+        try:
+            raw_off = float(start_offset_s)
+        except (TypeError, ValueError):
+            raw_off = 0.0
+        safe_offset = max(0.0, raw_off) if math.isfinite(raw_off) else 0.0
+        init_dur = 0.0
+        if known_duration is not None:
+            try:
+                kd = float(known_duration)
+                if math.isfinite(kd) and kd > 0.0:
+                    init_dur = kd
+            except (TypeError, ValueError):
+                init_dur = 0.0
         with self._lock:
             if self._shutting_down:
                 return
@@ -300,8 +327,10 @@ class DubAudioPlayer(QObject):
             self._active_entry_id = None
             self._is_idle = False
             self._active_tempo = clamped_tempo
-            self._audio_pos = 0.0
-            self._audio_dur = 0.0
+            self._audio_pos = safe_offset
+            self._audio_dur = init_dur
+            self._pending_seek_offset = safe_offset if safe_offset > 0.05 else 0.0
+            self._play_started_ts = time.monotonic()
             if resolved_bytes is not None:
                 self._mem_seq += 1
                 mem_token = f"{seg_id}_{self._mem_seq}"
@@ -317,7 +346,10 @@ class DubAudioPlayer(QObject):
             inst.speed = clamped_tempo
             inst.volume = self._desired_volume
             inst.pause = False
-            inst.loadfile(load_target, "replace")
+            if safe_offset > 0.05:
+                inst.loadfile(load_target, "replace", start=f"{safe_offset:.3f}")
+            else:
+                inst.loadfile(load_target, "replace")
         except Exception as exc:
             logger.warning("DubAudioPlayer.play error: %s", exc)
             with self._lock:
@@ -339,7 +371,7 @@ class DubAudioPlayer(QObject):
             return
         clamped = max(0.5, min(2.5, f_tempo))
         with self._lock:
-            if self._is_idle or self._mpv is None or abs(self._active_tempo - clamped) <= 0.015:
+            if self._is_idle or self._mpv is None or abs(self._active_tempo - clamped) <= 0.010:
                 return
             self._active_tempo = clamped
             inst = self._mpv
@@ -396,6 +428,7 @@ class DubAudioPlayer(QObject):
             self._is_idle = True
             self._audio_pos = 0.0
             self._audio_dur = 0.0
+            self._pending_seek_offset = 0.0
             self._mem_clips.clear()
             inst = self._mpv
         if inst is None:

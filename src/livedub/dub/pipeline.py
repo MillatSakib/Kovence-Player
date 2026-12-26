@@ -135,11 +135,30 @@ def _put_q_or_stale(q: queue.Queue[object], item: object, is_stale_fn: Callable[
     return False
 
 
-def _put_stop_safe(q: queue.Queue[object], sentinel: object) -> None:
+def _put_stop_safe(
+    q: queue.Queue[object],
+    sentinel: object,
+    is_stale_fn: Callable[[], bool] | None = None,
+) -> None:
+    """Deliver a stop sentinel without ever evicting queued work during live runs."""
+    if q.maxsize <= 0:
+        q.put_nowait(sentinel)
+        return
+    while True:
+        if is_stale_fn is not None and is_stale_fn():
+            break
+        try:
+            q.put(sentinel, timeout=0.15)
+            return
+        except queue.Full:
+            if is_stale_fn is None:
+                # Never silently discard live work items on a bounded queue without a stale check.
+                continue
+            continue
+    # Only when explicitly stale/cancelled may shutdown displace a stale item to unblock exit.
     try:
-        q.put(sentinel, timeout=0.2)
+        q.put_nowait(sentinel)
     except queue.Full:
-        # Discard oldest buffered work item when downstream stalled/cancelled so shutdown never blocks.
         try:
             q.get_nowait()
         except queue.Empty:
@@ -222,12 +241,14 @@ class _OrderedSlidingWindow(Generic[_T, _R]):
         worker_fn: Callable[[_T], _R],
         commit_fn: Callable[[int, _T, _R], None],
         is_stale_fn: Callable[[], bool],
+        on_error_fn: Callable[[int, _T, BaseException], None] | None = None,
     ) -> None:
         self._executor = executor
         self._window_size = max(1, int(window_size))
         self._worker_fn = worker_fn
         self._commit_fn = commit_fn
         self._is_stale = is_stale_fn
+        self._on_error = on_error_fn
 
         self._cv = threading.Condition()
         self._commit_lock = threading.Lock()
@@ -279,7 +300,12 @@ class _OrderedSlidingWindow(Generic[_T, _R]):
         with self._cv:
             self._in_flight = max(0, self._in_flight - 1)
             self._completed[seq] = (item, res, err)
-            if err is not None and not isinstance(err, CancelledError) and self._fatal_exc is None:
+            if (
+                err is not None
+                and not isinstance(err, CancelledError)
+                and self._on_error is None
+                and self._fatal_exc is None
+            ):
                 self._fatal_exc = err
             self._cv.notify_all()
         self._try_commit_head()
@@ -300,6 +326,16 @@ class _OrderedSlidingWindow(Generic[_T, _R]):
                     item, res, err = entry
 
                 if err is not None:
+                    if self._on_error is not None and not isinstance(err, CancelledError):
+                        try:
+                            self._on_error(seq, item, err)
+                        except Exception:
+                            pass
+                        with self._cv:
+                            self._completed.pop(seq, None)
+                            self._head_seq = seq + 1
+                            self._cv.notify_all()
+                        continue
                     with self._cv:
                         if not isinstance(err, CancelledError) and self._fatal_exc is None:
                             self._fatal_exc = err
@@ -1008,7 +1044,14 @@ class DubPipeline(QObject):
         if not all_segs and not asr_ivs and not cov_ivs and not tr_ivs:
             return
         has_untranslated = any(getattr(s, "untranslated_fallback", False) for s in all_segs)
-        if has_untranslated:
+        has_incomplete = any(s.status in ("pending", "translated") for s in all_segs)
+        has_failed_speech = any(
+            s.status == "failed"
+            and not _is_sound_tag_text(s.src_text)
+            and bool((s.dst_text or s.src_text or "").strip())
+            for s in all_segs
+        )
+        if has_untranslated or has_incomplete or has_failed_speech:
             is_complete = False
 
         payload = {
@@ -1110,7 +1153,17 @@ class DubPipeline(QObject):
                 explicit_flag=bool(item.get("untranslated_fallback", False)),
             ):
                 return True
-            if str(item.get("status") or "") != "ready":
+            item_status = str(item.get("status") or "")
+            if saved.get("complete") is True:
+                if item_status in ("pending", "translated"):
+                    return True
+                if (
+                    item_status == "failed"
+                    and not _is_sound_tag_text(src_raw)
+                    and bool((dst_raw or src_raw).strip())
+                ):
+                    return True
+            if item_status != "ready":
                 continue
             dst_txt = str(item.get("dst_text") or "").strip()
             clip_key = item.get("clip_key")
@@ -1310,7 +1363,14 @@ class DubPipeline(QObject):
             for s in restored_segs
             if s.status in ("pending", "translated")
         ]
-        scrub_cov_spans = [*missing_ready_spans, *incomplete_spans, *untranslated_spans]
+        failed_speech_spans = [
+            (s.src_start, s.src_end)
+            for s in restored_segs
+            if s.status == "failed"
+            and not _is_sound_tag_text(s.src_text)
+            and bool((s.dst_text or s.src_text or "").strip())
+        ]
+        scrub_cov_spans = [*missing_ready_spans, *incomplete_spans, *failed_speech_spans, *untranslated_spans]
         if scrub_cov_spans:
             kept_cov = subtract_intervals(
                 [(iv.start, iv.end) for iv in self._coverage.get_covered_intervals()],
@@ -1319,6 +1379,8 @@ class DubPipeline(QObject):
             self._coverage.clear()
             for iv_s, iv_e in kept_cov:
                 self._coverage.add_interval(iv_s, iv_e)
+        if incomplete_spans or failed_speech_spans:
+            self._loaded_state_complete = False
         if untranslated_spans:
             self._loaded_state_complete = False
             kept_tr = subtract_intervals(
@@ -1782,9 +1844,26 @@ class DubPipeline(QObject):
             return
         if self._heal_asr_silent_gaps_into_coverage():
             self.coverage_changed.emit()
-        all_segs = self._timeline.registry.get_all_ready() or self._timeline.get_all()
-        has_untranslated = any(getattr(s, "untranslated_fallback", False) for s in all_segs)
-        eff_complete = not has_untranslated
+        all_raw = self._timeline.get_all()
+        all_ready = self._timeline.registry.get_all_ready()
+        check_segs = all_raw or all_ready
+        has_untranslated = any(getattr(s, "untranslated_fallback", False) for s in check_segs)
+        incomplete_segs = [s for s in check_segs if s.status in ("pending", "translated")]
+        failed_speech_segs = [
+            s for s in check_segs
+            if s.status == "failed"
+            and not _is_sound_tag_text(s.src_text)
+            and bool((s.dst_text or s.src_text or "").strip())
+        ]
+        eff_complete = not (has_untranslated or incomplete_segs or failed_speech_segs)
+        if not eff_complete:
+            logger.warning(
+                "Skipping final complete/export mark (incomplete=%d, failed_speech=%d, untranslated=%s)",
+                len(incomplete_segs),
+                len(failed_speech_segs),
+                has_untranslated,
+            )
+        all_segs = all_ready if eff_complete else (all_raw or all_ready)
         with self._lock:
             self._loaded_state_complete = eff_complete
         self._save_dub_state(complete=eff_complete, throttle_s=0.0)
@@ -2098,6 +2177,10 @@ class DubPipeline(QObject):
                             if override_rate is not None
                             else self._estimate_edge_rate(txt, eff_target)
                         )
+                        if override_rate is None:
+                            r_pct = AutoTTSProvider._parse_rate_pct(rescue_rate)
+                            if r_pct > 20:
+                                rescue_rate = "+20%"
                         clip_path, clip_key, clip_bytes, dur, used_rate = _do_auto_synth(
                             voice_arg=sibling,
                             rate_arg=rescue_rate,
@@ -2269,15 +2352,43 @@ class DubPipeline(QObject):
             if on_committed is not None and not self._is_stale(gen, token):
                 on_committed(seq, ok)
 
+        def _on_win_error(_seq: int, seg: DubSegment, err: BaseException) -> None:
+            nonlocal all_ok
+            if self._is_stale(gen, token):
+                return
+            all_ok = False
+            logger.warning(
+                "Unexpected windowed TTS error for seg %d (%s); routing to recovery pool",
+                seg.id,
+                err,
+            )
+            if (
+                error_pool is not None
+                and not _is_sound_tag_text(seg.src_text)
+                and (seg.dst_text or seg.src_text).strip()
+            ):
+                error_pool.enqueue(seg, slot_map.get(seg.id))
+
         window: _OrderedSlidingWindow[DubSegment, _TTSSynthOutcome] = _OrderedSlidingWindow(
             self._tts_executor,
             window_size,
             lambda seg: self._prepare_segment_tts(seg, slot_map.get(seg.id), gen, token),
             _commit_one,
             lambda: self._is_stale(gen, token),
+            on_error_fn=_on_win_error,
         )
-        for seg in segs:
-            if self._is_stale(gen, token) or not window.submit(seg):
+        for idx, seg in enumerate(segs):
+            if self._is_stale(gen, token):
+                break
+            if not window.submit(seg):
+                all_ok = False
+                if error_pool is not None:
+                    for rem_seg in segs[idx:]:
+                        if (
+                            not _is_sound_tag_text(rem_seg.src_text)
+                            and (rem_seg.dst_text or rem_seg.src_text).strip()
+                        ):
+                            error_pool.enqueue(rem_seg, slot_map.get(rem_seg.id))
                 break
         window.drain()
         return all_ok
@@ -2352,6 +2463,15 @@ class DubPipeline(QObject):
         self._coverage.add_interval(0.0, self._duration)
         self._timeline.mark_asr_window_done(self._duration, True)
         self.coverage_changed.emit()
+        stray_sc = [
+            s for s in self._timeline.get_all()
+            if s.status == "translated"
+            and not _is_sound_tag_text(s.src_text)
+            and bool((s.dst_text or s.src_text or "").strip())
+        ]
+        if stray_sc:
+            for s in stray_sc:
+                error_pool.enqueue(s, slot_map.get(s.id))
         error_pool.mark_discovery_done()
         if not error_pool.has_active_items():
             self._maybe_export_dub_audio(gen, token)
@@ -2394,7 +2514,19 @@ class DubPipeline(QObject):
             opus_path = dub_audio_sidecar_path(self._file_path)
             if opus_path is None:
                 return
-            all_segs = self._timeline.registry.get_all_ready() or self._timeline.get_all()
+            all_raw = self._timeline.get_all()
+            if any(s.status in ("pending", "translated") for s in all_raw):
+                logger.warning("Skipping .dub.opus export: timeline still has incomplete segments")
+                return
+            if any(
+                s.status == "failed"
+                and not _is_sound_tag_text(s.src_text)
+                and bool((s.dst_text or s.src_text or "").strip())
+                for s in all_raw
+            ):
+                logger.warning("Skipping .dub.opus export: timeline still has failed speech segments")
+                return
+            all_segs = self._timeline.registry.get_all_ready() or all_raw
             if not all_segs:
                 return
             self._exported_gen = gen
@@ -2473,10 +2605,10 @@ class DubPipeline(QObject):
         on_tts_stage_exit: Callable[[], None] | None = None,
     ) -> tuple[queue.Queue[object], queue.Queue[object], object, threading.Thread, threading.Thread]:
         """Start decoupled Whisper -> Translator -> TTS worker threads sharing one chronological pipeline."""
-        # Keep translate_q unbounded so local Whisper ASR runs continuously to EOF without stalling
-        # behind slow AI/network translation; tts_q + translation lookahead keep API/TTS bounded.
+        # Keep both queues unbounded so _STOP can never evict buffered chunks and
+        # _trans_commit never stalls holding _commit_lock; upstream tr_budget bounds lookahead.
         translate_q: queue.Queue[object] = queue.Queue()
-        tts_q: queue.Queue[object] = queue.Queue(maxsize=4)
+        tts_q: queue.Queue[object] = queue.Queue()
         _STOP = object()
 
         def _translator_stage_loop() -> None:
@@ -2590,16 +2722,35 @@ class DubPipeline(QObject):
                     if not trans_window.submit(job):  # type: ignore[arg-type]
                         break
                 trans_window.drain()
+                if trans_window.fatal_exception is not None and not self._is_stale(gen, token):
+                    logger.warning(
+                        "Translator sliding window error in gen=%d: %s",
+                        gen,
+                        trans_window.fatal_exception,
+                    )
             except Exception as exc:
                 if not self._is_stale(gen, token):
                     logger.exception("Translator stage error in gen=%d: %s", gen, exc)
             finally:
-                _put_stop_safe(tts_q, _STOP)
+                _put_stop_safe(tts_q, _STOP, lambda: self._is_stale(gen, token))
 
         def _tts_stage_loop() -> None:
             def _tts_worker(titem: tuple) -> _TTSSynthOutcome:
                 seg, target_dur_s, _bstate, _is_batch_last = titem
                 return self._prepare_segment_tts(seg, target_dur_s, gen, token)
+
+            def _tts_error(_seq: int, titem: tuple, err: BaseException) -> None:
+                if self._is_stale(gen, token):
+                    return
+                seg, target_dur_s, bstate, _is_batch_last = titem
+                bstate["ok"] = False
+                logger.warning(
+                    "Unexpected TTS worker exception for seg %d (%s); routing to recovery pool",
+                    seg.id,
+                    err,
+                )
+                if not _is_sound_tag_text(seg.src_text) and (seg.dst_text or seg.src_text).strip():
+                    error_pool.enqueue(seg, target_dur_s)
 
             def _tts_commit(_seq: int, titem: tuple, outcome: _TTSSynthOutcome) -> None:
                 if self._is_stale(gen, token):
@@ -2644,6 +2795,7 @@ class DubPipeline(QObject):
                 _tts_worker,
                 _tts_commit,
                 lambda: self._is_stale(gen, token),
+                on_error_fn=_tts_error,
             )
             try:
                 while tts_gate_event is not None and not tts_gate_event.is_set() and not self._is_stale(gen, token):
@@ -2673,6 +2825,18 @@ class DubPipeline(QObject):
                         if not tts_window.submit(
                             (seg, slot_map.get(seg.id), bstate, idx == n_segs - 1)
                         ):
+                            if not self._is_stale(gen, token):
+                                logger.warning(
+                                    "TTS window stopped accepting items early in gen=%d; recovering %d remaining segments",
+                                    gen,
+                                    n_segs - idx,
+                                )
+                                for rem_seg in batch_segs[idx:]:
+                                    if (
+                                        not _is_sound_tag_text(rem_seg.src_text)
+                                        and (rem_seg.dst_text or rem_seg.src_text).strip()
+                                    ):
+                                        error_pool.enqueue(rem_seg, slot_map.get(rem_seg.id))
                             submitted_all = False
                             break
                     if not submitted_all:
@@ -2820,7 +2984,7 @@ class DubPipeline(QObject):
                         break
                     first_batch = False
             finally:
-                _put_stop_safe(translate_q, _STOP)
+                _put_stop_safe(translate_q, _STOP, lambda: self._is_stale(gen, token))
                 while trans_thread.is_alive() and not self._is_stale(gen, token):
                     trans_thread.join(timeout=0.12)
                 while tts_thread.is_alive() and not self._is_stale(gen, token):
@@ -3653,7 +3817,7 @@ class DubPipeline(QObject):
                 elif tts_thread.is_alive():
                     self.stage_changed.emit("dub.stage.tts")
         finally:
-            _put_stop_safe(translate_q, _STOP)
+            _put_stop_safe(translate_q, _STOP, lambda: self._is_stale(gen, token))
             while trans_thread.is_alive() and not self._is_stale(gen, token):
                 trans_thread.join(timeout=0.12)
             while tts_thread.is_alive() and not self._is_stale(gen, token):
@@ -3907,6 +4071,22 @@ class DubPipeline(QObject):
 
             # All ranges (forward + prefix backfill) and preserved resume completed cleanly
             if not self._is_stale(gen, token):
+                # Belt-and-suspenders sweep: rescue any stray translated segment before finalizing.
+                all_now = sorted(self._timeline.get_all(), key=lambda s: s.src_start)
+                stray_translated = [
+                    s for s in all_now
+                    if s.status == "translated"
+                    and not _is_sound_tag_text(s.src_text)
+                    and bool((s.dst_text or s.src_text or "").strip())
+                ]
+                if stray_translated:
+                    sweep_slots = self._slot_map_for_segments(all_now)
+                    logger.warning(
+                        "Rescuing %d stray translated segment(s) into TTS recovery pool before finalize",
+                        len(stray_translated),
+                    )
+                    for stray_seg in stray_translated:
+                        error_pool.enqueue(stray_seg, sweep_slots.get(stray_seg.id))
                 if self._heal_asr_silent_gaps_into_coverage():
                     self.coverage_changed.emit()
                 self._timeline.mark_asr_window_done(self._duration, True)

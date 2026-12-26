@@ -4,8 +4,177 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import re
 
 from .timeline import ClipPlan, DubSegment, Slow
+
+_SEEK_SENT_BOUNDARY_RE = re.compile(r"(?<=[।৷?!؟])(?:\s+|$)|(?<=\.)(?=\s+)")
+_SEEK_CLAUSE_BOUNDARY_RE = re.compile(r"(?<=[,;—–:،])\s+")
+
+
+def _boundary_offsets(text: str, clip_duration: float, pattern: re.Pattern[str]) -> list[float]:
+    clean = re.sub(r"\s+", " ", (text or "").strip())
+    if not clean or clip_duration <= 0.0:
+        return []
+    parts = [p.strip() for p in pattern.split(clean) if p.strip()]
+    if len(parts) < 2:
+        return []
+    weights = [max(4, len(p)) for p in parts]
+    total = float(sum(weights))
+    cum = 0.0
+    out: list[float] = []
+    for w in weights[:-1]:
+        cum += w
+        out.append((cum / total) * clip_duration)
+    return out
+
+
+def compute_mid_clip_seek_offset(
+    src_start: float,
+    src_end: float,
+    clip_duration: float,
+    target_pos: float,
+    dst_text: str = "",
+    *,
+    min_skip_head_s: float = 0.65,
+    min_tail_s: float = 0.45,
+    max_snap_s: float = 0.85,
+) -> float | None:
+    """Map a seek position inside `[src_start, src_end]` to an unscaled audio clip offset.
+
+    Returns:
+    - `0.0` when landing near the start (play full sentence cleanly from 0.0s).
+    - `offset_s` (optionally snapped within `±max_snap_s` to a sentence/clause boundary)
+      so seeking back 5s into a 15s sentence plays only the matching remaining ~5s slice
+      at natural speed instead of rushing the whole clip.
+    - `None` when the remaining tail is too short (`< min_tail_s`), so the caller skips it.
+    """
+    if not (
+        math.isfinite(src_start)
+        and math.isfinite(src_end)
+        and math.isfinite(clip_duration)
+        and math.isfinite(target_pos)
+    ):
+        return 0.0
+    seg_dur = src_end - src_start
+    if seg_dur <= 0.2 or clip_duration <= 0.2 or target_pos <= src_start + min_skip_head_s:
+        return 0.0
+    if target_pos >= src_end:
+        return None
+
+    frac = max(0.0, min(1.0, (target_pos - src_start) / seg_dur))
+    raw_offset = frac * clip_duration
+    if clip_duration - raw_offset < min_tail_s:
+        return None
+    if raw_offset <= min_skip_head_s:
+        return 0.0
+
+    # Prefer snapping cleanly to a nearby sentence boundary, then clause boundary, within ±max_snap_s.
+    max_allowed = max(0.0, clip_duration - min_tail_s)
+    best: float | None = None
+    best_dist = max_snap_s + 1e-6
+    for pat in (_SEEK_SENT_BOUNDARY_RE, _SEEK_CLAUSE_BOUNDARY_RE):
+        candidates = _boundary_offsets(dst_text, clip_duration, pat)
+        if raw_offset <= max_snap_s:
+            candidates = [0.0, *candidates]
+        for cand in candidates:
+            if cand > max_allowed:
+                continue
+            dist = abs(cand - raw_offset)
+            if dist <= max_snap_s and dist < best_dist:
+                best = cand
+                best_dist = dist
+        if best is not None:
+            break
+
+    chosen = raw_offset if best is None else best
+    if chosen < 0.0:
+        return 0.0
+    if clip_duration - chosen < min_tail_s:
+        return None
+    return round(chosen, 3)
+
+
+def compute_smooth_tempo_step(
+    cur_tempo: float,
+    rem_audio_s: float,
+    avail_wall_s: float,
+    *,
+    dt_s: float,
+    min_audio_speed: float,
+    max_audio_speed: float,
+    max_video_speed: float,
+    user_speed: float = 1.0,
+    gap_s: float = 0.05,
+    span_to_next_s: float | None = None,
+) -> tuple[float, float]:
+    """Compute `(next_tempo, desired_tempo)` with adaptive slew-rate limiting.
+
+    - Audio behind video (`rem_audio > avail_wall * cur_tempo`): ramps UP gradually
+      (0.28x/s normally, scaling smoothly up to 0.65x/s when urgently behind).
+    - Audio ahead of video: ramps DOWN gently (0.22x/s) toward 1.0x (or `min_audio_speed`
+      when video fast-forward cannot absorb the lead).
+    - Caps single-tick change at 0.06x and keeps a 0.025x deadband to avoid wobble.
+    """
+    min_a = max(0.50, min(1.00, float(min_audio_speed)))
+    max_a = max(1.00, float(max_audio_speed))
+    max_v = max(1.00, float(max_video_speed))
+    cur = max(min_a, min(max_a, float(cur_tempo)))
+    dt = max(0.02, min(0.25, float(dt_s)))
+    if not (math.isfinite(rem_audio_s) and math.isfinite(avail_wall_s)):
+        return cur, cur
+
+    urgent = False
+    if avail_wall_s <= 0.15:
+        desired = max_a
+        urgent = True
+    else:
+        needed = rem_audio_s / avail_wall_s
+        if needed >= max_a * 1.12 or avail_wall_s <= 0.45:
+            urgent = True
+        if needed > 1.0:
+            desired = min(max_a, needed)
+            if desired < (max_a - 1e-4) and abs(desired - cur) <= 0.025:
+                desired = cur
+        elif max_v > 1.001:
+            # Let video fast-forward keep voice natural near 1.0x when possible;
+            # slow audio gently only if video fast-forward alone cannot absorb the lead
+            # or when recovering down from an elevated tempo.
+            raw_span = span_to_next_s if span_to_next_s is not None else (avail_wall_s + gap_s)
+            min_video_budget = max(0.15, (raw_span / max_v) - gap_s)
+            if cur > 1.02 and rem_audio_s <= avail_wall_s * 0.96:
+                desired = max(1.0, min(max_a, needed))
+            elif rem_audio_s < min_video_budget * 0.95 and min_a < 0.999:
+                desired = max(min_a, min(1.0, rem_audio_s / min_video_budget))
+            elif cur < 0.99 and rem_audio_s >= min_video_budget * 1.02:
+                desired = min(1.0, max(min_a, rem_audio_s / min_video_budget))
+            else:
+                desired = cur
+        else:
+            desired = max(min_a, min(1.0, needed))
+            if desired > (min_a + 1e-4) and desired < (1.0 - 1e-4) and abs(desired - cur) <= 0.025:
+                desired = cur
+
+    desired = max(min_a, min(max_a, desired))
+    err = desired - cur
+    abs_err = abs(err)
+    if abs_err <= 0.005:
+        return desired, desired
+
+    if err > 0.0:
+        if urgent:
+            max_rate = 0.65
+        else:
+            # Smoothly scale between 0.28x/s (calm drift) and 0.55x/s (tight deadline).
+            urgency = max(0.0, min(1.0, (2.2 - avail_wall_s) / 1.8))
+            max_rate = 0.28 + 0.27 * urgency
+    else:
+        # Relax slightly more gently so voice deceleration sounds completely natural.
+        max_rate = 0.22
+
+    step = math.copysign(min(abs_err, max_rate * dt, 0.06), err)
+    nxt = max(min_a, min(max_a, cur + step))
+    return nxt, desired
 
 
 @dataclass
@@ -231,6 +400,7 @@ def plan_segments(
     cfg: PlannerConfig,
     user_speed: float = 1.0,
     now_wall: float | None = None,
+    clip_offsets: dict[int, float] | None = None,
 ) -> None:
     """
     Incrementally plan ClipPlan for each DubSegment in `segments`.
@@ -256,10 +426,14 @@ def plan_segments(
         slow: Slow | None = st.pending_slow
         st.pending_slow = None
 
-        need = float(seg.clip_duration or 0.0)
-        if not math.isfinite(need) or need <= 0.0:
+        raw_need = float(seg.clip_duration or 0.0)
+        if not math.isfinite(raw_need) or raw_need <= 0.0:
             seg.plan = ClipPlan(start=s, tempo=1.0, hold=0.0, slow=slow)
             continue
+        offset_trim = float(clip_offsets.get(seg.id, 0.0)) if clip_offsets else 0.0
+        if not math.isfinite(offset_trim) or offset_trim < 0.0:
+            offset_trim = 0.0
+        need = max(0.15, raw_need - offset_trim)
 
         lateness = max(0.0, st.audio_free - s)
         hold = 0.0

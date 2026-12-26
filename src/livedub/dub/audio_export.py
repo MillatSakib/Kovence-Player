@@ -7,6 +7,7 @@ import math
 import os
 import subprocess
 import threading
+import time
 from pathlib import Path
 from typing import IO, TYPE_CHECKING
 

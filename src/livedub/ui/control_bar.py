@@ -12,7 +12,6 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSlider,
     QToolButton,
-    QToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -42,10 +41,9 @@ class VolumeSlider(QSlider):
         super().__init__(Qt.Orientation.Horizontal, parent)
         self.setRange(0, 130)
         self.setValue(80)
-        self.setFixedSize(96, 24)
+        self.setFixedSize(96, 28)
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setToolTip("Volume")
         self._dragging = False
         self._hovered = False
         self._dark_override: bool | None = None
@@ -63,7 +61,6 @@ class VolumeSlider(QSlider):
         val = self._x_to_value(ev.position().x())
         if val != self.value():
             self.setValue(val)
-        QToolTip.showText(ev.globalPosition().toPoint(), f"{val}%", self)
         self.update()
 
     def enterEvent(self, ev) -> None:
@@ -113,8 +110,6 @@ class VolumeSlider(QSlider):
             self._apply_pos(ev)
             ev.accept()
             return
-        if self._hovered:
-            QToolTip.showText(ev.globalPosition().toPoint(), f"{self.value()}%", self)
         super().mouseMoveEvent(ev)
 
     def mouseReleaseEvent(self, ev: QMouseEvent) -> None:
@@ -227,6 +222,7 @@ class ControlBar(QWidget):
         self._last_speed_str = "1.0×"
         self._last_play_icon_key: tuple[bool, bool] | None = None
         self._last_vol_icon_key: tuple[str, bool] | None = None
+        self._last_vol_lbl_key: tuple[int, bool, bool] | None = None
         self._last_fs_icon_key: tuple[bool, bool] | None = None
         self._last_dub_style_key: tuple[bool, bool] | None = None
         self._wheel_filter = PreventInputScrollFilter(self)
@@ -295,6 +291,11 @@ class ControlBar(QWidget):
         self.vol_slider.installEventFilter(self._wheel_filter)
         self.vol_slider.valueChanged.connect(self._on_vol_slider_changed)
 
+        self.lbl_volume = QLabel("80%")
+        self.lbl_volume.setObjectName("VolumePercentLabel")
+        self.lbl_volume.setFixedWidth(38)
+        self.lbl_volume.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+
         self.btn_subs = self._make_icon_btn("UtilToggleBtn", 34, 32, 19, "Subtitles (V)", checkable=True)
         self.btn_subs.setChecked(True)
         self.btn_subs.clicked.connect(self.subtitles_clicked.emit)
@@ -323,6 +324,7 @@ class ControlBar(QWidget):
         row.addWidget(self.btn_speed)
         row.addWidget(self.btn_mute)
         row.addWidget(self.vol_slider)
+        row.addWidget(self.lbl_volume)
         row.addSpacing(2)
         row.addWidget(_make_divider(self))
         row.addSpacing(2)
@@ -375,6 +377,7 @@ class ControlBar(QWidget):
         self.btn_playlist.setIcon(make_icon("playlist", fg, 18, dis))
         self._refresh_play_icon()
         self._refresh_volume_icon()
+        self._refresh_volume_label()
         self._refresh_fullscreen_icon()
         self.set_dub_enabled(self._dub_enabled)
 
@@ -400,6 +403,20 @@ class ControlBar(QWidget):
         self._last_vol_icon_key = key
         self.btn_mute.setIcon(make_icon(name, self._fg_color(), 18, self._disabled_color()))
 
+    def _refresh_volume_label(self) -> None:
+        key = (self._volume, self._muted, self._is_dark)
+        if key == self._last_vol_lbl_key:
+            return
+        self._last_vol_lbl_key = key
+        self.lbl_volume.setText(f"{self._volume}%")
+        if self._muted or self._volume <= 0:
+            col = "#64748b" if self._is_dark else "#94a3b8"
+        else:
+            col = "#cbd5e1" if self._is_dark else "#475569"
+        self.lbl_volume.setStyleSheet(
+            f"QLabel#VolumePercentLabel {{ color: {col}; font-size: 11.5px; font-weight: 600; }}"
+        )
+
     def _refresh_fullscreen_icon(self) -> None:
         key = (self._fullscreen, self._is_dark)
         if key == self._last_fs_icon_key:
@@ -411,6 +428,7 @@ class ControlBar(QWidget):
     def _on_vol_slider_changed(self, val: int) -> None:
         self._volume = val
         self._refresh_volume_icon()
+        self._refresh_volume_label()
         self.volume_changed.emit(val)
 
     def set_media_loaded(self, has_media: bool) -> None:
@@ -492,10 +510,12 @@ class ControlBar(QWidget):
             self.vol_slider.setValue(self._volume)
             self.vol_slider.blockSignals(False)
         self._refresh_volume_icon()
+        self._refresh_volume_label()
 
     def set_muted(self, muted: bool) -> None:
         self._muted = bool(muted)
         self._refresh_volume_icon()
+        self._refresh_volume_label()
 
     def set_speed(self, spd: float) -> None:
         txt = f"{spd:.2g}×"

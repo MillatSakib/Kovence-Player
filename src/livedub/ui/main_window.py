@@ -1550,6 +1550,7 @@ class MainWindow(QMainWindow):
                 self.video_widget.unsetCursor()
             finally:
                 self._fullscreen_transitioning = False
+            self.video_widget._position_overlays()
             self.video_widget.update()
             self._autohide_timer.start(int(max(1, getattr(self.cfg.player, "controls_autohide_s", 2)) * 1000))
 
@@ -1614,6 +1615,7 @@ class MainWindow(QMainWindow):
             self.video_widget.setFocus(Qt.FocusReason.OtherFocusReason)
         finally:
             self._fullscreen_transitioning = False
+        self.video_widget._position_overlays()
         self.update()
         self.video_widget.update()
 

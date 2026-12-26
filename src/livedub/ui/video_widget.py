@@ -771,8 +771,9 @@ class VideoWidget(QWidget):
         self.loading_overlay.raise_()
         if self._raw_caption_dst or self._raw_caption_src:
             self._render_caption_cue()
-        else:
-            self._position_caption()
+        self._position_caption()
+        if self.caption_label.isVisible():
+            self.caption_label.raise_()
         self._position_toast()
         self._position_osd()
 

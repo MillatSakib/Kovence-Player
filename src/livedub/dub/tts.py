@@ -382,10 +382,10 @@ def _split_tts_sentences(text: str) -> list[str]:
     return []
 
 
-def _split_tts_clauses(text: str, max_chars: int = 85) -> list[str]:
+def _split_tts_clauses(text: str, max_chars: int = 110, max_utf8_bytes: int = 600) -> list[str]:
     """Split a single long/multi-clause sentence into sub-clauses when Edge rejects it whole."""
     cleaned = re.sub(r"\s+", " ", text).strip()
-    if len(cleaned) <= max_chars and len(cleaned.encode("utf-8")) <= 200:
+    if len(cleaned) <= max_chars and len(cleaned.encode("utf-8")) <= max_utf8_bytes:
         return []
 
     raw_parts = [
@@ -393,9 +393,11 @@ def _split_tts_clauses(text: str, max_chars: int = 85) -> list[str]:
         for p in re.split(r"(?<=[।?!—,;])\s+", cleaned)
         if p.strip()
     ]
+    part_char_cap = max(130, max_chars + 20)
+    part_byte_cap = max(700, max_utf8_bytes + 100)
     pieces: list[str] = []
     for part in raw_parts:
-        if len(part) <= 110 and len(part.encode("utf-8")) <= 260:
+        if len(part) <= part_char_cap and len(part.encode("utf-8")) <= part_byte_cap:
             pieces.append(part)
             continue
         words = part.split()
@@ -679,9 +681,11 @@ class EdgeTTSProvider(TTSProvider):
     """Edge TTS running on a dedicated background asyncio event loop thread."""
 
     _RETRY_DELAYS = (0.5, 1.5, 3.0)
+    _NO_AUDIO_RETRY_DELAYS = (0.85, 1.8, 3.2)
     _RATE_VOL_RE = re.compile(r"^[+-]\d+%$")
     _PITCH_RE = re.compile(r"^[+-]\d+Hz$")
-    _MIN_CONNECT_GAP_S = 0.09
+    _MIN_CONNECT_GAP_S = 0.14
+    _MAX_CONNECT_GAP_S = 1.40
 
     def __init__(self, concurrency: int = 3) -> None:
         self._concurrency = max(1, int(concurrency))
@@ -693,6 +697,12 @@ class EdgeTTSProvider(TTSProvider):
         self._closed = False
         self._sem: asyncio.Semaphore | None = None
         self._pace_lock: asyncio.Lock | None = None
+        self._slot_cv: asyncio.Condition | None = None
+        self._in_flight: int = 0
+        self._fail_streak: int = 0
+        self._ok_streak: int = 0
+        self._cur_gap_s: float = self._MIN_CONNECT_GAP_S
+        self._throttle_until: float = 0.0
         self._last_connect_ts: float = 0.0
         self._thread = threading.Thread(
             target=self._run_loop, name="EdgeTTSLoop", daemon=True
@@ -705,6 +715,7 @@ class EdgeTTSProvider(TTSProvider):
         asyncio.set_event_loop(self._loop)
         self._sem = asyncio.Semaphore(self._concurrency)
         self._pace_lock = asyncio.Lock()
+        self._slot_cv = asyncio.Condition()
         self._loop_ready.set()
         try:
             with self._loop_lock:
@@ -744,10 +755,83 @@ class EdgeTTSProvider(TTSProvider):
                 pass
             self._sem = None
             self._pace_lock = None
+            self._slot_cv = None
+            self._in_flight = 0
             self._loop_stopped.set()
 
-    async def _pace_connect(self, cancel_token: CancellationToken | None) -> None:
+    def _effective_concurrency(self) -> int:
+        """Keep full concurrency when healthy; throttle down calmly on NoAudioReceived bursts."""
         if self._concurrency <= 1:
+            return 1
+        if self._fail_streak >= 2:
+            return 1
+        if self._fail_streak == 1:
+            return max(1, min(2, self._concurrency - 1))
+        return self._concurrency
+
+    def _record_edge_outcome(self, ok: bool, *, is_drop_or_limit: bool = False) -> None:
+        """Adaptive AIMD health update (runs on EdgeTTSLoop thread)."""
+        if ok:
+            self._ok_streak += 1
+            self._cur_gap_s = max(self._MIN_CONNECT_GAP_S, self._cur_gap_s * 0.65)
+            if self._ok_streak >= 3:
+                self._fail_streak = 0
+                self._cur_gap_s = self._MIN_CONNECT_GAP_S
+                self._throttle_until = 0.0
+            elif self._fail_streak > 0:
+                self._fail_streak -= 1
+                self._throttle_until = min(self._throttle_until, time.monotonic() + 0.15)
+        elif is_drop_or_limit:
+            self._ok_streak = 0
+            self._fail_streak = min(6, self._fail_streak + 1)
+            self._cur_gap_s = min(self._MAX_CONNECT_GAP_S, max(0.45, self._cur_gap_s * 1.9))
+            cooldown_s = min(1.8, 0.45 * self._fail_streak)
+            self._throttle_until = max(self._throttle_until, time.monotonic() + cooldown_s)
+
+    @contextlib.asynccontextmanager
+    async def _acquire_edge_slot(self, cancel_token: CancellationToken | None):
+        """Acquire an adaptive concurrency slot without starving cancellation or shutdown."""
+        if self._slot_cv is None:
+            self._slot_cv = asyncio.Condition()
+        cv = self._slot_cv
+        acquired = False
+        try:
+            while True:
+                if self._closed or (cancel_token is not None and cancel_token.is_cancelled):
+                    raise CancelledError("EdgeTTS synthesis cancelled")
+                async with cv:
+                    if self._closed or (cancel_token is not None and cancel_token.is_cancelled):
+                        raise CancelledError("EdgeTTS synthesis cancelled")
+                    if self._in_flight < self._effective_concurrency():
+                        self._in_flight += 1
+                        acquired = True
+                        break
+                    try:
+                        await asyncio.wait_for(cv.wait(), timeout=0.10)
+                    except (TimeoutError, asyncio.TimeoutError):
+                        pass
+            yield
+        finally:
+            if acquired:
+                self._in_flight = max(0, self._in_flight - 1)
+                try:
+                    async with cv:
+                        cv.notify_all()
+                except Exception:
+                    pass
+
+    async def _sleep_cancellable(self, delay_s: float, cancel_token: CancellationToken | None) -> None:
+        end_t = time.monotonic() + max(0.0, delay_s)
+        while True:
+            if self._closed or (cancel_token is not None and cancel_token.is_cancelled):
+                raise CancelledError("EdgeTTS synthesis cancelled")
+            rem = end_t - time.monotonic()
+            if rem <= 0.0:
+                return
+            await asyncio.sleep(min(0.1, rem))
+
+    async def _pace_connect(self, cancel_token: CancellationToken | None) -> None:
+        if self._concurrency <= 1 and self._fail_streak == 0:
             return
         if self._pace_lock is None:
             self._pace_lock = asyncio.Lock()
@@ -755,9 +839,10 @@ class EdgeTTSProvider(TTSProvider):
             if self._closed or (cancel_token is not None and cancel_token.is_cancelled):
                 raise CancelledError("EdgeTTS synthesis cancelled")
             now = time.monotonic()
-            wait_s = (self._last_connect_ts + self._MIN_CONNECT_GAP_S) - now
+            target_ts = max(self._last_connect_ts + self._cur_gap_s, self._throttle_until)
+            wait_s = target_ts - now
             if wait_s > 0.0:
-                await asyncio.sleep(wait_s)
+                await self._sleep_cancellable(wait_s, cancel_token)
             self._last_connect_ts = time.monotonic()
 
     def _submit(self, coro) -> Future:
@@ -998,7 +1083,7 @@ class EdgeTTSProvider(TTSProvider):
                         tried_clause_split = True
                     split_parts = _cap_edge_split_parts(split_parts, max_parts=12)
                     part_chunks: list[bytes] = []
-                    async with self._sem:
+                    async with self._acquire_edge_slot(cancel_token):
                         for seg_part in split_parts:
                             part_to = _adaptive_edge_timeout(seg_part, attempt_timeout_s)
                             try:
@@ -1013,8 +1098,15 @@ class EdgeTTSProvider(TTSProvider):
                                     cancel_token=cancel_token,
                                     max_tries=1,
                                 )
+                                self._record_edge_outcome(True)
                                 part_chunks.append(b_part)
                             except Exception as part_exc:
+                                is_drop = (
+                                    _is_edge_no_audio_error(part_exc)
+                                    or isinstance(part_exc, (TimeoutError, asyncio.TimeoutError))
+                                )
+                                if is_drop:
+                                    self._record_edge_outcome(False, is_drop_or_limit=True)
                                 sub_clauses = (
                                     _cap_edge_split_parts(_split_tts_clauses(seg_part), max_parts=6)
                                     if is_sentence_mode
@@ -1027,21 +1119,21 @@ class EdgeTTSProvider(TTSProvider):
                                         len(sub_clauses),
                                     )
                                     for sub_c in sub_clauses:
-                                        part_chunks.append(
-                                            await self._save_edge_part_bytes(
-                                                edge_tts,
-                                                text=sub_c,
-                                                voice=voice,
-                                                rate=safe_rate,
-                                                pitch=safe_pitch,
-                                                volume=safe_vol,
-                                                part_timeout_s=_adaptive_edge_timeout(
-                                                    sub_c, attempt_timeout_s
-                                                ),
-                                                cancel_token=cancel_token,
-                                                max_tries=1,
-                                            )
+                                        sub_b = await self._save_edge_part_bytes(
+                                            edge_tts,
+                                            text=sub_c,
+                                            voice=voice,
+                                            rate=safe_rate,
+                                            pitch=safe_pitch,
+                                            volume=safe_vol,
+                                            part_timeout_s=_adaptive_edge_timeout(
+                                                sub_c, attempt_timeout_s
+                                            ),
+                                            cancel_token=cancel_token,
+                                            max_tries=1,
                                         )
+                                        self._record_edge_outcome(True)
+                                        part_chunks.append(sub_b)
                                 else:
                                     raise
                     pause_gap = 0.10 if is_sentence_mode else 0.0
@@ -1053,7 +1145,7 @@ class EdgeTTSProvider(TTSProvider):
                     )
                     self._validate_mp3_bytes_complete(raw_mp3, text, safe_rate)
                 else:
-                    async with self._sem:
+                    async with self._acquire_edge_slot(cancel_token):
                         if self._closed or (cancel_token is not None and cancel_token.is_cancelled):
                             raise CancelledError("EdgeTTS synthesis cancelled")
                         await self._pace_connect(cancel_token)
@@ -1071,6 +1163,7 @@ class EdgeTTSProvider(TTSProvider):
                             comm, per_try_timeout, _wb_stats=wb_stats
                         )
                         self._validate_mp3_bytes_complete(raw_mp3, text, safe_rate, wb_stats)
+                        self._record_edge_outcome(True)
 
                 if self._closed or (cancel_token is not None and cancel_token.is_cancelled):
                     raise CancelledError("EdgeTTS synthesis cancelled")
@@ -1091,19 +1184,20 @@ class EdgeTTSProvider(TTSProvider):
                 raise
             except Exception as exc:
                 last_exc = exc.with_traceback(None) if hasattr(exc, "with_traceback") else exc
+                is_no_audio = _is_edge_no_audio_error(exc)
+                if is_no_audio or isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+                    self._record_edge_outcome(False, is_drop_or_limit=True)
                 if attempt + 1 < total_attempts:
-                    delay = retry_delays[min(attempt, len(retry_delays) - 1)]
-                    if _is_edge_no_audio_error(exc):
-                        delay += random.uniform(0.10, 0.35)
+                    if is_no_audio:
+                        delay = self._NO_AUDIO_RETRY_DELAYS[min(attempt, len(self._NO_AUDIO_RETRY_DELAYS) - 1)]
+                        delay += random.uniform(0.15, 0.40)
+                    else:
+                        delay = retry_delays[min(attempt, len(retry_delays) - 1)]
                     logger.warning(
                         "EdgeTTS attempt %d/%d failed (%s); retrying in %.1fs",
                         attempt + 1, total_attempts, str(exc) or type(exc).__name__, delay,
                     )
-                    steps = max(1, int(delay / 0.1))
-                    for _ in range(steps):
-                        if self._closed or (cancel_token is not None and cancel_token.is_cancelled):
-                            raise CancelledError("EdgeTTS retry cancelled")
-                        await asyncio.sleep(0.1)
+                    await self._sleep_cancellable(delay, cancel_token)
         assert last_exc is not None
         if isinstance(last_exc, (TimeoutError, asyncio.TimeoutError)) and not str(last_exc):
             raise TimeoutError("EdgeTTS synthesis timed out") from last_exc
@@ -1373,7 +1467,7 @@ class EdgeTTSProvider(TTSProvider):
                     part_paths: list[Path] = []
                     part_seq = 0
                     try:
-                        async with self._sem:
+                        async with self._acquire_edge_slot(cancel_token):
                             for seg_part in split_parts:
                                 part_to = _adaptive_edge_timeout(seg_part, attempt_timeout_s)
                                 p_path = out_path.with_name(
@@ -1392,8 +1486,14 @@ class EdgeTTSProvider(TTSProvider):
                                         part_timeout_s=part_to,
                                         cancel_token=cancel_token,
                                     )
+                                    self._record_edge_outcome(True)
                                     part_paths.append(p_path)
                                 except Exception as part_exc:
+                                    if (
+                                        _is_edge_no_audio_error(part_exc)
+                                        or isinstance(part_exc, (TimeoutError, asyncio.TimeoutError))
+                                    ):
+                                        self._record_edge_outcome(False, is_drop_or_limit=True)
                                     # If one single sentence inside a multi-sentence split is still too big/rejected,
                                     # fall back to sub-clauses for only that sentence before giving up.
                                     sub_clauses = _split_tts_clauses(seg_part) if is_sentence_mode else []
@@ -1421,6 +1521,7 @@ class EdgeTTSProvider(TTSProvider):
                                                 ),
                                                 cancel_token=cancel_token,
                                             )
+                                            self._record_edge_outcome(True)
                                             part_paths.append(sub_p)
                                     else:
                                         raise
@@ -1439,7 +1540,7 @@ class EdgeTTSProvider(TTSProvider):
                         for p in part_paths:
                             p.unlink(missing_ok=True)
                 else:
-                    async with self._sem:
+                    async with self._acquire_edge_slot(cancel_token):
                         if self._closed or (cancel_token is not None and cancel_token.is_cancelled):
                             raise CancelledError("EdgeTTS synthesis cancelled")
                         await self._pace_connect(cancel_token)
@@ -1453,6 +1554,7 @@ class EdgeTTSProvider(TTSProvider):
                             boundary="WordBoundary",
                         )
                         await asyncio.wait_for(comm.save(str(tmp_path)), timeout=per_try_timeout)
+                        self._record_edge_outcome(True)
 
                 if self._closed or (cancel_token is not None and cancel_token.is_cancelled):
                     raise CancelledError("EdgeTTS synthesis cancelled")
@@ -1470,19 +1572,20 @@ class EdgeTTSProvider(TTSProvider):
             except Exception as exc:
                 last_exc = exc.with_traceback(None) if hasattr(exc, "with_traceback") else exc
                 tmp_path.unlink(missing_ok=True)
+                is_no_audio = _is_edge_no_audio_error(exc)
+                if is_no_audio or isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+                    self._record_edge_outcome(False, is_drop_or_limit=True)
                 if attempt + 1 < total_attempts:
-                    delay = retry_delays[min(attempt, len(retry_delays) - 1)]
-                    if _is_edge_no_audio_error(exc):
-                        delay += random.uniform(0.10, 0.35)
+                    if is_no_audio:
+                        delay = self._NO_AUDIO_RETRY_DELAYS[min(attempt, len(self._NO_AUDIO_RETRY_DELAYS) - 1)]
+                        delay += random.uniform(0.15, 0.40)
+                    else:
+                        delay = retry_delays[min(attempt, len(retry_delays) - 1)]
                     logger.warning(
                         "EdgeTTS attempt %d/%d failed (%s); retrying in %.1fs",
                         attempt + 1, total_attempts, str(exc) or type(exc).__name__, delay,
                     )
-                    steps = max(1, int(delay / 0.1))
-                    for _ in range(steps):
-                        if self._closed or (cancel_token is not None and cancel_token.is_cancelled):
-                            raise CancelledError("EdgeTTS retry cancelled")
-                        await asyncio.sleep(0.1)
+                    await self._sleep_cancellable(delay, cancel_token)
         assert last_exc is not None
         if isinstance(last_exc, (TimeoutError, asyncio.TimeoutError)) and not str(last_exc):
             raise TimeoutError("EdgeTTS synthesis timed out") from last_exc
@@ -2175,10 +2278,11 @@ class AutoTTSProvider:
         if abs(target_pct - base_pct) <= 6:
             return clean_base
 
-        # Quantize to 2% steps for cache hit reuse while never dragging voice below min_audio_speed
+        # Cap EdgeTTS SSML rate at +40% so neural voices avoid high-rate NoAudioReceived drops
+        # (overflow above +40% is handled smoothly by audio fitting / playback tempo).
         target_pct = int(round(target_pct / 2.0) * 2)
         min_pct = max(-35, int(math.ceil(round((min_a * base_mult - 1.0) * 100.0, 6))))
-        max_pct = min(50, int(math.floor(round((max_a * base_mult - 1.0) * 100.0, 6))))
+        max_pct = min(40, int(math.floor(round((max_a * base_mult - 1.0) * 100.0, 6))))
         if min_pct > max_pct:
             min_pct = max_pct
         target_pct = max(min_pct, min(max_pct, target_pct))

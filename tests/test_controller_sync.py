@@ -1055,61 +1055,204 @@ def test_dynamic_closed_loop_tempo_video_speed_and_stale_eof_guard(tmp_path: Pat
     ctrl._waiting_for_startup = False
     ctrl._replan_remaining(from_pos=1.0)
 
-    # 1. Start s1; simulate runtime audio drift so remaining unscaled speech is 4.5s with only ~3.8s left
+    # 1. Start s1; simulate runtime audio drift so remaining unscaled speech is 4.5s with only ~3.8s left.
+    # Smooth slew-rate ramping must NOT snap instantaneously on tick 1, and must converge cleanly over ~1s.
     ctrl._on_tick()
     assert dub_player.played == [1]
     dub_player.rem_audio = 4.5
     mpv.time_pos = 2.0  # next seg at 6.0 -> avail_wall = 4.0 - 0.22 = 3.78s -> needed ~ 1.19x
-    ctrl._on_tick()
-    assert 1.15 <= s1.plan.tempo <= 1.40
-    assert dub_player.cur_tempo == pytest.approx(s1.plan.tempo)
+    ctrl._last_tempo_tick_ts = 0.0
+    import livedub.dub.controller as ctrl_mod
+    orig_mono = ctrl_mod.time.monotonic
+    fake_t = [100.0]
+    ctrl_mod.time.monotonic = lambda: fake_t[0]
+    try:
+        ctrl._last_tempo_tick_ts = 100.0
+        fake_t[0] += 0.04
+        ctrl._on_tick()
+        assert 1.00 <= s1.plan.tempo <= 1.05  # smooth gradual ramp (never instant 1.19x jump!)
+        for _ in range(30):
+            fake_t[0] += 0.04
+            ctrl._on_tick()
+        assert 1.15 <= s1.plan.tempo <= 1.25
+        assert dub_player.cur_tempo == pytest.approx(s1.plan.tempo, abs=0.02)
 
-    # 2. If active speech overflows past s2.src_start (6.0) in slow_video mode, video smoothly slows to 0.80x
-    dub_player.rem_audio = 1.2
-    mpv.time_pos = 6.2
-    ctrl._on_tick()
-    assert mpv.speed == pytest.approx(0.80)
-    assert ctrl._holding_video is False
-    # Audio tempo smoothly ramps toward max_audio_speed (1.40x) without cutting off active clip!
-    assert dub_player.cur_tempo == pytest.approx(1.40)
+        # 2. If active speech overflows past s2.src_start (6.0) in slow_video mode, video smoothly slows to 0.80x
+        dub_player.rem_audio = 1.2
+        mpv.time_pos = 6.2
+        prev_tempo = s1.plan.tempo
+        fake_t[0] += 0.04
+        ctrl._on_tick()
+        assert mpv.speed == pytest.approx(0.80)
+        assert ctrl._holding_video is False
+        assert prev_tempo < s1.plan.tempo < 1.40  # ramping up urgently without abrupt single-tick snap
+        for _ in range(25):
+            fake_t[0] += 0.04
+            ctrl._on_tick()
+        assert dub_player.cur_tempo == pytest.approx(1.40)
 
-    # 3. Transition to s2 at 6.3s: video uses adaptive fast-forward [6.0..10.5] and dynamic guard adjusts
-    # factor cleanly when remaining audio changes, then stale queued finished(1) is ignored completely.
+        # 3. Transition to s2 at 6.3s: video uses adaptive fast-forward [6.0..10.5] and dynamic guard adjusts
+        # factor cleanly when remaining audio changes, then stale queued finished(1) is ignored completely.
+        dub_player.is_idle = True
+        dub_player.rem_audio = None
+        mpv.time_pos = 6.3
+        ctrl._on_tick()
+        assert ctrl._active_seg is not None and ctrl._active_seg.id == 2
+        assert dub_player.played[-1] == 2
+        assert 1.15 <= mpv.speed <= 1.25  # adaptive fast-forward (~1.21x) for [6.0..10.5]
+
+        dub_player.rem_audio = 3.5
+        fake_t[0] += 0.04
+        ctrl._on_tick()
+        assert 1.05 <= mpv.speed <= 1.18  # clamped dynamically for 0.3s late start so video waits for s2
+
+        captions: list[tuple[str, str]] = []
+        ctrl.caption_changed.connect(lambda d, s: captions.append((d, s)))
+        ctrl._pending_clip = s3
+        dub_player.is_idle = False
+        ctrl._on_dub_clip_finished(1)  # stale queued signal for old seg 1!
+        assert ctrl._active_seg.id == 2
+        assert dub_player.played[-1] == 2  # must NOT cut off s2 to start s3!
+        ctrl._on_caption_hide_timeout()
+        assert captions == []  # stale timer must NOT wipe s2 captions!
+
+        # 4. In pause_video mode with max_video_speed=1.50, active fast-forward clamps so video never
+        # outruns still-speaking active clip, and live update_config(tempo/overflow) applies cleanly
+        cfg.dub.overflow_strategy = "pause_video"
+        ctrl.update_config(cfg)
+        dub_player.is_idle = False
+        dub_player.rem_audio = 5.0
+        dub_player.cur_tempo = 1.0
+        s2.plan.tempo = 1.0
+        ctrl._last_applied_tempo = 1.0
+        s3.plan.slow = Slow(from_t=6.0, to_t=10.5, factor=1.50)
+        mpv.time_pos = 7.0  # 3.5s left until s3(10.5), but dub audio still needs 5.0s -> safe max v <= 1.0!
+        fake_t[0] += 0.04
+        ctrl._on_tick()
+        assert mpv.speed == pytest.approx(1.0)
+        assert 1.00 < s2.plan.tempo < 1.10  # smooth ramp start, never jarring instant 1.40x snap
+        for _ in range(50):
+            fake_t[0] += 0.04
+            ctrl._on_tick()
+        assert s2.plan.tempo == pytest.approx(1.40)
+    finally:
+        ctrl_mod.time.monotonic = orig_mono
+
+
+def test_backward_mid_clip_seek_plays_proportional_slice_at_natural_speed(tmp_path: Path):
+    """Seeking back 5s into a 15s sentence [20..35s] -> 30s plays only the last ~5s slice near 1.0x."""
+    import pytest
+    from livedub.dub.planner import compute_mid_clip_seek_offset, compute_smooth_tempo_step
+
+    _ = QCoreApplication.instance() or QCoreApplication([])
+    cfg = AppConfig()
+    cfg.dub.enabled = True
+    cfg.dub.min_audio_speed = 0.85
+    cfg.dub.max_audio_speed = 1.40
+    cfg.dub.max_video_speed = 1.00
+    cfg.dub.overflow_strategy = "slow_video"
+
+    # Unit check: proportional offset & sentence boundary snap (3 sentences over 15s -> snap to 10.0s)
+    three_sents = "প্রথম বাক্য এখানে আছে। দ্বিতীয় বাক্য মাঝখানে আছে। তৃতীয় বাক্য শেষে আছে।"
+    off_snap = compute_mid_clip_seek_offset(20.0, 35.0, 15.0, 30.0, three_sents)
+    assert off_snap is not None and 9.0 <= off_snap <= 11.0
+    # Landing near the very start plays full sentence from 0.0s
+    assert compute_mid_clip_seek_offset(20.0, 35.0, 15.0, 20.4, three_sents) == 0.0
+    # Landing in the final < 0.45s tail returns None (skip tiny fragment)
+    assert compute_mid_clip_seek_offset(20.0, 35.0, 15.0, 34.7, three_sents) is None
+
+    # Smooth ramp down when audio gets ahead of video
+    nxt_down, des_down = compute_smooth_tempo_step(
+        1.25, rem_audio_s=2.0, avail_wall_s=2.8, dt_s=0.04,
+        min_audio_speed=0.85, max_audio_speed=1.40, max_video_speed=1.00,
+    )
+    assert des_down == pytest.approx(0.85)
+    assert 1.23 <= nxt_down < 1.25  # gentle step down, never instant drop
+
+    class _OffsetDubPlayer(_FakeDubPlayer):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls: list[tuple[int, float, float]] = []
+
+        def play(
+            self,
+            seg_id: int,
+            path: Path | None = None,
+            tempo: float = 1.0,
+            volume: int = 100,
+            *,
+            start_offset_s: float = 0.0,
+            known_duration: float | None = None,
+        ) -> None:
+            self.calls.append((seg_id, tempo, start_offset_s))
+            self.played.append(seg_id)
+            self.is_idle = False
+
+    mpv = _FakeMpv()
+    mpv.time_pos = 35.0
+    dub_player = _OffsetDubPlayer()
+    duck = MagicMock()
+    timeline = DubTimeline()
+    timeline._asr_until = 50.0
+    timeline._finished = True
+    pipeline = MagicMock()
+    pipeline.generation = 1
+    pipeline.is_degraded = False
+    pipeline._duration = 50.0
+
+    c1 = tmp_path / "long_seg.mp3"
+    c2 = tmp_path / "next_seg.mp3"
+    c1.write_bytes(b"1")
+    c2.write_bytes(b"2")
+
+    s1 = DubSegment(
+        id=1, src_start=20.0, src_end=35.0, src_text="Long sentence.", dst_text=three_sents,
+        clip_path=c1, clip_duration=15.0, status="ready",
+    )
+    s2 = DubSegment(
+        id=2, src_start=35.5, src_end=40.0, src_text="Next.", dst_text="পরের বাক্য।",
+        clip_path=c2, clip_duration=4.0, status="ready",
+    )
+    timeline.add_segments([s1, s2])
+
+    ctrl = SyncController(cfg, mpv, dub_player, duck, timeline, pipeline)
+    ctrl._active = True
+    ctrl._waiting_for_startup = False
+    cap_progs: list[float] = []
+    ctrl.caption_progress_changed.connect(cap_progs.append)
+
+    # 1. Seek back 5s from 35s to 30s -> starts near 10s offset, tempo ~1.0x, caption jumps to ~0.67
+    assert ctrl.handle_seek(30.0, "v.mp4", 50.0, 0) is True
+    mpv.time_pos = 30.0
+    ctrl._on_tick()
+    assert dub_player.calls
+    seg_id, tempo, off = dub_player.calls[-1]
+    assert seg_id == 1
+    assert 9.0 <= off <= 11.0
+    assert 0.85 <= tempo <= 1.15  # NOT rushed at 1.40x!
+    assert cap_progs and 0.60 <= cap_progs[-1] <= 0.75
+
+    # 2. Seek back another 5s to 25s -> recomputes offset near 5s cleanly (never stuck/skipped)
     dub_player.is_idle = True
-    dub_player.rem_audio = None
-    mpv.time_pos = 6.3
+    assert ctrl.handle_seek(25.0, "v.mp4", 50.0, 0) is True
+    mpv.time_pos = 25.0
     ctrl._on_tick()
-    assert ctrl._active_seg is not None and ctrl._active_seg.id == 2
-    assert dub_player.played[-1] == 2
-    assert 1.15 <= mpv.speed <= 1.25  # adaptive fast-forward (~1.21x) for [6.0..10.5]
+    assert dub_player.calls[-1][0] == 1
+    assert 4.0 <= dub_player.calls[-1][2] <= 6.0
 
-    dub_player.rem_audio = 3.5
+    # 3. Seek back to 20s -> plays full sentence cleanly from 0.0s
+    dub_player.is_idle = True
+    assert ctrl.handle_seek(20.0, "v.mp4", 50.0, 0) is True
+    mpv.time_pos = 20.0
     ctrl._on_tick()
-    assert 1.05 <= mpv.speed <= 1.18  # clamped dynamically for 0.3s late start so video waits for s2
+    assert dub_player.calls[-1][0] == 1
+    assert dub_player.calls[-1][2] == 0.0
 
-    captions: list[tuple[str, str]] = []
-    ctrl.caption_changed.connect(lambda d, s: captions.append((d, s)))
-    ctrl._pending_clip = s3
-    dub_player.is_idle = False
-    ctrl._on_dub_clip_finished(1)  # stale queued signal for old seg 1!
-    assert ctrl._active_seg.id == 2
-    assert dub_player.played[-1] == 2  # must NOT cut off s2 to start s3!
-    ctrl._on_caption_hide_timeout()
-    assert captions == []  # stale timer must NOT wipe s2 captions!
+    # 4. Seek to 34.7s (tiny 0.3s tail) -> skips s1 cleanly instead of clipped fragment
+    dub_player.is_idle = True
+    assert ctrl.handle_seek(34.7, "v.mp4", 50.0, 0) is True
+    assert 1 in ctrl._played_ids
 
-    # 4. In pause_video mode with max_video_speed=1.50, active fast-forward clamps so video never
-    # outruns still-speaking active clip, and live update_config(tempo/overflow) applies cleanly
-    cfg.dub.overflow_strategy = "pause_video"
-    ctrl.update_config(cfg)
-    dub_player.is_idle = False
-    dub_player.rem_audio = 5.0
-    dub_player.cur_tempo = 1.0
-    s2.plan.tempo = 1.0
-    s3.plan.slow = Slow(from_t=6.0, to_t=10.5, factor=1.50)
-    mpv.time_pos = 7.0  # 3.5s left until s3(10.5), but dub audio still needs 5.0s -> safe max v <= 1.0!
-    ctrl._on_tick()
-    assert mpv.speed == pytest.approx(1.0)
-    assert s2.plan.tempo == pytest.approx(1.40)  # dynamically sped up toward max_audio_speed
 
 
 

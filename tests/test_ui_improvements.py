@@ -2652,23 +2652,35 @@ def test_settings_dialog_custom_thinking_off_json_presets_validation_and_live_te
         cache.close()
 
 
-def test_volume_slider_drags_from_anywhere_on_track(qapp):
+def test_volume_slider_drags_from_anywhere_on_track(qapp, monkeypatch):
     from PySide6.QtCore import QEvent, QPointF, Qt
-    from PySide6.QtGui import QMouseEvent
+    from PySide6.QtGui import QEnterEvent, QMouseEvent
+    from PySide6.QtWidgets import QToolTip
 
     from livedub.ui.control_bar import ControlBar, VolumeSlider
+
+    tooltip_calls: list[str] = []
+    monkeypatch.setattr(QToolTip, "showText", lambda *_a, **_kw: tooltip_calls.append("shown"))
 
     bar = ControlBar()
     assert isinstance(bar.vol_slider, VolumeSlider)
     emitted: list[int] = []
     bar.volume_changed.connect(emitted.append)
     bar.set_volume(130)  # knob at rightmost / last position
+    assert bar.lbl_volume.text() == "130%"
+    assert bar.lbl_volume.minimumWidth() >= 36
+    assert bar.lbl_volume.maximumWidth() == bar.lbl_volume.minimumWidth()
     sld = bar.vol_slider
-    sld.resize(96, 24)
+    sld.resize(96, 28)
 
     def _ev(kind: QEvent.Type, x: float, y: float, buttons: Qt.MouseButton) -> QMouseEvent:
         pt = QPointF(x, y)
         return QMouseEvent(kind, pt, pt, Qt.MouseButton.LeftButton, buttons, Qt.KeyboardModifier.NoModifier)
+
+    # Hover must never trigger a floating percentage toast
+    sld.enterEvent(QEnterEvent(QPointF(40.0, 14.0), QPointF(40.0, 14.0), QPointF(40.0, 14.0)))
+    sld.mouseMoveEvent(_ev(QEvent.Type.MouseMove, 40.0, 14.0, Qt.MouseButton.NoButton))
+    assert tooltip_calls == []
 
     # Press far behind/left of the round knob (and above the groove) -> jumps & enters drag mode immediately
     sld.mousePressEvent(_ev(QEvent.Type.MouseButtonPress, 24.0, 2.0, Qt.MouseButton.LeftButton))
@@ -2676,26 +2688,37 @@ def test_volume_slider_drags_from_anywhere_on_track(qapp):
     assert sld.isSliderDown() is True
     v_press = sld.value()
     assert 20 <= v_press <= 35
+    assert bar.lbl_volume.text() == f"{v_press}%"
 
     # Drag forward smoothly toward middle-right
-    sld.mouseMoveEvent(_ev(QEvent.Type.MouseMove, 58.0, 12.0, Qt.MouseButton.LeftButton))
+    sld.mouseMoveEvent(_ev(QEvent.Type.MouseMove, 58.0, 14.0, Qt.MouseButton.LeftButton))
     v_mid = sld.value()
     assert v_mid > v_press
+    assert bar.lbl_volume.text() == f"{v_mid}%"
 
     # Drag past right edge -> clamps cleanly to 130
-    sld.mouseMoveEvent(_ev(QEvent.Type.MouseMove, 140.0, 12.0, Qt.MouseButton.LeftButton))
+    sld.mouseMoveEvent(_ev(QEvent.Type.MouseMove, 140.0, 14.0, Qt.MouseButton.LeftButton))
     assert sld.value() == 130
+    assert bar.lbl_volume.text() == "130%"
 
     # Drag past left edge -> clamps cleanly to 0
-    sld.mouseMoveEvent(_ev(QEvent.Type.MouseMove, -20.0, 12.0, Qt.MouseButton.LeftButton))
+    sld.mouseMoveEvent(_ev(QEvent.Type.MouseMove, -20.0, 14.0, Qt.MouseButton.LeftButton))
     assert sld.value() == 0
+    assert bar.lbl_volume.text() == "0%"
 
     # Release at ~50%
-    sld.mouseReleaseEvent(_ev(QEvent.Type.MouseButtonRelease, 48.0, 12.0, Qt.MouseButton.NoButton))
+    sld.mouseReleaseEvent(_ev(QEvent.Type.MouseButtonRelease, 48.0, 14.0, Qt.MouseButton.NoButton))
     assert sld._dragging is False
     assert sld.isSliderDown() is False
     assert 60 <= sld.value() <= 70
+    assert bar.lbl_volume.text() == f"{sld.value()}%"
     assert emitted[-1] == sld.value()
+    assert tooltip_calls == []
+
+    # Muted state keeps numeric label intact and dims cleanly across themes
+    bar.set_muted(True)
+    assert bar.lbl_volume.text() == f"{sld.value()}%"
+    bar.set_muted(False)
 
     # Verify custom paint runs cleanly in both dark and light modes
     bar.refresh_theme(True)
@@ -2767,11 +2790,37 @@ def test_long_subtitle_paginates_to_max_two_lines_and_advances(qapp):
         vw.close()
 
 
+def test_caption_repositions_instantly_on_fullscreen_and_small_screen_resize(qapp):
+    """Unchanged caption text must instantly follow bottom-center when resizing 960x540 <-> 1920x1080."""
+    from livedub.ui.video_widget import VideoWidget
 
+    vw = VideoWidget(prefer_render_context=False)
+    try:
+        vw.resize(960, 540)
+        vw.show()
+        qapp.processEvents()
+        vw.set_caption("তবে একটা কথা উল্লেখ করা দরকার।")
+        assert vw.caption_label.isVisible()
 
+        small_geom = vw.caption_label.geometry()
+        assert small_geom.bottom() + 1 == 540 - 22
+        assert abs(small_geom.center().x() - 480) <= 2
 
+        # Small -> Fullscreen (same text, cue unchanged)
+        vw.resize(1920, 1080)
+        qapp.processEvents()
+        fs_geom = vw.caption_label.geometry()
+        assert fs_geom.bottom() + 1 == 1080 - 22
+        assert abs(fs_geom.center().x() - 960) <= 2
 
-
-
-
+        # Fullscreen -> Small (must never stay below control bar / clipped past 540)
+        vw.resize(960, 540)
+        qapp.processEvents()
+        back_geom = vw.caption_label.geometry()
+        assert back_geom.bottom() + 1 == 540 - 22
+        assert back_geom.bottom() < 540
+        assert abs(back_geom.center().x() - 480) <= 2
+    finally:
+        vw.shutdown()
+        vw.close()
 
