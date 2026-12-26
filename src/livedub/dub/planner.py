@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 
 from .timeline import ClipPlan, DubSegment, Slow
 
@@ -256,7 +257,7 @@ def plan_segments(
         st.pending_slow = None
 
         need = float(seg.clip_duration or 0.0)
-        if need <= 0.0:
+        if not math.isfinite(need) or need <= 0.0:
             seg.plan = ClipPlan(start=s, tempo=1.0, hold=0.0, slow=slow)
             continue
 
@@ -273,14 +274,18 @@ def plan_segments(
             else:  # slow_video
                 win_start = max(st.prev_start, st.win_floor)
                 win = max(0.0, s - win_start)
-                r = win / (win + lateness) if win > 0.0 else 0.0
-                if win > 0.0 and r >= min_video_speed:
-                    slow = Slow(from_t=win_start, to_t=s, factor=r)
+                # Credit only incremental slowdown beyond any stretch already applied by `slow`
+                already_factor = slow.factor if (slow is not None and slow.factor > 0.0) else 1.0
+                already_stretch = win * max(0.0, (1.0 / already_factor) - 1.0)
+                max_stretch = win * max(0.0, (1.0 / min_video_speed) - 1.0)
+                extra_stretch = max(0.0, max_stretch - already_stretch)
+                if win > 0.0 and lateness <= extra_stretch:
+                    eff_factor = min(already_factor, win / (win + already_stretch + lateness))
+                    slow = Slow(from_t=win_start, to_t=s, factor=max(min_video_speed, eff_factor))
                 else:
-                    if win > 0.0:
+                    if win > 0.0 and already_factor > min_video_speed:
                         slow = Slow(from_t=win_start, to_t=s, factor=min_video_speed)
-                    stretched = win * (1.0 / min_video_speed - 1.0)
-                    hold = max(0.0, lateness - stretched)
+                    hold = max(0.0, lateness - extra_stretch)
             lateness = 0.0  # corrected
 
         start = s + lateness

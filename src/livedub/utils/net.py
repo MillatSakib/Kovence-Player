@@ -15,8 +15,12 @@ _CA_CACHED: str | bool | object = _CA_SENTINEL
 
 
 def get_ca_bundle() -> str | bool:
-    """Return certifi CA bundle path when available (fixes Windows SSL in Edge TTS/requests)."""
+    """Return custom env CA bundle or certifi bundle when present (fixes Windows SSL)."""
     global _CA_CACHED
+    for env_key in ("REQUESTS_CA_BUNDLE", "SSL_CERT_FILE"):
+        env_val = (os.environ.get(env_key) or "").strip()
+        if env_val and os.path.isfile(env_val):
+            return env_val
     if _CA_CACHED is not _CA_SENTINEL:
         return _CA_CACHED  # type: ignore[return-value]
     with _CA_LOCK:
@@ -25,7 +29,8 @@ def get_ca_bundle() -> str | bool:
         try:
             import certifi
 
-            _CA_CACHED = certifi.where()
+            ca_path = certifi.where()
+            _CA_CACHED = ca_path if (ca_path and os.path.isfile(ca_path)) else True
         except Exception:
             _CA_CACHED = True
         return _CA_CACHED  # type: ignore[return-value]
@@ -36,9 +41,19 @@ def create_session(timeout: int = 15) -> requests.Session:
     import requests
     from requests.adapters import HTTPAdapter
 
+    class _TimeoutHTTPAdapter(HTTPAdapter):
+        def __init__(self, default_timeout: int, *args, **kwargs):
+            self._default_timeout = default_timeout
+            super().__init__(*args, **kwargs)
+
+        def send(self, request, **kwargs):
+            if kwargs.get("timeout") is None:
+                kwargs["timeout"] = self._default_timeout
+            return super().send(request, **kwargs)
+
     session = requests.Session()
     session.trust_env = True  # honors HTTP_PROXY, HTTPS_PROXY, NO_PROXY
-    adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+    adapter = _TimeoutHTTPAdapter(timeout, pool_connections=16, pool_maxsize=16)
     session.mount("http://", adapter)
     session.mount("https://", adapter)
     ca = get_ca_bundle()

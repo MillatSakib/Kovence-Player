@@ -32,6 +32,7 @@ class LoadingOverlay(QWidget):
 
         self._stage_key = "dub.stage.model"
         self._label = QLabel(tr(self._stage_key))
+        self._label.setTextFormat(Qt.TextFormat.PlainText)
         self._elapsed_label = QLabel("0 s")
         self._btn_skip = QPushButton(tr("dub.play_without"))
         self._btn_skip.clicked.connect(self.play_without_dub_clicked.emit)

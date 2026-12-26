@@ -142,6 +142,7 @@ class SyncController(QObject):
 
     def set_user_mute(self, muted: bool) -> None:
         self._user_muted = bool(muted)
+        self._duck.set_user_mute(self._user_muted)
         self._dub_player.set_mute(self._user_muted)
         self._sync_original_mute()
 
@@ -184,7 +185,12 @@ class SyncController(QObject):
         self._eof_pending = False
         self._user_paused = False
         self._waiting_for_startup = True
-        self._user_speed = self._mpv.speed
+        self._retry_timer.stop()
+        try:
+            spd_raw = float(self._mpv.speed or 1.0)
+        except (TypeError, ValueError):
+            spd_raw = 1.0
+        self._user_speed = max(0.25, spd_raw if math.isfinite(spd_raw) else 1.0)
         self._speed_suspended = self._user_speed > 2.0
 
         self._set_state("loading")
@@ -237,7 +243,7 @@ class SyncController(QObject):
             return
         pos = self._effective_media_pos()
         keep_before = self._active_seg.src_end if self._active_seg else pos
-        self._queue = self._timeline.registry.get_ready_from(pos)
+        self._replan_remaining(from_pos=pos)
         self._pending_clip = None
         self._holding_video = False
         self._pipeline.start(
@@ -364,6 +370,7 @@ class SyncController(QObject):
                 self._cfg.dub.original_volume_otherwise,
                 dub_active=False,
             )
+            self._sync_original_mute()
             self.toast_requested.emit("dub.speed_suspended")
         elif self._user_speed <= 2.0 and self._speed_suspended:
             self._speed_suspended = False
@@ -373,6 +380,7 @@ class SyncController(QObject):
                 self._cfg.dub.original_volume_otherwise,
                 dub_active=True,
             )
+            self._sync_original_mute()
             self._replan_remaining()
             self._sync_active_clip_tempo(self._effective_media_pos())
             self.toast_requested.emit("dub.speed_resumed")
@@ -385,7 +393,7 @@ class SyncController(QObject):
 
     def handle_eof(self) -> bool:
         """Return True if dubbing still has a clip playing or queued and EOF should wait."""
-        if not self._active:
+        if not self._active or self._speed_suspended:
             return False
         has_remaining = (
             not self._dub_player.is_idle
@@ -543,7 +551,7 @@ class SyncController(QObject):
                 nxt.src_start <= self._timeline.barrier_position() + 0.5
                 or nxt.src_start <= eff_pos + max(15.0, float(self._cfg.dub.startup_window_seconds))
             )
-            if not has_earlier_in_progress and near_playhead:
+            if not has_earlier_in_progress and near_playhead and not self._speed_suspended and not self._pipeline.is_degraded:
                 self._waiting_for_startup = False
                 self._buffering = False
                 self.buffering_changed.emit(False)
@@ -581,7 +589,7 @@ class SyncController(QObject):
             self.status_message.emit("Dubbing active")
         if was_waiting or not self._user_paused:
             self._mpv.play()
-            if self._dub_player.is_idle and self._queue:
+            if not self._speed_suspended and self._dub_player.is_idle and self._queue:
                 nxt = self._queue[0]
                 if nxt.src_start <= eff_pos + 1.0:
                     self._pending_clip = None
@@ -600,6 +608,7 @@ class SyncController(QObject):
                 self._cfg.dub.original_volume_otherwise,
                 dub_active=False,
             )
+            self._sync_original_mute()
             if not self._retry_timer.isActive():
                 self._retry_timer.start()
         else:
@@ -611,6 +620,7 @@ class SyncController(QObject):
                 self._cfg.dub.original_volume_otherwise,
                 dub_active=not self._speed_suspended,
             )
+            self._sync_original_mute()
 
     def _on_degraded_retry(self) -> None:
         if not self._active or not self._pipeline.is_degraded:
@@ -683,6 +693,8 @@ class SyncController(QObject):
 
     def _start_clip(self, seg: DubSegment) -> None:
         if not seg.has_audio() or seg.plan is None:
+            if seg in self._queue:
+                self._queue.remove(seg)
             return
         self._active_seg = seg
         self._played_ids.add(seg.id)
@@ -744,12 +756,13 @@ class SyncController(QObject):
         # 1. Underrun / Buffering hysteresis with Hard Synchronization Barrier
         has_playable_ahead = bool(self._queue) and (self._queue[-1].src_end - media_pos) >= 2.0
         # Exit buffering OUTSIDE `if not forward_done:` so finishing the pipeline never deadlocks `_buffering=True`!
+        dur_total = float(getattr(self._pipeline, "_duration", 0.0) or 0.0)
         if self._buffering:
             if (
                 forward_done
                 or ahead >= float(self._cfg.dub.resume_lookahead_seconds)
                 or has_playable_ahead
-                or barrier >= self._pipeline._duration - 0.5
+                or (dur_total > 0.0 and barrier >= dur_total - 0.5)
             ):
                 self._buffering = False
                 self._set_state("ready")
@@ -764,7 +777,7 @@ class SyncController(QObject):
             if (
                 not has_playable_ahead
                 and media_pos >= barrier - 0.20
-                and barrier < self._pipeline._duration - 0.5
+                and (dur_total <= 0.0 or barrier < dur_total - 0.5)
             ):
                 self._buffering = True
                 self._set_state("buffering")

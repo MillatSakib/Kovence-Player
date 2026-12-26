@@ -820,12 +820,9 @@ class SettingsDialog(QDialog):
 
     @staticmethod
     def _has_ai_endpoint_creds(base_url: str, model: str, api_key: str) -> bool:
-        b = base_url.strip()
-        m = model.strip()
-        if not b or not m:
-            return False
-        low = b.lower()
-        return bool(api_key.strip()) or ("localhost" in low or "127.0.0.1" in low)
+        from ..config import has_ai_endpoint_creds
+
+        return has_ai_endpoint_creds(base_url, model, api_key)
 
     def _update_fallback_ui_state(self) -> None:
         enabled = self.chk_ai_fallback_enabled.isChecked()
@@ -847,23 +844,21 @@ class SettingsDialog(QDialog):
         self.btn_test_ai_fallback.setEnabled(fb_ready)
 
     def _update_translation_options_state(self) -> None:
-        has_ai_key = bool(self.ed_ai_key.text().strip())
-        has_lt_key = bool(self.ed_lt_key.text().strip())
-        self.btn_test_ai.setEnabled(
-            self._has_ai_endpoint_creds(
-                self.ed_ai_base_url.text(),
-                self.ed_ai_model.text(),
-                self.ed_ai_key.text(),
-            )
+        has_ai_creds = self._has_ai_endpoint_creds(
+            self.ed_ai_base_url.text(),
+            self.ed_ai_model.text(),
+            self.ed_ai_key.text(),
         )
+        has_lt_key = bool(self.ed_lt_key.text().strip())
+        self.btn_test_ai.setEnabled(has_ai_creds)
         self.btn_test_lt.setEnabled(bool(self.ed_lt_url.text().strip()))
 
         ai_idx = self.cmb_tr_provider.findData("ai")
         lt_idx = self.cmb_tr_provider.findData("libretranslate")
 
         if ai_idx >= 0:
-            _set_combo_item_enabled(self.cmb_tr_provider, ai_idx, has_ai_key)
-            if has_ai_key:
+            _set_combo_item_enabled(self.cmb_tr_provider, ai_idx, has_ai_creds)
+            if has_ai_creds:
                 self.cmb_tr_provider.setItemText(ai_idx, "AI / OpenAI-Compatible (CSE Natural Dubbing)")
             else:
                 self.cmb_tr_provider.setItemText(ai_idx, "AI / OpenAI-Compatible (API Key Required)")
@@ -876,7 +871,7 @@ class SettingsDialog(QDialog):
                 self.cmb_tr_provider.setItemText(lt_idx, "LibreTranslate (API Key Required)")
 
         cur = self.cmb_tr_provider.currentData()
-        if (cur == "ai" and not has_ai_key) or (cur == "libretranslate" and not has_lt_key):
+        if (cur == "ai" and not has_ai_creds) or (cur == "libretranslate" and not has_lt_key):
             g_idx = self.cmb_tr_provider.findData("google")
             if g_idx >= 0:
                 self.cmb_tr_provider.setCurrentIndex(g_idx)
@@ -967,7 +962,9 @@ class SettingsDialog(QDialog):
         self.chk_sub_vis.setChecked(c.player.subtitle_visible)
 
         self.chk_dub_enabled.setChecked(c.dub.enabled)
+        self.cmb_target_lang.blockSignals(True)
         self.cmb_target_lang.setCurrentIndex(max(0, self.cmb_target_lang.findData(c.dub.target_language)))
+        self.cmb_target_lang.blockSignals(False)
         self.cmb_source_lang.setCurrentIndex(max(0, self.cmb_source_lang.findData(c.dub.source_language)))
         self.spn_buffer_s.setValue(c.dub.buffer_seconds)
         self.spn_startup_s.setValue(c.dub.startup_window_seconds)
@@ -1046,9 +1043,12 @@ class SettingsDialog(QDialog):
         self._update_fallback_ui_state()
         self._update_translation_options_state()
         for lbl in (self.lbl_test_ai_status, self.lbl_test_ai_fallback_status, self.lbl_test_lt_status):
+            lbl.setTextFormat(Qt.TextFormat.PlainText)
             lbl.setText("")
         target_prov = c.translate.provider
-        if target_prov == "ai" and not c.translate.ai_api_key.strip():
+        if target_prov == "ai" and not self._has_ai_endpoint_creds(
+            c.translate.ai_base_url, c.translate.ai_model, c.translate.ai_api_key
+        ):
             target_prov = "google"
         elif target_prov == "libretranslate" and not c.translate.libretranslate_key.strip():
             target_prov = "google"
@@ -1122,7 +1122,9 @@ class SettingsDialog(QDialog):
         c.model.hf_endpoint = self.ed_hf_endpoint.text().strip()
 
         tr_prov = self.cmb_tr_provider.currentData() or "google"
-        if tr_prov == "ai" and not self.ed_ai_key.text().strip():
+        if tr_prov == "ai" and not self._has_ai_endpoint_creds(
+            self.ed_ai_base_url.text(), self.ed_ai_model.text(), self.ed_ai_key.text()
+        ):
             tr_prov = "google"
         if tr_prov == "libretranslate" and not self.ed_lt_key.text().strip():
             tr_prov = "google"
@@ -1183,7 +1185,9 @@ class SettingsDialog(QDialog):
     def _current_ui_snapshot(self) -> tuple:
         """Return comparable snapshot of all persisted UI control states."""
         tr_prov = self.cmb_tr_provider.currentData() or "google"
-        if tr_prov == "ai" and not self.ed_ai_key.text().strip():
+        if tr_prov == "ai" and not self._has_ai_endpoint_creds(
+            self.ed_ai_base_url.text(), self.ed_ai_model.text(), self.ed_ai_key.text()
+        ):
             tr_prov = "google"
         if tr_prov == "libretranslate" and not self.ed_lt_key.text().strip():
             tr_prov = "google"

@@ -320,6 +320,7 @@ class ModelManager(QObject):
         self.models_root = Path(models_root)
         self.models_root.mkdir(parents=True, exist_ok=True)
         self._tasks: dict[str, ModelDownloadTask] = {}
+        self._tasks_lock = threading.Lock()
         self._status_lock = threading.Lock()
         self._status_cache: dict[tuple[str, str], tuple[float, str]] = {}
 
@@ -400,9 +401,13 @@ class ModelManager(QObject):
         asr_compute: str = "auto",
     ) -> ModelDownloadTask:
         self.invalidate_cache(model_id)
-        existing = self._tasks.pop(model_id, None)
+        with self._tasks_lock:
+            existing = self._tasks.pop(model_id, None)
         if existing is not None:
             existing.cancel()
+            th = getattr(existing, "_thread", None)
+            if th is not None and th.is_alive():
+                th.join(timeout=1.5)
         target_dir = self.models_root / model_id
         task = ModelDownloadTask(
             model_id=model_id,
@@ -412,10 +417,13 @@ class ModelManager(QObject):
             asr_compute=asr_compute,
             parent=self,
         )
-        self._tasks[model_id] = task
+        with self._tasks_lock:
+            self._tasks[model_id] = task
 
         def _on_done(mid: str, _ok: bool, _msg: str) -> None:
-            self._tasks.pop(mid, None)
+            with self._tasks_lock:
+                if self._tasks.get(mid) is task:
+                    self._tasks.pop(mid, None)
             self.invalidate_cache(mid)
             try:
                 task.setParent(None)
@@ -428,13 +436,18 @@ class ModelManager(QObject):
         return task
 
     def get_task(self, model_id: str) -> ModelDownloadTask | None:
-        return self._tasks.get(model_id)
+        with self._tasks_lock:
+            return self._tasks.get(model_id)
 
     def delete_model(self, model_id: str, custom_dir: str = "") -> None:
         self.invalidate_cache(model_id)
-        task = self._tasks.pop(model_id, None)
+        with self._tasks_lock:
+            task = self._tasks.pop(model_id, None)
         if task is not None:
             task.cancel()
+            th = getattr(task, "_thread", None)
+            if th is not None and th.is_alive():
+                th.join(timeout=2.0)
         ASREngine.instance().unload()
         if MODEL_REGISTRY.get(model_id, {}).get("format") == "mithi":
             try:

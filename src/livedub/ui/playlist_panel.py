@@ -74,6 +74,8 @@ class PlaylistPanel(QWidget):
         self.list_widget.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
         self.list_widget.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.list_widget.itemDoubleClicked.connect(self._on_double_click)
+        self._current_source_ref: str = ""
+        self.list_widget.model().rowsMoved.connect(self._on_rows_moved)
         layout.addWidget(self.list_widget, 1)
 
         btns = QHBoxLayout()
@@ -129,9 +131,19 @@ class PlaylistPanel(QWidget):
         finally:
             self.list_widget.setUpdatesEnabled(True)
 
+    def _on_rows_moved(self, *_args) -> None:
+        if not self._current_source_ref:
+            return
+        for i in range(self.list_widget.count()):
+            it = self.list_widget.item(i)
+            if it is not None and it.data(Qt.ItemDataRole.UserRole) == self._current_source_ref:
+                self._current_row = i
+                return
+
     def clear(self) -> None:
         self.list_widget.clear()
         self._current_row = -1
+        self._current_source_ref = ""
 
     def remove_selected(self) -> None:
         cur_item = self.list_widget.item(self._current_row) if 0 <= self._current_row < self.list_widget.count() else None
@@ -145,8 +157,11 @@ class PlaylistPanel(QWidget):
         finally:
             self.list_widget.setUpdatesEnabled(True)
         self._current_row = self.list_widget.row(cur_item) if cur_item is not None else -1
+        if self._current_row < 0:
+            self._current_source_ref = ""
 
     def set_current_source(self, source: str) -> None:
+        self._current_source_ref = source
         for i in range(self.list_widget.count()):
             it = self.list_widget.item(i)
             if it.data(Qt.ItemDataRole.UserRole) == source:
@@ -159,6 +174,7 @@ class PlaylistPanel(QWidget):
             self._current_row = row
             self.list_widget.setCurrentRow(row)
             src = self.list_widget.item(row).data(Qt.ItemDataRole.UserRole)
+            self._current_source_ref = str(src or "")
             self.item_activated.emit(src)
 
     def next_source(self, auto_advance: bool = False) -> str | None:
@@ -233,11 +249,14 @@ class PlaylistPanel(QWidget):
         path, _ = QFileDialog.getSaveFileName(self, "Save Playlist", "", "M3U Playlist (*.m3u)")
         if not path:
             return
+        save_path = Path(path)
+        if save_path.suffix.lower() not in (".m3u", ".m3u8"):
+            save_path = save_path.with_suffix(".m3u")
         lines = ["#EXTM3U"]
         for i in range(self.list_widget.count()):
             lines.append(str(self.list_widget.item(i).data(Qt.ItemDataRole.UserRole)))
         try:
-            Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+            save_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         except OSError as exc:
             QMessageBox.warning(self, tr("playlist.title"), f"Could not save playlist:\n{exc}")
 
@@ -247,7 +266,11 @@ class PlaylistPanel(QWidget):
             return
         m3u_path = Path(path)
         try:
-            raw_text = m3u_path.read_text(encoding="utf-8", errors="ignore")
+            raw_bytes = m3u_path.read_bytes()
+            try:
+                raw_text = raw_bytes.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                raw_text = raw_bytes.decode("cp1252", errors="replace")
         except OSError as exc:
             QMessageBox.warning(self, tr("playlist.title"), f"Could not read playlist:\n{exc}")
             return

@@ -122,13 +122,11 @@ class StreamManager:
     @staticmethod
     def get_stream_id(url: str) -> str:
         """Extract clean identifier (e.g. youtube_VIDEOID) or sha256 hash."""
-        if any(h in url.lower() for h in ("youtube.com", "youtu.be")):
+        if StreamManager.is_youtube_url(url):
             yt_match = re.search(
                 r"(?:[?&]v=|youtu\.be/|/embed/|/shorts/|/live/|/v/)([0-9A-Za-z_-]{11})",
                 url,
             )
-            if not yt_match:
-                yt_match = re.search(r"(?:v=|\/|youtu\.be\/|embed\/)([0-9A-Za-z_-]{11})", url)
             if yt_match:
                 return f"youtube_{yt_match.group(1)}"
         h = hashlib.sha256(url.strip().encode("utf-8")).hexdigest()[:20]
@@ -424,14 +422,16 @@ class StreamManager:
                         break
                     logger.debug("Skipped unplayable audio format #%d %s", idx, af.get("format_id"))
             if chosen_v is not None and chosen_a is not None:
-                hdrs = dict(chosen_v.get("http_headers") or chosen_a.get("http_headers") or info.get("http_headers") or {})
+                merged_hdrs = dict(info.get("http_headers") or {})
+                merged_hdrs.update(chosen_a.get("http_headers") or {})
+                merged_hdrs.update(chosen_v.get("http_headers") or {})
                 return PlaybackStream(
                     source_url=source_url,
                     video_url=str(chosen_v["url"]),
                     audio_url=str(chosen_a["url"]),
                     title=title,
                     duration=duration,
-                    http_headers=hdrs,
+                    http_headers=merged_hdrs,
                     is_resolved=True,
                     audio_stream_url=str(chosen_a["url"]),
                 )
@@ -476,14 +476,18 @@ class StreamManager:
         if cached is not None:
             ts, stream = cached
             if (time.monotonic() - ts) < cls._CACHE_TTL_S:
-                if cls._probe_url(
-                    stream.video_url,
-                    stream.http_headers,
-                    is_m3u8="m3u8" in stream.video_url.lower(),
-                ):
-                    return stream
+                vid_is_hls = ("m3u8" in stream.video_url.lower()) or ("/hls_playlist" in stream.video_url.lower())
+                if cls._probe_url(stream.video_url, stream.http_headers, is_m3u8=vid_is_hls):
+                    if not stream.audio_url or cls._probe_url(
+                        stream.audio_url,
+                        stream.http_headers,
+                        is_m3u8=("m3u8" in stream.audio_url.lower()) or ("/hls_playlist" in stream.audio_url.lower()),
+                    ):
+                        return stream
             with cls._cache_lock:
-                cls._playback_cache.pop(cache_key, None)
+                cur = cls._playback_cache.get(cache_key)
+                if cur is not None and cur[1] is stream:
+                    cls._playback_cache.pop(cache_key, None)
 
         try:
             import yt_dlp
@@ -538,13 +542,21 @@ class StreamManager:
         Return a cached local audio file path if present, otherwise return a
         fast-seekable live-verified audio/HLS stream URL for ffmpeg / Whisper.
         """
+        resolved_url, _hdrs = cls.resolve_audio_source_with_headers(url, timeout_s=timeout_s)
+        return resolved_url
+
+    @classmethod
+    def resolve_audio_source_with_headers(
+        cls, url: str, timeout_s: float = 45.0
+    ) -> tuple[str, dict[str, str]]:
+        """Return `(resolved_url_or_path, http_headers)` for ffmpeg / Whisper."""
         if not cls.is_stream_url(url):
-            return url
+            return url, {}
 
         cached = cls.find_cached_audio_file(url)
         if cached:
             logger.debug("Using cached stream audio: %s", cached)
-            return str(cached)
+            return str(cached), {}
 
         # Fast-path: reuse already-resolved PlaybackStream from video open (0ms overhead)
         now = time.monotonic()
@@ -554,7 +566,7 @@ class StreamManager:
             if cu == url and (now - ts) < cls._CACHE_TTL_S:
                 candidate = pstream.audio_stream_url or pstream.audio_url or pstream.video_url
                 if candidate and "://" in candidate:
-                    return candidate
+                    return candidate, dict(pstream.http_headers or {})
 
         # Resolve lightweight same-language HLS / verified audio URL cleanly (~1-3s, no upfront download hang)
         try:
@@ -563,7 +575,7 @@ class StreamManager:
             )
             candidate = resolved.audio_stream_url or resolved.audio_url or resolved.video_url
             if candidate and "://" in candidate:
-                return candidate
+                return candidate, dict(resolved.http_headers or {})
         except Exception as exc:
             logger.debug("resolve_playback_source failed for audio (%s): %s", url, exc)
 
@@ -600,11 +612,12 @@ class StreamManager:
                     hdrs = dict(af.get("http_headers") or info.get("http_headers") or {})
                     is_hls = "m3u8" in str(af.get("protocol") or "")
                     if cls._probe_url(aurl, hdrs, is_m3u8=is_hls):
-                        return aurl
+                        return aurl, hdrs
         except Exception as exc:
             logger.debug("yt-dlp audio fallback probe failed for %s: %s", url, exc)
 
         # Last-resort subprocess yt-dlp invocation
+        cls._ensure_runtime_env()
         ytdl = shutil.which("yt-dlp") or shutil.which("youtube-dl")
         if ytdl:
             try:
@@ -613,14 +626,16 @@ class StreamManager:
                     [ytdl, "--no-playlist", "-f", "bestaudio/best", "-g", url],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=min(20.0, timeout_s),
                     creationflags=creationflags,
                 )
                 for line in proc.stdout.splitlines():
                     line = line.strip()
                     if line.startswith("http"):
-                        return line
+                        return line, {}
             except Exception as exc:
                 logger.debug("yt-dlp subprocess fallback failed: %s", exc)
 
-        return url
+        return url, {}

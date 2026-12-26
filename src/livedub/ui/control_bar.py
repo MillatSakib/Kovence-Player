@@ -76,7 +76,23 @@ class VolumeSlider(QSlider):
         self.update()
         super().leaveEvent(ev)
 
+    def focusOutEvent(self, ev) -> None:
+        if self._dragging:
+            self._dragging = False
+            self.setSliderDown(False)
+            self.update()
+        super().focusOutEvent(ev)
+
+    def hideEvent(self, ev) -> None:
+        if self._dragging:
+            self._dragging = False
+            self.setSliderDown(False)
+            self.update()
+        super().hideEvent(ev)
+
     def mousePressEvent(self, ev: QMouseEvent) -> None:
+        if not self.isEnabled():
+            return
         if ev.button() == Qt.MouseButton.LeftButton:
             self._dragging = True
             self.setSliderDown(True)
@@ -86,6 +102,8 @@ class VolumeSlider(QSlider):
         super().mousePressEvent(ev)
 
     def mouseMoveEvent(self, ev: QMouseEvent) -> None:
+        if not self.isEnabled():
+            return
         if self._dragging:
             if not (ev.buttons() & Qt.MouseButton.LeftButton):
                 self._dragging = False
@@ -100,6 +118,10 @@ class VolumeSlider(QSlider):
         super().mouseMoveEvent(ev)
 
     def mouseReleaseEvent(self, ev: QMouseEvent) -> None:
+        if not self.isEnabled():
+            self._dragging = False
+            self.setSliderDown(False)
+            return
         if self._dragging and ev.button() == Qt.MouseButton.LeftButton:
             self._apply_pos(ev)
             self._dragging = False
@@ -129,27 +151,36 @@ class VolumeSlider(QSlider):
         p.drawRoundedRect(QRectF(track_left, track_y, track_w, track_h), radius, radius)
 
         # Active fill
+        enabled = self.isEnabled()
         span = max(1, self.maximum() - self.minimum())
         frac = max(0.0, min(1.0, float(self.value() - self.minimum()) / float(span)))
         fill_w = frac * track_w
         if fill_w > 0.5:
-            grad = QLinearGradient(track_left, 0.0, track_left + fill_w, 0.0)
-            grad.setColorAt(0.0, QColor("#ea580c"))
-            grad.setColorAt(1.0, QColor("#fb923c") if dark else QColor("#f97316"))
-            p.setBrush(grad)
+            if enabled:
+                grad = QLinearGradient(track_left, 0.0, track_left + fill_w, 0.0)
+                grad.setColorAt(0.0, QColor("#ea580c"))
+                grad.setColorAt(1.0, QColor("#fb923c") if dark else QColor("#f97316"))
+                p.setBrush(grad)
+            else:
+                p.setBrush(QColor("#64748b") if dark else QColor("#94a3b8"))
             p.drawRoundedRect(QRectF(track_left, track_y, fill_w, track_h), radius, radius)
 
         # Circular knob
         knob_x = track_left + fill_w
         knob_y = h / 2.0
-        knob_r = 6.8 if active else 5.6
-        if active:
+        knob_r = 6.8 if (active and enabled) else 5.6
+        if active and enabled:
             p.setBrush(QColor(249, 115, 22, 65))
             halo_r = knob_r + 3.2
             p.drawEllipse(QRectF(knob_x - halo_r, knob_y - halo_r, halo_r * 2.0, halo_r * 2.0))
 
-        p.setPen(QPen(QColor("#f97316") if dark else QColor("#ea580c"), 2.0))
-        p.setBrush(QColor("#ffffff"))
+        ring_col = (
+            (QColor("#f97316") if dark else QColor("#ea580c"))
+            if enabled
+            else (QColor("#64748b") if dark else QColor("#94a3b8"))
+        )
+        p.setPen(QPen(ring_col, 2.0))
+        p.setBrush(QColor("#ffffff") if enabled else QColor("#cbd5e1"))
         p.drawEllipse(QRectF(knob_x - knob_r, knob_y - knob_r, knob_r * 2.0, knob_r * 2.0))
         p.end()
 
@@ -495,4 +526,7 @@ class ControlBar(QWidget):
         for spd in SPEED_PRESETS:
             act = menu.addAction(f"{spd:.2g}×")
             act.triggered.connect(lambda _=False, s=spd: self.speed_selected.emit(s))
-        menu.exec(self.btn_speed.mapToGlobal(self.btn_speed.rect().topLeft()))
+        try:
+            menu.exec(self.btn_speed.mapToGlobal(self.btn_speed.rect().topLeft()))
+        finally:
+            menu.deleteLater()

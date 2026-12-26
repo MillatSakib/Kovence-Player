@@ -36,6 +36,7 @@ class AppPaths:
     @property
     def config_dir(self) -> Path:
         if self._config_override is not None:
+            self._config_override.parent.mkdir(parents=True, exist_ok=True)
             return self._config_override.parent
         p = Path(user_config_dir(APP_NAME, appauthor=False))
         p.mkdir(parents=True, exist_ok=True)
@@ -88,22 +89,41 @@ class AppPaths:
 
 def migrate_legacy_appdata(paths: AppPaths) -> None:
     """One-time migration from legacy 'LiveDub Player' directories to 'Kovence Player'."""
+    import logging
     import shutil
+    import sys
 
+    if paths._config_override is not None:
+        return
+
+    log = logging.getLogger(__name__)
     legacy_cfg = Path(user_config_dir("LiveDub Player", appauthor=False)) / "config.json"
     if legacy_cfg.exists() and not paths.config_file.exists():
         try:
             paths.config_file.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(legacy_cfg, paths.config_file)
-        except Exception:
-            pass
+        except Exception as exc:
+            log.debug("Legacy config migration skipped: %s", exc)
 
     legacy_models = Path(user_data_dir("LiveDub Player", appauthor=False)) / "models"
     if legacy_models.exists() and not any(paths.models_dir.iterdir()):
         try:
             for child in legacy_models.iterdir():
                 dst = paths.models_dir / child.name
-                if not dst.exists():
-                    dst.symlink_to(child)
-        except Exception:
-            pass
+                if dst.exists():
+                    continue
+                if sys.platform.startswith("win"):
+                    if child.is_dir():
+                        shutil.copytree(child, dst, dirs_exist_ok=True)
+                    else:
+                        shutil.copy2(child, dst)
+                else:
+                    try:
+                        dst.symlink_to(child)
+                    except OSError:
+                        if child.is_dir():
+                            shutil.copytree(child, dst, dirs_exist_ok=True)
+                        else:
+                            shutil.copy2(child, dst)
+        except Exception as exc:
+            log.debug("Legacy model migration skipped: %s", exc)

@@ -40,7 +40,7 @@ if ! "$VENV_PYTHON" -c "import torch" 2>/dev/null; then
     echo "  .venv/bin/pip install torch --index-url https://download.pytorch.org/whl/cpu" >&2
 fi
 
-export PYTHONPATH="${PWD}/src:${PYTHONPATH:-}"
+export PYTHONPATH="${PWD}/src${PYTHONPATH:+:$PYTHONPATH}"
 if [ "${KOVENCE_NO_SYSTEMD_SCOPE:-0}" != "1" ] \
     && ! grep -Eq 'app\.slice/.*kovence(-|\\x2d)player' /proc/self/cgroup 2>/dev/null \
     && command -v systemd-run >/dev/null 2>&1 \

@@ -30,10 +30,13 @@ class DubSegmentRegistry:
 
     def register(self, segment: DubSegment) -> None:
         with self._lock:
-            is_new = segment.id not in self._by_id
+            prev = self._by_id.get(segment.id)
             self._by_id[segment.id] = segment
-            if is_new:
+            if prev is None:
                 self._segments.append(segment)
+                self._rebuild_index_locked()
+            elif prev is not segment:
+                self._segments = [segment if s.id == segment.id else s for s in self._segments]
                 self._rebuild_index_locked()
 
     def register_many(self, segments: list[DubSegment]) -> None:

@@ -611,15 +611,18 @@ class MainWindow(QMainWindow):
     def open_sources(self, sources: list[str], *, replace: bool = False) -> None:
         expanded: list[str] = []
         for src in sources:
-            if "://" not in src:
+            src_s = (src or "").strip()
+            if not src_s:
+                continue
+            if "://" not in src_s and not src_s.startswith("\\\\"):
                 try:
-                    p = Path(src)
+                    p = Path(src_s)
                     if p.is_dir():
                         expanded.extend(self._scan_media_dir(p))
                         continue
                 except OSError:
                     pass
-            expanded.append(src)
+            expanded.append(src_s)
         if not expanded:
             return
         if replace:
@@ -827,7 +830,12 @@ class MainWindow(QMainWindow):
             if "://" in (self._current_source or "") and self._stream_probe_retries < 6:
                 self._stream_probe_retries += 1
                 self._dub_starting_for_file = True
-                QTimer.singleShot(350, self._on_file_loaded)
+                tok = self._load_generation
+                QTimer.singleShot(
+                    350,
+                    self,
+                    lambda t=tok: None if (self._closing or t != self._load_generation) else self._on_file_loaded(),
+                )
                 return
             self._stream_probe_retries = 0
             self.video_widget.loading_overlay.hide_overlay()
@@ -840,7 +848,12 @@ class MainWindow(QMainWindow):
         dur = self.mpv.duration or self._current_duration
         if dur <= 0:
             # Wait briefly for duration property
-            QTimer.singleShot(250, self._start_dub_after_duration)
+            tok = self._load_generation
+            QTimer.singleShot(
+                250,
+                self,
+                lambda t=tok: None if (self._closing or t != self._load_generation) else self._start_dub_after_duration(),
+            )
             return
         self._start_dub_after_duration()
 
@@ -943,8 +956,9 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ Actions
     def action_open_files(self) -> None:
         exts = " ".join(f"*{e}" for e in MEDIA_EXTENSIONS)
+        all_pat = "*.*" if sys.platform.startswith("win") else "*"
         files, _ = QFileDialog.getOpenFileNames(
-            self, "Open Media", "", f"Media Files ({exts});;All Files (*)"
+            self, "Open Media", "", f"Media Files ({exts});;All Files ({all_pat})"
         )
         if files:
             self.open_sources(files)
@@ -990,6 +1004,8 @@ class MainWindow(QMainWindow):
         self._reset_seek_state()
         self._load_generation += 1
         self._resolving_stream = False
+        self._dub_starting_for_file = False
+        self._stream_probe_retries = 0
         if self._current_source and self.cfg.player.resume_position:
             self.resume_store.set(self._current_source, self.mpv.time_pos)
         self.sync.stop()
@@ -1228,10 +1244,13 @@ class MainWindow(QMainWindow):
         res = self.mpv.take_screenshot(shot_dir)
         if res:
             self.video_widget.show_toast(f"Screenshot saved to {shot_dir}", 2000)
+        else:
+            self.video_widget.show_toast(f"Failed to save screenshot to {shot_dir}", 2500)
 
     def action_load_subtitle(self) -> None:
         exts = " ".join(f"*{e}" for e in SUBTITLE_EXTENSIONS)
-        path, _ = QFileDialog.getOpenFileName(self, "Load Subtitle", "", f"Subtitles ({exts});;All (*)")
+        all_pat = "*.*" if sys.platform.startswith("win") else "*"
+        path, _ = QFileDialog.getOpenFileName(self, "Load Subtitle", "", f"Subtitles ({exts});;All ({all_pat})")
         if path:
             self.mpv.add_external_subtitle(path)
 
@@ -1276,8 +1295,13 @@ class MainWindow(QMainWindow):
         tracks = self.mpv.get_subtitle_tracks()
         if not tracks:
             return
-        ids = [t["id"] for t in tracks]
-        self.mpv.set_subtitle_track(ids[0])
+        cur_idx = -1
+        for i, t in enumerate(tracks):
+            if t.get("selected"):
+                cur_idx = i
+                break
+        nxt = tracks[(cur_idx + 1) % len(tracks)]
+        self.mpv.set_subtitle_track(nxt["id"])
 
     # ------------------------------------------------------------------ Dubbing control
     def action_toggle_dub(self) -> None:
@@ -1388,16 +1412,25 @@ class MainWindow(QMainWindow):
 
     def set_dub_target_language(self, code: str) -> None:
         self.cfg.dub.target_language = code
-        voices = list_voices_cached(self.tts, self.cache.cache_dir)
-        self.cfg.tts.voice = pick_default_voice(code, self.cfg.tts.voice_by_language, voices)
-        self.cfg.tts.voice_by_language[code] = self.cfg.tts.voice
         self._sync_dub_meta()
-        if self.sync.is_active and self._current_source:
-            self.sync.reanchor(
-                self._current_source,
-                self._current_duration or 3600.0,
-                self.mpv.get_current_audio_track_index(),
-            )
+
+        def _fetch_voices():
+            return list_voices_cached(self.tts, self.cache.cache_dir)
+
+        def _on_voices(voices) -> None:
+            if self._closing or self.cfg.dub.target_language != code:
+                return
+            self.cfg.tts.voice = pick_default_voice(code, self.cfg.tts.voice_by_language, voices)
+            self.cfg.tts.voice_by_language[code] = self.cfg.tts.voice
+            self._sync_dub_meta()
+            if self.sync.is_active and self._current_source:
+                self.sync.reanchor(
+                    self._current_source,
+                    self._current_duration or 3600.0,
+                    self.mpv.get_current_audio_track_index(),
+                )
+
+        run_in_thread(_fetch_voices, on_finished=_on_voices)
 
     def set_dub_source_language(self, code: str) -> None:
         self.cfg.dub.source_language = code
@@ -1706,6 +1739,7 @@ class MainWindow(QMainWindow):
         self.cfg.window.always_on_top = ontop
         self.act_ontop.setChecked(ontop)
         was_fullscreen = self.isFullScreen() or self._in_fullscreen
+        was_maximized = self.isMaximized()
         self._fullscreen_transitioning = True
         try:
             self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, ontop)
@@ -1714,8 +1748,12 @@ class MainWindow(QMainWindow):
                 self.showFullScreen()
                 if sys.platform.startswith("win"):
                     self._apply_windows_fullscreen_border_hint(True)
+            elif was_maximized:
+                self.showMaximized()
             else:
                 self.show()
+            if not self.video_widget.uses_render_context:
+                self.mpv.fallback_to_wid(self.video_widget.get_wid())
         finally:
             self._fullscreen_transitioning = False
 
@@ -1724,6 +1762,9 @@ class MainWindow(QMainWindow):
 
         dlg = ModelManagerDialog(self.model_manager, self.cfg, banner_msg=banner_msg, parent=self)
         dlg.enable_dub_requested.connect(self.action_toggle_dub)
+        mgr_w = getattr(dlg, "widget", None)
+        if mgr_w is not None and hasattr(mgr_w, "model_dir_changed"):
+            mgr_w.model_dir_changed.connect(lambda _d: save_config(self.cfg, self.paths.config_file))
         try:
             dlg.exec()
         finally:
@@ -1798,10 +1839,11 @@ class MainWindow(QMainWindow):
         if self.cfg.dub.enabled and not was_dub_enabled:
             self.cfg.dub.enabled = False
             self.action_toggle_dub()
+            save_config(self.cfg, self.paths.config_file)
         elif not self.cfg.dub.enabled and was_dub_enabled:
-            self.sync.stop()
-            self._ml_idle_timer.start()
-            self.video_widget.loading_overlay.hide_overlay()
+            self.cfg.dub.enabled = True
+            self.action_toggle_dub()
+            save_config(self.cfg, self.paths.config_file)
         elif reanchor_needed and self.sync.is_active and self._current_source:
             self.sync.reanchor(
                 self._current_source,
@@ -2016,8 +2058,10 @@ class MainWindow(QMainWindow):
             dlg.setText(
                 "<b>Mithi v1 Flash could not generate audio</b> — automatically switched to Edge TTS for this session."
             )
+            import html as _html
+
             dlg.setInformativeText(
-                f"<b>Reason:</b> {reason}<br><br>"
+                f"<b>Reason:</b> {_html.escape(str(reason))}<br><br>"
                 "To use Mithi v1 Flash:<br>"
                 "• Download the <b>Mithi v1 Flash</b> model from <b>Tools → Model Manager</b><br>"
                 "• Select voice (Charvi/Satvik) in <b>Settings → Voice</b><br>"
@@ -2350,7 +2394,8 @@ class MainWindow(QMainWindow):
 
         # Finish disk/SQLite flush cleanly before closing CacheManager so nothing is lost or locked on Windows.
         save_worker.join(timeout=0.60)
-        self.cache.close()
+        if not save_worker.is_alive():
+            self.cache.close()
 
         # Wait on mpv / TTS / dub player with ONE shared deadline instead of sequential per-thread timeouts.
         deadline = teardown_start + (0.35 if uses_render_ctx else 0.50)

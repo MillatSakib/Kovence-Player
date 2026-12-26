@@ -94,6 +94,17 @@ class MpvBackend(QObject):
             pass
         return shutil.which("yt-dlp") or shutil.which("youtube-dl") or ""
 
+    @staticmethod
+    def _is_x11_platform() -> bool:
+        if not sys.platform.startswith("linux"):
+            return False
+        from PySide6.QtGui import QGuiApplication
+
+        app = QGuiApplication.instance()
+        if app is not None:
+            return app.platformName().startswith("xcb")
+        return os.environ.get("QT_QPA_PLATFORM") == "xcb"
+
     def _create_mpv(self, vo_override: str | None = None):
         import mpv
 
@@ -125,13 +136,14 @@ class MpvBackend(QObject):
         else:
             if self._wid:
                 base_kwargs["wid"] = str(self._wid)
-            if sys.platform.startswith("linux") and os.environ.get("QT_QPA_PLATFORM") == "xcb":
+            if self._is_x11_platform():
                 base_kwargs["gpu_context"] = "x11egl"
             effective_vo = vo_override if vo_override is not None else self._vo
             if effective_vo:
                 base_kwargs["vo"] = effective_vo
         if ytdl_path:
-            base_kwargs["script_opts"] = f"ytdl_hook-ytdl_path={ytdl_path}"
+            b_len = len(ytdl_path.encode("utf-8"))
+            base_kwargs["script_opts"] = f"ytdl_hook-ytdl_path=%{b_len}%{ytdl_path}"
 
         perf_kwargs: dict[str, Any] = {
             "profile": "fast",
@@ -224,8 +236,9 @@ class MpvBackend(QObject):
                 self._hwdec = "no"
                 self._mpv = self._create_mpv()
             else:
-                logger.warning("libmpv core was shut down; reinitializing with safe vo=x11 fallback.")
-                self._vo = self._vo or "x11"
+                default_vo = "x11" if sys.platform.startswith("linux") else "gpu"
+                logger.warning("libmpv core was shut down; reinitializing with safe vo=%s fallback.", self._vo or default_vo)
+                self._vo = self._vo or default_vo
                 self._hwdec = "no"
                 self._mpv = self._create_mpv(vo_override=self._vo)
             self._setup_observers()
@@ -245,6 +258,7 @@ class MpvBackend(QObject):
         self.detach_render_context()
         self._ensure_alive()
 
+        ctx = None
         try:
             self._gl_proc_cb = mpv.MpvGlGetProcAddressFn(get_proc_address)
             kwargs: dict[str, Any] = {
@@ -269,6 +283,11 @@ class MpvBackend(QObject):
             ctx.update_cb = update_cb
             self._render_ctx = ctx
         except Exception as exc:
+            if ctx is not None:
+                try:
+                    ctx.free()
+                except Exception:
+                    pass
             logger.warning("Failed to create MpvRenderContext: %s", exc)
             self._gl_proc_cb = None
             self._render_update_cb = None
@@ -349,7 +368,7 @@ class MpvBackend(QObject):
         self._wid = int(wid)
         self._tracks = None
         self._audio_devices = None
-        if sys.platform.startswith("linux") and os.environ.get("QT_QPA_PLATFORM") == "xcb":
+        if self._is_x11_platform():
             os.environ.pop("WAYLAND_DISPLAY", None)
         self._mpv = self._create_mpv()
         self._setup_observers()
@@ -566,7 +585,8 @@ class MpvBackend(QObject):
         self._last_error = ""
         self._paused = bool(start_paused)
         self._pause_write_ts = time.monotonic()
-        self._time_pos = float(start_pos) if start_pos > 0.5 else 0.0
+        safe_start = float(start_pos) if math.isfinite(float(start_pos)) and float(start_pos) > 0.5 else 0.0
+        self._time_pos = safe_start
         self._duration = 0.0
         self._tracks = None
         self._media_title = str(title) if title else ""
@@ -576,7 +596,7 @@ class MpvBackend(QObject):
         if self._render_mode and self._render_ctx is None:
             # Wait until QOpenGLWidget.initializeGL attaches MpvRenderContext;
             # calling loadfile with vo=libmpv before render_context is set fails VO init.
-            self._pending_load = (source, bool(start_paused), float(start_pos))
+            self._pending_load = (source, bool(start_paused), safe_start)
             self._pending_load_meta = (
                 audio_url,
                 title,
@@ -595,9 +615,13 @@ class MpvBackend(QObject):
             pass
         try:
             hdrs = dict(http_headers or {})
-            ua = hdrs.pop("User-Agent", None) or hdrs.pop("user-agent", None)
-            if ua:
-                self._mpv.user_agent = str(ua)
+            ua = None
+            for k in list(hdrs.keys()):
+                if str(k).lower() == "user-agent":
+                    val = hdrs.pop(k)
+                    if ua is None and val:
+                        ua = str(val)
+            self._mpv.user_agent = ua if ua else "libmpv"
             fields = [f"{k}: {v}" for k, v in hdrs.items() if k and v is not None]
             self._mpv.http_header_fields = fields
             self._mpv.force_media_title = str(title) if title else ""
@@ -606,8 +630,8 @@ class MpvBackend(QObject):
             logger.debug("Optional mpv load property apply skipped: %s", exc)
         self._mpv.pause = bool(start_paused)
         opts: dict[str, str] = {}
-        if start_pos > 0.5:
-            opts["start"] = f"{start_pos:.2f}"
+        if safe_start > 0.5:
+            opts["start"] = f"{safe_start:.2f}"
         self._mpv.loadfile(source, "replace", **opts)
 
     def play(self) -> None:
@@ -752,7 +776,10 @@ class MpvBackend(QObject):
             return "A-B Loop: Unavailable"
 
     def set_volume(self, vol: float) -> None:
-        clamped = max(0.0, min(130.0, float(vol)))
+        v = float(vol)
+        if not math.isfinite(v):
+            return
+        clamped = max(0.0, min(130.0, v))
         self._volume = clamped
         try:
             self._mpv.volume = clamped
@@ -787,7 +814,10 @@ class MpvBackend(QObject):
         return self._muted
 
     def set_speed(self, speed: float) -> None:
-        clamped = max(0.25, min(4.0, float(speed)))
+        s = float(speed)
+        if not math.isfinite(s):
+            return
+        clamped = max(0.25, min(4.0, s))
         self._speed_write_ts = time.monotonic()
         self._speed = clamped
         try:
@@ -826,10 +856,10 @@ class MpvBackend(QObject):
         return [t for t in self._get_track_list() if t.get("type") == "audio"]
 
     def get_current_audio_track_index(self) -> int:
-        """Return 0-based index among audio tracks for ffmpeg `-map 0:a:N`."""
+        """Return 0-based index among embedded audio tracks for ffmpeg `-map 0:a:N`."""
         try:
             aid = self._mpv.aid
-            atracks = self.get_audio_tracks()
+            atracks = [t for t in self.get_audio_tracks() if not t.get("external")]
             for idx, t in enumerate(atracks):
                 if t.get("id") == aid:
                     return idx
@@ -913,13 +943,25 @@ class MpvBackend(QObject):
             return []
 
     def take_screenshot(self, out_dir: Path) -> Path | None:
-        out_dir.mkdir(parents=True, exist_ok=True)
         try:
+            if self._mpv is None or getattr(self._mpv, "core_shutdown", False):
+                return None
+            out_dir.mkdir(parents=True, exist_ok=True)
+            before = {p.name for p in out_dir.glob("mpv-shot*")}
             self._mpv.screenshot_directory = str(out_dir)
             self._mpv.command("screenshot", "video")
-            # Return most recent png/jpg in out_dir
-            files = sorted(out_dir.glob("mpv-shot*"), key=lambda p: p.stat().st_mtime, reverse=True)
-            return files[0] if files else out_dir
+            candidates: list[tuple[float, Path]] = []
+            for p in out_dir.glob("mpv-shot*"):
+                if p.name in before:
+                    continue
+                try:
+                    candidates.append((p.stat().st_mtime, p))
+                except OSError:
+                    continue
+            if candidates:
+                candidates.sort(key=lambda x: x[0], reverse=True)
+                return candidates[0][1]
+            return out_dir
         except Exception as exc:
             logger.warning("Screenshot failed: %s", exc)
             return None

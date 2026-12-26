@@ -35,7 +35,7 @@ echo "━━━━━━━━━━━━━━━━━━━━━━━━�
 echo "  Optional: Mithi v1 Flash (offline TTS — 11 Indian languages incl. Bengali)"
 echo "  Requires ~1.5 GB (torch + Mithi deps + ~200 MB model)"
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-read -r -p "  Install Mithi v1 Flash offline TTS? [y/N] " mithi_choice
+read -r -p "  Install Mithi v1 Flash offline TTS? [y/N] " mithi_choice || mithi_choice="n"
 if [[ "$mithi_choice" =~ ^[Yy]$ ]]; then
     echo "[Kovence Player] Installing PyTorch (CPU) and Mithi v1 Flash dependencies..."
     pip install torch torchaudio --index-url https://download.pytorch.org/whl/cpu

@@ -56,6 +56,7 @@ from .tts import (
     maybe_fit_cached_tts_bytes,
     maybe_fit_cached_tts_clip,
     normalize_tts_text,
+    sanitize_tts_text_for_lang,
 )
 
 logger = logging.getLogger(__name__)
@@ -570,11 +571,27 @@ class _TTSErrorPool:
                     override_text=strat.get("override_text"),  # type: ignore[arg-type]
                     override_voice=strat.get("override_voice"),  # type: ignore[arg-type]
                 )
-            except Exception:
+            except Exception as pool_exc:
+                logger.warning("TTS error pool item seg %d failed unexpectedly: %s", seg.id, pool_exc)
                 with self._cv:
                     self._in_flight_ids.discard(seg.id)
+                    cur = self._items.get(seg.id)
+                    done_all = False
+                    sidecar = self._sidecar_path
+                    if cur is not None:
+                        cur.attempts += 1
+                        if cur.attempts >= self.MAX_ROUNDS:
+                            cur.exhausted = True
+                            self._items.pop(seg.id, None)
+                            self._exhausted_ids.add(seg.id)
+                            done_all = self._discovery_done and len(self._items) == 0
+                        else:
+                            cur.next_retry_at = time.monotonic() + min(15.0, 1.5 * (2 ** min(cur.attempts - 1, 3)))
                     self._cv.notify_all()
-                raise
+                if done_all:
+                    self._pipeline._finalize_sidecar_and_export(self._gen, self._token, sidecar)
+                    break
+                continue
 
             if outcome.cancelled_or_stale or self._pipeline._is_stale(self._gen, self._token):
                 with self._cv:
@@ -595,6 +612,8 @@ class _TTSErrorPool:
                     self._pipeline._finalize_sidecar_and_export(self._gen, self._token, sidecar)
                     break
             else:
+                done_all = False
+                sidecar = None
                 with self._cv:
                     self._in_flight_ids.discard(seg.id)
                     cur = self._items.get(seg.id)
@@ -604,6 +623,8 @@ class _TTSErrorPool:
                             cur.exhausted = True
                             self._items.pop(seg.id, None)
                             self._exhausted_ids.add(seg.id)
+                            done_all = self._discovery_done and len(self._items) == 0
+                            sidecar = self._sidecar_path
                             logger.warning(
                                 "TTS error pool exhausted %d recovery rounds for seg %d [%.1f..%.1fs]",
                                 self.MAX_ROUNDS,
@@ -615,6 +636,9 @@ class _TTSErrorPool:
                             cooldown_s = min(15.0, 1.5 * (2 ** min(cur.attempts - 1, 3)))
                             cur.next_retry_at = time.monotonic() + cooldown_s
                     self._cv.notify_all()
+                if done_all:
+                    self._pipeline._finalize_sidecar_and_export(self._gen, self._token, sidecar)
+                    break
                 if others_ready > 0 and not self._pipeline._is_stale(self._gen, self._token):
                     try:
                         self._token.sleep(0.25)
@@ -823,19 +847,30 @@ class DubPipeline(QObject):
         with self._tts_progress_cv:
             self._tts_progress_cv.notify_all()
 
-    def _wake_range_contexts_locked(self) -> None:
-        for rctx in self._active_range_ctxs:
+    def _detach_range_contexts_locked(self) -> tuple[list[_RangeTranslateContext], _TTSErrorPool | None]:
+        rctxs = list(self._active_range_ctxs)
+        self._active_range_ctxs.clear()
+        err_pool = self._error_pool
+        self._error_pool = None
+        return rctxs, err_pool
+
+    def _wake_detached_contexts(
+        self, rctxs: list[_RangeTranslateContext], err_pool: _TTSErrorPool | None
+    ) -> None:
+        for rctx in rctxs:
             with rctx.lock:
                 prev_tr = rctx.translator
                 rctx.translator = None
             _close_translator_safe(prev_tr)
             with rctx.cv:
                 rctx.cv.notify_all()
-        self._active_range_ctxs.clear()
-        if self._error_pool is not None:
-            self._error_pool.wake()
-            self._error_pool = None
+        if err_pool is not None:
+            err_pool.wake()
         self._notify_tts_progress()
+
+    def _wake_range_contexts_locked(self) -> None:
+        rctxs, err_pool = self._detach_range_contexts_locked()
+        self._wake_detached_contexts(rctxs, err_pool)
 
     def is_position_covered(self, pos: float) -> bool:
         """Return True if `pos` is already covered in the rendered coverage ledger."""
@@ -1128,19 +1163,34 @@ class DubPipeline(QObject):
                     continue
             self._lang_votes = parsed_votes
         self._loaded_state_complete = bool(saved.get("complete", False))
+        def _parse_span(pair: object) -> tuple[float, float] | None:
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                return None
+            try:
+                s, e = float(pair[0]), float(pair[1])
+            except (TypeError, ValueError):
+                return None
+            if not (math.isfinite(s) and math.isfinite(e)) or e <= s or e <= 0.0:
+                return None
+            return max(0.0, s), e
+
         for pair in saved.get("skipped_error_spans") or ():
-            if isinstance(pair, (list, tuple)) and len(pair) == 2:
-                self._skipped_error_spans.append((float(pair[0]), float(pair[1])))
+            sp = _parse_span(pair)
+            if sp is not None:
+                self._skipped_error_spans.append(sp)
 
         for iv in asr_ivs:
-            if isinstance(iv, (list, tuple)) and len(iv) == 2 and float(iv[1]) > float(iv[0]):
-                self._asr_coverage.add_interval(float(iv[0]), float(iv[1]))
+            sp = _parse_span(iv)
+            if sp is not None:
+                self._asr_coverage.add_interval(sp[0], sp[1])
         for iv in cov_ivs:
-            if isinstance(iv, (list, tuple)) and len(iv) == 2 and float(iv[1]) > float(iv[0]):
-                self._coverage.add_interval(float(iv[0]), float(iv[1]))
+            sp = _parse_span(iv)
+            if sp is not None:
+                self._coverage.add_interval(sp[0], sp[1])
         for iv in tr_ivs:
-            if isinstance(iv, (list, tuple)) and len(iv) == 2 and float(iv[1]) > float(iv[0]):
-                self._translated_coverage.add_interval(float(iv[0]), float(iv[1]))
+            sp = _parse_span(iv)
+            if sp is not None:
+                self._translated_coverage.add_interval(sp[0], sp[1])
 
         saved_target = str(saved.get("target_language") or self._cfg.dub.target_language or "")
         saved_src = str(saved.get("detected_src_lang") or saved.get("source_language_cfg") or self._cfg.dub.source_language or "")
@@ -1156,6 +1206,8 @@ class DubPipeline(QObject):
                 s_start = float(item["src_start"])
                 s_end = float(item["src_end"])
             except (KeyError, TypeError, ValueError):
+                continue
+            if not (math.isfinite(s_start) and math.isfinite(s_end)):
                 continue
             src_txt = str(item.get("src_text") or "").strip()
             if not src_txt or s_end <= s_start or s_start < 0.0:
@@ -1174,7 +1226,14 @@ class DubPipeline(QObject):
             raw_clip_path = item.get("clip_path")
             clip_path = Path(raw_clip_path) if raw_clip_path else None
             clip_dur = item.get("clip_duration")
-            clip_dur_f = float(clip_dur) if clip_dur is not None else None
+            clip_dur_f: float | None = None
+            if clip_dur is not None:
+                try:
+                    _cd = float(clip_dur)
+                    if math.isfinite(_cd) and _cd > 0.0:
+                        clip_dur_f = _cd
+                except (TypeError, ValueError):
+                    clip_dur_f = None
             clip_rate = item.get("clip_rate") or None
 
             if (dst_txt and is_gibberish_text(dst_txt, expected_lang=saved_target)) or _is_untranslated_fallback_segment(
@@ -1283,6 +1342,7 @@ class DubPipeline(QObject):
                 self._asr_coverage.clear()
                 self._translated_coverage.clear()
                 self._coverage.clear()
+                restored_segs.clear()
             else:
                 for ledger in (self._asr_coverage, self._translated_coverage, self._coverage):
                     kept_ivs = subtract_intervals(
@@ -1488,9 +1548,10 @@ class DubPipeline(QObject):
         with self._lock:
             self._cancel_token.cancel()
             self._generation += 1
-            self._wake_range_contexts_locked()
+            rctxs, err_pool = self._detach_range_contexts_locked()
             should_save = bool(save_state)
             is_complete = self._loaded_state_complete
+        self._wake_detached_contexts(rctxs, err_pool)
         if should_save:
             self._save_dub_state(complete=is_complete, throttle_s=0.0)
         with self._playhead_cv:
@@ -1657,6 +1718,7 @@ class DubPipeline(QObject):
                 ],
             }
             tmp_path: Path | None = None
+            sidecar.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp_name = tempfile.mkstemp(prefix=f".{sidecar.name}.", suffix=".tmp", dir=str(sidecar.parent))
             tmp_path = Path(tmp_name)
             try:
@@ -1926,11 +1988,16 @@ class DubPipeline(QObject):
                 max_attempts=max_attempts,
                 attempt_timeout_s=attempt_timeout_s,
             )
-            cleaned_fb = normalize_tts_text(txt)
+            cleaned_fb = sanitize_tts_text_for_lang(
+                txt, "bn" if eff_voice.lower().startswith("bn-") else None
+            )
             if cleaned_fb:
+                sr = EdgeTTSProvider._sanitize_rate_vol(fb_rate)
+                sp = EdgeTTSProvider._sanitize_pitch(self._cfg.tts.pitch)
+                sv = EdgeTTSProvider._sanitize_rate_vol(self._cfg.tts.volume)
                 c_dur = maybe_fit_cached_tts_clip(
                     self._cache,
-                    make_tts_key(cleaned_fb, eff_voice, fb_rate, self._cfg.tts.pitch, self._cfg.tts.volume),
+                    make_tts_key(cleaned_fb, eff_voice, sr, sp, sv),
                     c_path,
                     c_dur,
                     target_dur_s,
@@ -3042,6 +3109,7 @@ class DubPipeline(QObject):
                     self._cfg.dub.buffer_seconds,
                     self._cfg.dub.startup_window_seconds,
                     cursor,
+                    audio_track=self._audio_track,
                 )
 
                 streamed_startup_sents: list[Sentence] = []
@@ -3352,7 +3420,7 @@ class DubPipeline(QObject):
                                 attempt_end,
                                 win_exc,
                             )
-                            _flush_held_tail()
+                            _flush_held_tail(into_ai_buffer=is_ai_mode)
                             with self._lock:
                                 self._skipped_error_spans = merge_intervals(
                                     [*self._skipped_error_spans, (cursor, attempt_end)],
@@ -3372,53 +3440,58 @@ class DubPipeline(QObject):
                             continue
                         raise
 
-                # Language detection tracking (§7.4): weighted votes + niche-language guard + self-heal unlock
-                if locked_window_failed and src_lang_cfg == "auto" and self._detected_src_lang:
-                    bad_lang = self._detected_src_lang
-                    logger.info(
-                        "Audible window [%.1f..%.1fs] returned empty/gibberish under locked '%s'; unlocking auto-detect.",
-                        cursor,
-                        attempt_end,
-                        bad_lang,
-                    )
-                    self._detected_src_lang = None
-                    decayed = float(self._lang_votes.get(bad_lang, 0.0)) - 1.0
-                    if decayed > 0.05:
-                        self._lang_votes[bad_lang] = decayed
-                    else:
-                        self._lang_votes.pop(bad_lang, None)
-                elif src_lang_cfg == "auto" and det_lang:
-                    det_base_raw = det_lang.split("-")[0].strip().lower()
-                    all_gib = bool(sents) and all(
-                        is_gibberish_text(s.text, expected_lang=det_base_raw) for s in sents
-                    )
-                    if det_prob >= 0.45 and not all_gib:
-                        self._lang_votes[det_lang] = float(self._lang_votes.get(det_lang, 0.0)) + float(det_prob)
-                    if self._lang_votes:
-                        best_lang, best_vote = max(self._lang_votes.items(), key=lambda kv: kv[1])
-                        best_base = best_lang.split("-")[0].strip().lower()
-                        if det_prob >= 0.75 and det_base_raw not in _NICHE_CONFUSABLE_LANGS and not all_gib:
-                            self._detected_src_lang = det_lang
-                        elif best_vote >= 1.25 and (
-                            best_base not in _NICHE_CONFUSABLE_LANGS
-                            or (best_lang == det_lang and det_prob >= 0.85)
-                        ):
-                            self._detected_src_lang = best_lang
+                if self._is_stale(gen, token):
+                    return
 
-                    if self._detected_src_lang:
-                        target_base = self._cfg.dub.target_language.split("-")[0].lower()
-                        det_base = self._detected_src_lang.split("-")[0].lower()
-                        if self._cfg.dub.skip_when_same_language and det_base == target_base:
-                            _flush_held_tail()
-                            lang_label = LANGUAGE_NAMES.get(det_base, self._detected_src_lang)
-                            self.same_language_detected.emit(lang_label)
-                            self._timeline.mark_asr_window_done(self._duration, True)
-                            if not self._startup_emitted:
-                                self._startup_emitted = True
-                                self.startup_ready.emit(gen)
-                            token.cancel()
-                            error_pool.mark_discovery_done()
-                            return
+                # Language detection tracking (§7.4): weighted votes + niche-language guard + self-heal unlock
+                emit_same_lang: str | None = None
+                with self._lock:
+                    if locked_window_failed and src_lang_cfg == "auto" and self._detected_src_lang:
+                        bad_lang = self._detected_src_lang
+                        logger.info(
+                            "Audible window [%.1f..%.1fs] returned empty/gibberish under locked '%s'; unlocking auto-detect.",
+                            cursor,
+                            attempt_end,
+                            bad_lang,
+                        )
+                        self._detected_src_lang = None
+                        decayed = float(self._lang_votes.get(bad_lang, 0.0)) - 1.0
+                        if decayed > 0.05:
+                            self._lang_votes[bad_lang] = decayed
+                        else:
+                            self._lang_votes.pop(bad_lang, None)
+                    elif src_lang_cfg == "auto" and det_lang:
+                        det_base_raw = det_lang.split("-")[0].strip().lower()
+                        all_gib = bool(sents) and all(
+                            is_gibberish_text(s.text, expected_lang=det_base_raw) for s in sents
+                        )
+                        if det_prob >= 0.45 and not all_gib:
+                            self._lang_votes[det_lang] = float(self._lang_votes.get(det_lang, 0.0)) + float(det_prob)
+                        if self._lang_votes:
+                            best_lang, best_vote = max(self._lang_votes.items(), key=lambda kv: kv[1])
+                            best_base = best_lang.split("-")[0].strip().lower()
+                            if det_prob >= 0.75 and det_base_raw not in _NICHE_CONFUSABLE_LANGS and not all_gib:
+                                self._detected_src_lang = det_lang
+                            elif best_vote >= 1.25 and (
+                                best_base not in _NICHE_CONFUSABLE_LANGS
+                                or (best_lang == det_lang and det_prob >= 0.85)
+                            ):
+                                self._detected_src_lang = best_lang
+
+                        if self._detected_src_lang:
+                            target_base = self._cfg.dub.target_language.split("-")[0].lower()
+                            det_base = self._detected_src_lang.split("-")[0].lower()
+                            if self._cfg.dub.skip_when_same_language and det_base == target_base:
+                                emit_same_lang = LANGUAGE_NAMES.get(det_base, self._detected_src_lang)
+
+                if emit_same_lang is not None and not self._is_stale(gen, token):
+                    _flush_held_tail()
+                    self.same_language_detected.emit(emit_same_lang)
+                    self._timeline.mark_asr_window_done(self._duration, True)
+                    self._emit_startup_ready_once(gen, token)
+                    token.cancel()
+                    error_pool.mark_discovery_done()
+                    return
 
                 if self._is_stale(gen, token):
                     return

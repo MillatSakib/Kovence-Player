@@ -149,7 +149,10 @@ def export_dub_opus(
         return False
 
     base_dur = float(duration) if math.isfinite(duration) and duration >= 0.0 else 0.0
-    last_end = float(ready[-1].src_end) if math.isfinite(ready[-1].src_end) and ready[-1].src_end >= 0.0 else 0.0
+    last_end = max(
+        (float(s.src_end) for s in ready if math.isfinite(float(s.src_end)) and float(s.src_end) >= 0.0),
+        default=0.0,
+    )
     total_dur = max(base_dur, last_end + 1.0)
     total_bytes = max(0, int(total_dur * EXPORT_SAMPLE_RATE) * 2)  # s16le mono = 2 bytes/sample
 
@@ -157,6 +160,8 @@ def export_dub_opus(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_out = out_path.with_name(f".{out_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     enc_proc: subprocess.Popen | None = None
+    stderr_chunks: list[bytes] = []
+    stderr_thread: threading.Thread | None = None
 
     try:
         decoded_clips = 0
@@ -214,8 +219,26 @@ def export_dub_opus(
                     creationflags=creationflags,
                 )
 
+                def _drain_stderr(pipe) -> None:
+                    try:
+                        while True:
+                            chunk = pipe.read(4096)
+                            if not chunk:
+                                break
+                            if len(stderr_chunks) < 64:
+                                stderr_chunks.append(chunk)
+                    except Exception:
+                        pass
+
+                if enc_proc.stderr is not None:
+                    stderr_thread = threading.Thread(
+                        target=_drain_stderr, args=(enc_proc.stderr,), daemon=True, name="DubOpusStderr"
+                    )
+                    stderr_thread.start()
+
             assert enc_proc.stdin is not None
-            start_s = max(0.0, float(seg.src_start), prev_end_s)
+            raw_start = float(seg.src_start)
+            start_s = max(0.0, raw_start if math.isfinite(raw_start) else 0.0, prev_end_s)
             byte_offset = int(start_s * EXPORT_SAMPLE_RATE) * 2
             if written_bytes < byte_offset:
                 gap_bytes = byte_offset - written_bytes
@@ -241,12 +264,29 @@ def export_dub_opus(
         except OSError:
             pass
         enc_proc.stdin = None
-        _, enc_err = enc_proc.communicate(timeout=300)
+        wait_fn = getattr(enc_proc, "wait", None)
+        if callable(wait_fn):
+            wait_fn(timeout=300)
+        else:
+            enc_proc.communicate(timeout=300)
+        if stderr_thread is not None:
+            stderr_thread.join(timeout=2.0)
         if enc_proc.returncode != 0:
-            err_txt = enc_err.decode("utf-8", errors="replace").strip() if enc_err else ""
+            err_txt = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
             raise RuntimeError(f"ffmpeg opus encode failed (code {enc_proc.returncode}): {err_txt}")
 
-        os.replace(tmp_out, out_path)
+        last_perm_err: OSError | None = None
+        for attempt in range(4):
+            try:
+                os.replace(tmp_out, out_path)
+                last_perm_err = None
+                break
+            except PermissionError as perm_exc:
+                last_perm_err = perm_exc
+                if attempt < 3:
+                    time.sleep(0.15 * (attempt + 1))
+        if last_perm_err is not None:
+            raise last_perm_err
         logger.info("Exported compressed dub audio: %s (%.1f KB)", out_path, out_path.stat().st_size / 1024.0)
         return True
     except Exception as exc:

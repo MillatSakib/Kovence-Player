@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
+import os
 import shutil
 import subprocess
 import time
@@ -63,7 +65,8 @@ def compute_file_fingerprint(file_path: str) -> str:
                 h.update(f.read(chunk_size))
         return h.hexdigest()
     except OSError:
-        return hashlib.sha1(file_path.encode("utf-8", errors="ignore")).hexdigest()
+        norm = os.path.normcase(os.path.abspath(file_path)) if file_path else ""
+        return hashlib.sha1(norm.encode("utf-8", errors="ignore")).hexdigest()
 
 
 def extract_audio_slice(
@@ -86,8 +89,10 @@ def extract_audio_slice(
     if not ffmpeg:
         raise RuntimeError("ffmpeg binary not found (install imageio-ffmpeg or system ffmpeg)")
 
-    start_s = max(0.0, float(start_s))
-    duration_s = max(0.1, float(duration_s))
+    raw_s = float(start_s)
+    raw_d = float(duration_s)
+    start_s = max(0.0, raw_s) if math.isfinite(raw_s) else 0.0
+    duration_s = max(0.1, raw_d) if math.isfinite(raw_d) else 10.0
     track_idx = max(0, int(audio_track_index))
 
     orig_file_path = file_path
@@ -107,7 +112,15 @@ def extract_audio_slice(
 
     max_tries = 2 if is_stream else 1
     for attempt in range(max_tries):
-        resolved_path = stream_mgr.resolve_audio_source(orig_file_path) if (is_stream and stream_mgr is not None) else orig_file_path
+        resolved_hdrs: dict[str, str] = {}
+        if is_stream and stream_mgr is not None:
+            res_fn = getattr(stream_mgr, "resolve_audio_source", None)
+            if callable(res_fn) and getattr(res_fn, "__qualname__", "") != "StreamManager.resolve_audio_source":
+                resolved_path = res_fn(orig_file_path)
+            else:
+                resolved_path, resolved_hdrs = stream_mgr.resolve_audio_source_with_headers(orig_file_path)
+        else:
+            resolved_path = orig_file_path
         eff_track = 0 if is_stream else track_idx
 
         cmd = [
@@ -120,6 +133,20 @@ def extract_audio_slice(
         ]
         if resolved_path.startswith(("http://", "https://")):
             cmd.extend(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"])
+            if resolved_hdrs:
+                hdr_copy = dict(resolved_hdrs)
+                ua = None
+                for hk in list(hdr_copy.keys()):
+                    if str(hk).lower() == "user-agent":
+                        val = hdr_copy.pop(hk)
+                        if ua is None and val:
+                            ua = str(val)
+                if ua:
+                    cmd.extend(["-user_agent", ua])
+                if hdr_copy:
+                    hdr_blob = "".join(f"{k}: {v}\r\n" for k, v in hdr_copy.items() if k and v is not None)
+                    if hdr_blob:
+                        cmd.extend(["-headers", hdr_blob])
         cmd.extend([
             "-i", resolved_path,
             "-map", f"0:a:{eff_track}",
@@ -156,10 +183,13 @@ def extract_audio_slice(
                 except subprocess.TimeoutExpired:
                     if time.monotonic() >= deadline:
                         timed_out = True
-                        proc.kill()
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
                         try:
                             stdout_data, stderr_data = proc.communicate(timeout=2.0)
-                        except (subprocess.TimeoutExpired, TypeError):
+                        except (subprocess.TimeoutExpired, TypeError, ValueError):
                             stdout_data, stderr_data = b"", b""
                         break
         except Exception:
@@ -179,7 +209,7 @@ def extract_audio_slice(
                 if pipe is not None:
                     try:
                         pipe.close()
-                    except OSError:
+                    except (OSError, ValueError):
                         pass
             poll_fn = getattr(proc, "poll", None)
             wait_fn = getattr(proc, "wait", None)

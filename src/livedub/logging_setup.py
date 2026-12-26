@@ -8,6 +8,34 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 
+class _SafeRotatingFileHandler(RotatingFileHandler):
+    """Avoid crashing log writes on Windows when another process briefly holds the log file."""
+
+    def doRollover(self) -> None:
+        try:
+            super().doRollover()
+        except PermissionError:
+            pass
+
+
+class _SafeStreamHandler(logging.StreamHandler):
+    """Prevent UnicodeEncodeError tracebacks on cp1252/ASCII stderr streams."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            super().emit(record)
+        except UnicodeEncodeError:
+            try:
+                msg = self.format(record)
+                stream = self.stream
+                enc = getattr(stream, "encoding", None) or "utf-8"
+                safe_msg = msg.encode(enc, errors="replace").decode(enc, errors="replace")
+                stream.write(safe_msg + self.terminator)
+                self.flush()
+            except Exception:
+                pass
+
+
 def setup_logging(logs_dir: Path, level_name: str = "INFO", debug_cli: bool = False) -> Path:
     """Configure root logger with rotating file handler and stderr stream."""
     logs_dir.mkdir(parents=True, exist_ok=True)
@@ -31,7 +59,7 @@ def setup_logging(logs_dir: Path, level_name: str = "INFO", debug_cli: bool = Fa
         datefmt="%Y-%m-%d %H:%M:%S",
     )
 
-    file_handler = RotatingFileHandler(
+    file_handler = _SafeRotatingFileHandler(
         log_file, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8"
     )
     file_handler.setLevel(level)
@@ -39,7 +67,7 @@ def setup_logging(logs_dir: Path, level_name: str = "INFO", debug_cli: bool = Fa
     root.addHandler(file_handler)
 
     if sys.stderr is not None:
-        stream_handler = logging.StreamHandler(sys.stderr)
+        stream_handler = _SafeStreamHandler(sys.stderr)
         stream_handler.setLevel(level)
         stream_handler.setFormatter(fmt)
         root.addHandler(stream_handler)

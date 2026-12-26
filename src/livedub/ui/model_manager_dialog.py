@@ -165,8 +165,11 @@ class ModelRowWidget(QFrame):
         self.btn_delete.setIcon(make_icon("trash", danger, 15, dis))
         self.btn_open.setIcon(make_icon("folder", fg, 16, dis))
 
+    def _custom_dir(self) -> str:
+        return self.cfg.model.dir if self.cfg.model.id == self.model_id else ""
+
     def refresh_state(self) -> None:
-        custom = self.cfg.model.dir if self.cfg.model.id == self.model_id else ""
+        custom = self._custom_dir()
         st = self.manager.get_status(self.model_id, custom)
         if st == "installed":
             self._chip_role = "installed"
@@ -246,7 +249,6 @@ class ModelRowWidget(QFrame):
         self._chip_role = "downloading"
         self.status_chip.setText("Downloading…")
         self.status_chip.setStyleSheet(_chip_stylesheet("downloading"))
-        self._connected_task: ModelDownloadTask | None = None
         self.refresh_state()
 
     def _on_pause_resume(self) -> None:
@@ -279,12 +281,19 @@ class ModelRowWidget(QFrame):
             f"Delete {self.info['title']} from disk?",
         )
         if ans == QMessageBox.StandardButton.Yes:
-            self.manager.delete_model(self.model_id, self.cfg.model.dir)
-            self._connected_task: ModelDownloadTask | None = None
+            if self._connected_task is not None:
+                try:
+                    self._connected_task.progress.disconnect(self._on_progress)
+                    self._connected_task.status_changed.disconnect(self._on_status)
+                    self._connected_task.finished.disconnect(self._on_finished)
+                except Exception:
+                    pass
+                self._connected_task = None
+            self.manager.delete_model(self.model_id, self._custom_dir())
         self.refresh_state()
 
     def _on_open_folder(self) -> None:
-        _open_folder_in_os(self.manager.get_model_dir(self.model_id, self.cfg.model.dir))
+        _open_folder_in_os(self.manager.get_model_dir(self.model_id, self._custom_dir()))
 
     def _on_progress(self, mid: str, done: int, total: int, pct: float, speed: float, eta: float) -> None:
         if mid != self.model_id:
@@ -304,7 +313,7 @@ class ModelRowWidget(QFrame):
     def _on_finished(self, mid: str, ok: bool, msg: str) -> None:
         if mid != self.model_id:
             return
-        self._connected_task: ModelDownloadTask | None = None
+        self._connected_task = None
         self.refresh_state()
         if ok:
             self.model_installed.emit(self.model_id)

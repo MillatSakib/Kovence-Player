@@ -29,9 +29,10 @@ def make_asr_key(
     buffer_seconds: int,
     startup_window_seconds: int,
     window_start: float,
+    audio_track: int = 0,
 ) -> str:
-    # v5: invalidates pre-fix low-confidence wrong-language ('as' gibberish) & runaway ASR windows
-    raw = f"v5|{file_fingerprint}|{model_id}|{src_lang}|{buffer_seconds}|{startup_window_seconds}|{window_start:.3f}"
+    # v6: includes audio_track and invalidates pre-fix wrong-language/runaway ASR windows
+    raw = f"v6|{file_fingerprint}|{model_id}|{src_lang}|{int(audio_track)}|{buffer_seconds}|{startup_window_seconds}|{window_start:.3f}"
     return _sha1_hex(raw)
 
 
@@ -143,24 +144,37 @@ class CacheManager:
         conn.execute("PRAGMA synchronous=NORMAL")
 
     def _open_and_init_db(self) -> None:
+        def _safe_unlink(p: Path) -> None:
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
         try:
             self._conn = sqlite3.connect(str(self._db_path), timeout=10.0, check_same_thread=False)
             self._configure_single_file_pragmas(self._conn)
             for suffix in ("-wal", "-shm", "-journal"):
-                Path(f"{self._db_path}{suffix}").unlink(missing_ok=True)
+                _safe_unlink(Path(f"{self._db_path}{suffix}"))
             self._init_db()
         except sqlite3.DatabaseError as exc:
+            msg = str(exc).lower()
+            is_corrupt = (not isinstance(exc, sqlite3.OperationalError)) or any(
+                tok in msg for tok in ("malformed", "not a database", "corrupt", "file is encrypted")
+            )
+            if not is_corrupt:
+                self.close()
+                raise
             logger.warning("Corrupt SQLite cache (%s); resetting %s", exc, self._db_path)
             self.close()
             try:
                 if self._db_path.exists():
                     corrupt_bak = self._db_path.with_suffix(".db.corrupt")
-                    corrupt_bak.unlink(missing_ok=True)
+                    _safe_unlink(corrupt_bak)
                     self._db_path.replace(corrupt_bak)
             except OSError:
-                self._db_path.unlink(missing_ok=True)
+                _safe_unlink(self._db_path)
             for suffix in ("-wal", "-shm", "-journal"):
-                Path(f"{self._db_path}{suffix}").unlink(missing_ok=True)
+                _safe_unlink(Path(f"{self._db_path}{suffix}"))
             self._closed = False
             self._conn = sqlite3.connect(str(self._db_path), timeout=10.0, check_same_thread=False)
             self._configure_single_file_pragmas(self._conn)
@@ -379,14 +393,25 @@ class CacheManager:
                 "SELECT duration, size_bytes, (audio_data IS NOT NULL), filename FROM tts_index WHERE key = ?",
                 (key,),
             ).fetchone()
-            if row and float(row[0] or 0.0) > 0.25 and bool(row[2]) and int(row[1] or 0) > 0:
-                return True
+            if row:
+                dur = float(row[0] or 0.0)
+                if math.isfinite(dur) and dur >= 0.20 and bool(row[2]) and int(row[1] or 0) > 0:
+                    return True
             fname = str(row[3]) if (row and row[3]) else f"{key}.mp3"
         legacy = self.tts_dir / fname
-        return legacy.exists() and legacy.stat().st_size > 0 and measure_mp3_duration(legacy) > 0.25
+        try:
+            return legacy.exists() and legacy.stat().st_size > 0 and measure_mp3_duration(legacy) >= 0.20
+        except OSError:
+            return False
 
     def get_tts_bytes(self, key: str) -> tuple[bytes, float] | None:
         """Return `(mp3_bytes, duration)` from single DB (lazily migrating any legacy external MP3)."""
+        def _safe_unlink(p: Path) -> None:
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
         now = time.time()
         with self._lock, self._connect() as conn:
             row = conn.execute(
@@ -395,8 +420,9 @@ class CacheManager:
             ).fetchone()
             if row and row[0] is not None:
                 data = bytes(row[0])
-                dur = float(row[1] or 0.0) or measure_mp3_bytes_duration(data)
-                if not data or dur <= 0.25:
+                raw_dur = float(row[1] or 0.0)
+                dur = raw_dur if (math.isfinite(raw_dur) and raw_dur > 0.0) else measure_mp3_bytes_duration(data)
+                if not data or not math.isfinite(dur) or dur < 0.20:
                     conn.execute("DELETE FROM tts_index WHERE key = ?", (key,))
                     conn.commit()
                     return None
@@ -405,21 +431,26 @@ class CacheManager:
                 return data, dur
             fname = str(row[2]) if (row and row[2]) else f"{key}.mp3"
             legacy_path = self.tts_dir / fname
-            if not legacy_path.exists() or legacy_path.stat().st_size <= 0:
+            try:
+                exists_ok = legacy_path.exists() and legacy_path.stat().st_size > 0
+            except OSError:
+                exists_ok = False
+            if not exists_ok:
                 if row:
                     conn.execute("DELETE FROM tts_index WHERE key = ?", (key,))
                     conn.commit()
-                legacy_path.unlink(missing_ok=True)
+                _safe_unlink(legacy_path)
                 return None
             try:
                 data = legacy_path.read_bytes()
             except OSError:
                 return None
-            dur = (float(row[1]) if row else 0.0) or measure_mp3_bytes_duration(data)
-            if not data or dur <= 0.25:
+            raw_dur = float(row[1]) if (row and row[1] is not None) else 0.0
+            dur = raw_dur if (math.isfinite(raw_dur) and raw_dur > 0.0) else measure_mp3_bytes_duration(data)
+            if not data or not math.isfinite(dur) or dur < 0.20:
                 conn.execute("DELETE FROM tts_index WHERE key = ?", (key,))
                 conn.commit()
-                legacy_path.unlink(missing_ok=True)
+                _safe_unlink(legacy_path)
                 return None
             # Fold legacy on-disk clip into the single SQLite DB container and remove external file
             conn.execute(
@@ -430,12 +461,13 @@ class CacheManager:
                 (key, "", dur, len(data), now, sqlite3.Binary(data)),
             )
             conn.commit()
-            legacy_path.unlink(missing_ok=True)
+            _safe_unlink(legacy_path)
             return data, dur
 
     def put_tts_bytes(self, key: str, data: bytes, duration: float) -> None:
         """Persist synthesized MP3 clip bytes directly inside the single DB container."""
-        if not data or duration <= 0.25:
+        dur = float(duration)
+        if not data or not math.isfinite(dur) or dur < 0.20:
             return
         size = len(data)
         now = time.time()
@@ -445,7 +477,7 @@ class CacheManager:
                 INSERT OR REPLACE INTO tts_index (key, filename, duration, size_bytes, last_used, audio_data)
                 VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (key, "", float(duration), size, now, sqlite3.Binary(data)),
+                (key, "", dur, size, now, sqlite3.Binary(data)),
             )
             conn.commit()
         try:
@@ -458,29 +490,42 @@ class CacheManager:
 
     def get_tts_clip(self, key: str) -> tuple[Path, float] | None:
         """Return `(path, duration)` for legacy external-file callers; deletes invalid files."""
+        def _safe_unlink(p: Path) -> None:
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
         path = self.tts_dir / f"{key}.mp3"
         now = time.time()
         with self._lock, self._connect() as conn:
             row = conn.execute("SELECT duration, (audio_data IS NOT NULL) FROM tts_index WHERE key = ?", (key,)).fetchone()
-            if not path.exists() or path.stat().st_size <= 0:
+            try:
+                exists_ok = path.exists() and path.stat().st_size > 0
+            except OSError:
+                exists_ok = False
+            if not exists_ok:
                 if row and not row[1]:
                     conn.execute("DELETE FROM tts_index WHERE key = ?", (key,))
                     conn.commit()
-                if path.exists():
-                    path.unlink(missing_ok=True)
+                _safe_unlink(path)
                 return None
 
-            dur = float(row[0]) if row else measure_mp3_duration(path)
-            if dur <= 0.25:
+            dur = float(row[0]) if (row and row[0] is not None) else measure_mp3_duration(path)
+            if not math.isfinite(dur) or dur < 0.20:
                 conn.execute("DELETE FROM tts_index WHERE key = ?", (key,))
                 conn.commit()
-                path.unlink(missing_ok=True)
+                _safe_unlink(path)
                 return None
 
             if not row:
+                try:
+                    sz = path.stat().st_size
+                except OSError:
+                    return None
                 conn.execute(
                     "INSERT OR REPLACE INTO tts_index (key, filename, duration, size_bytes, last_used, audio_data) VALUES (?, ?, ?, ?, ?, NULL)",
-                    (key, path.name, dur, path.stat().st_size, now),
+                    (key, path.name, dur, sz, now),
                 )
             else:
                 conn.execute("UPDATE tts_index SET last_used = ? WHERE key = ?", (now, key))
@@ -488,9 +533,13 @@ class CacheManager:
             return path, dur
 
     def put_tts_clip(self, key: str, path: Path, duration: float) -> None:
-        if not path.exists() or duration <= 0.25:
+        dur = float(duration)
+        if not path.exists() or not math.isfinite(dur) or dur < 0.20:
             return
-        size = path.stat().st_size
+        try:
+            size = path.stat().st_size
+        except OSError:
+            return
         now = time.time()
         with self._lock, self._connect() as conn:
             conn.execute(
@@ -498,7 +547,7 @@ class CacheManager:
                 INSERT OR REPLACE INTO tts_index (key, filename, duration, size_bytes, last_used, audio_data)
                 VALUES (?, ?, ?, ?, ?, NULL)
                 """,
-                (key, path.name, float(duration), size, now),
+                (key, path.name, dur, size, now),
             )
             conn.commit()
         self.evict_if_needed()
@@ -552,6 +601,13 @@ class CacheManager:
                     "(SELECT COALESCE(SUM(size_bytes), 0) FROM dub_state)"
                 ).fetchone()
                 removable_bytes = int(payload_row[0] or 0) if payload_row else 0
+                page_size = int((conn.execute("PRAGMA page_size").fetchone() or (4096,))[0] or 4096)
+                free_pages = int((conn.execute("PRAGMA freelist_count").fetchone() or (0,))[0] or 0)
+                live_current = max(0, current - (free_pages * page_size))
+                if live_current <= self.max_bytes:
+                    self._reclaim_db_space_locked()
+                    return
+                current = live_current
                 fixed_db_bytes = max(0, current - removable_bytes)
                 target = min(
                     self.max_bytes,
@@ -633,8 +689,16 @@ class CacheManager:
             with self._connect() as conn:
                 av_row = conn.execute("PRAGMA auto_vacuum").fetchone()
                 if av_row and int(av_row[0]) == 2:
-                    # Must step the PRAGMA cursor via .fetchall() so SQLite frees all eligible pages.
-                    conn.execute("PRAGMA incremental_vacuum(2048)").fetchall()
+                    # Reclaim freelist pages cleanly in bounded batches so large shrinks don't leave
+                    # bloated free space behind.
+                    for _ in range(16):
+                        before_fp = int((conn.execute("PRAGMA freelist_count").fetchone() or (0,))[0] or 0)
+                        if before_fp <= 0:
+                            break
+                        conn.execute("PRAGMA incremental_vacuum(4096)").fetchall()
+                        after_fp = int((conn.execute("PRAGMA freelist_count").fetchone() or (0,))[0] or 0)
+                        if after_fp >= before_fp:
+                            break
                     conn.commit()
                     return
                 page_size = int((conn.execute("PRAGMA page_size").fetchone() or (4096,))[0] or 4096)

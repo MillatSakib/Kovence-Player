@@ -55,9 +55,9 @@ class SeekBar(QSlider):
         self.update()
 
     def set_position(self, pos: float) -> None:
-        if self._dragging or self._duration <= 0.0:
+        if self._dragging or self._duration <= 0.0 or not math.isfinite(float(pos)):
             return
-        val = int(max(0.0, min(1.0, pos / self._duration)) * 1000)
+        val = int(max(0.0, min(1.0, float(pos) / self._duration)) * 1000)
         if val == self.value():
             return
         self.blockSignals(True)
@@ -120,7 +120,27 @@ class SeekBar(QSlider):
         self.update()
         super().leaveEvent(ev)
 
+    def focusOutEvent(self, ev) -> None:
+        if self._dragging:
+            self._dragging = False
+            self.update()
+        super().focusOutEvent(ev)
+
+    def hideEvent(self, ev) -> None:
+        if self._dragging:
+            self._dragging = False
+            self.update()
+        super().hideEvent(ev)
+
+    def keyPressEvent(self, ev) -> None:
+        prev = self.value()
+        super().keyPressEvent(ev)
+        if self.isEnabled() and self._duration > 0.0 and self.value() != prev:
+            self.seek_requested.emit((float(self.value()) / max(1, self.maximum())) * self._duration)
+
     def mousePressEvent(self, ev: QMouseEvent) -> None:
+        if not self.isEnabled():
+            return
         if ev.button() == Qt.MouseButton.LeftButton and self._duration > 0.0:
             self._dragging = True
             sec = self._x_to_seconds(ev.position().x())
@@ -131,6 +151,11 @@ class SeekBar(QSlider):
         super().mousePressEvent(ev)
 
     def mouseMoveEvent(self, ev: QMouseEvent) -> None:
+        if not self.isEnabled():
+            return
+        if self._dragging and not (ev.buttons() & Qt.MouseButton.LeftButton):
+            self._dragging = False
+            self.update()
         if self._duration > 0.0:
             sec = self._x_to_seconds(ev.position().x())
             QToolTip.showText(ev.globalPosition().toPoint(), format_time(sec), self)
@@ -140,6 +165,9 @@ class SeekBar(QSlider):
         super().mouseMoveEvent(ev)
 
     def mouseReleaseEvent(self, ev: QMouseEvent) -> None:
+        if not self.isEnabled():
+            self._dragging = False
+            return
         if self._dragging and ev.button() == Qt.MouseButton.LeftButton:
             self._dragging = False
             if self._duration > 0.0:

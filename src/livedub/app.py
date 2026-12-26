@@ -141,10 +141,6 @@ def run_app(
     paths = AppPaths(config_override=Path(config_path) if config_path else None)
     migrate_legacy_appdata(paths)
     cfg = load_config(paths.config_file)
-    setup_logging(paths.logs_dir, level_name=cfg.ui.log_level, debug_cli=debug)
-    _install_exception_hooks()
-    install_qt_message_handler()
-
     set_windows_app_user_model_id()
 
     if QApplication.instance() is None:
@@ -161,18 +157,21 @@ def run_app(
     app.setOrganizationName(APP_NAME)
     app.setDesktopFileName(APP_ID)
 
-    # Single-instance handoff BEFORE importing libmpv or constructing MainWindow:
-    # opening another video from the OS file manager reuses the running window cleanly.
+    # Single-instance handoff BEFORE opening rotating log file (avoids Windows WinError 32
+    # on rollover), importing libmpv, or constructing MainWindow.
     instance_mgr: SingleInstanceManager | None = None
     if not new_window:
         instance_mgr = SingleInstanceManager(default_server_name(config_path), parent=app)
         if instance_mgr.try_send_to_existing(normalized_files):
-            logger.info("Forwarded %d item(s) to existing Kovence Player instance.", len(normalized_files))
             return 0
         if not instance_mgr.start_server():
             # Lost a concurrent startup race (e.g. multi-file open in Explorer) -> retry handoff once
             if instance_mgr.try_send_to_existing(normalized_files):
                 return 0
+
+    setup_logging(paths.logs_dir, level_name=cfg.ui.log_level, debug_cli=debug)
+    _install_exception_hooks()
+    install_qt_message_handler()
 
     app_icon = load_app_icon()
     if not app_icon.isNull():

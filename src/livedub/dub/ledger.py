@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -21,11 +22,15 @@ def merge_intervals(
     tolerance: float = 0.5,
 ) -> list[tuple[float, float]]:
     """Return sorted disjoint (start, end) tuples merged within `tolerance` seconds."""
-    cleaned = sorted(
-        (max(0.0, float(s)), max(0.0, float(e)))
-        for s, e in intervals
-        if float(e) > max(0.0, float(s))
-    )
+    cleaned_raw: list[tuple[float, float]] = []
+    for s, e in intervals:
+        sf, ef = float(s), float(e)
+        if not (math.isfinite(sf) and math.isfinite(ef)):
+            continue
+        ns = max(0.0, sf)
+        if ef > ns:
+            cleaned_raw.append((ns, ef))
+    cleaned = sorted(cleaned_raw)
     if not cleaned:
         return []
     tol = max(0.0, float(tolerance))
@@ -45,7 +50,14 @@ def subtract_intervals(
 ) -> list[tuple[float, float]]:
     """Subtract `blocked` intervals from `base`, returning remaining clean (start, end) spans."""
     blocks = merge_intervals(blocked, tolerance=0.05)
-    out = [(max(0.0, float(s)), max(0.0, float(e))) for s, e in base if float(e) > max(0.0, float(s))]
+    out: list[tuple[float, float]] = []
+    for s, e in base:
+        sf, ef = float(s), float(e)
+        if not (math.isfinite(sf) and math.isfinite(ef)):
+            continue
+        ns = max(0.0, sf)
+        if ef > ns:
+            out.append((ns, ef))
     if not blocks or not out:
         return out
     for bs, be in blocks:
@@ -75,11 +87,14 @@ class CoverageLedger:
         self._tolerance = tolerance  # intervals within 0.5s are merged
 
     def add_interval(self, start: float, end: float) -> None:
-        if end <= start:
+        sf, ef = float(start), float(end)
+        if not (math.isfinite(sf) and math.isfinite(ef)):
             return
+        new_start = max(0.0, sf)
+        if ef <= new_start:
+            return
+        new_end = ef
         with self._lock:
-            new_start = max(0.0, float(start))
-            new_end = max(new_start, float(end))
 
             merged: list[Interval] = []
             placed = False
@@ -110,7 +125,7 @@ class CoverageLedger:
     def get_unrendered_gaps(self, total_duration: float, min_gap_s: float = 1.0) -> list[Interval]:
         """Compute all gaps in [0, total_duration] not yet covered."""
         with self._lock:
-            if total_duration <= 0.0:
+            if not math.isfinite(total_duration) or total_duration <= 0.0:
                 return []
             if not self._intervals:
                 return [Interval(0.0, total_duration)]
@@ -145,7 +160,7 @@ class CoverageLedger:
             return gaps[0]
 
     def get_coverage_ratio(self, total_duration: float) -> float:
-        if total_duration <= 0.0:
+        if not math.isfinite(total_duration) or total_duration <= 0.0:
             return 1.0
         with self._lock:
             covered_s = sum(iv.length() for iv in self._intervals)
@@ -153,7 +168,7 @@ class CoverageLedger:
 
     def is_fully_covered(self, total_duration: float, tolerance_s: float = 2.0) -> bool:
         """True if virtually all [0, total_duration] is covered."""
-        if total_duration <= 0.0:
+        if not math.isfinite(total_duration) or total_duration <= 0.0:
             return True
         with self._lock:
             gaps = self.get_unrendered_gaps(total_duration, min_gap_s=tolerance_s)

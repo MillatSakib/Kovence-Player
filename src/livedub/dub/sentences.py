@@ -23,10 +23,19 @@ _NON_SPEECH_RE = re.compile(
     re.IGNORECASE,
 )
 _HAS_LETTER_OR_DIGIT_RE = re.compile(r"[^\W_]", re.UNICODE)
-_MODIFIER_NOISE_RE = re.compile(r"[\u02B9-\u02DFˋˇˆ˘˜˚˛˝˙]")
+_MODIFIER_NOISE_RE = re.compile(r"[\u02B9-\u02BA\u02BD-\u02DFˋˇˆ˘˜˚˛˝˙]")
 _FOREIGN_NON_BN_INDIC_RE = re.compile(
     r"[\u0A00-\u0A7F\u0A80-\u0AFF\u0B00-\u0B7F\u0B80-\u0BFF\u0C00-\u0C7F\u0C80-\u0CFF\u0D00-\u0D7F]+"
 )
+_INDIC_OWN_BLOCK_BY_LANG = {
+    "pa": (0x0A00, 0x0A7F),
+    "gu": (0x0A80, 0x0AFF),
+    "or": (0x0B00, 0x0B7F),
+    "ta": (0x0B80, 0x0BFF),
+    "te": (0x0C00, 0x0C7F),
+    "kn": (0x0C80, 0x0CFF),
+    "ml": (0x0D00, 0x0D7F),
+}
 _CJK_HANGUL_RE = re.compile(r"[\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF]+")
 _BENGALI_OR_AS_RE = re.compile(r"[\u0980-\u09FF]")
 _TRAILING_CLOSERS = "\"')]}»”’"
@@ -35,7 +44,7 @@ _TRAILING_CLOSERS = "\"')]}»”’"
 def is_gibberish_text(text: str | None, *, expected_lang: str | None = None) -> bool:
     """Detect corrupted Whisper/LLM text (replacement chars, diacritic loops, alien scripts).
 
-    Conservative by design: legitimate English, Bengali, Hindi, Arabic, CJK, etc. pass untouched.
+    Conservative by design: legitimate English, Bengali, Hindi, Indic, Arabic, CJK, etc. pass untouched.
     """
     txt = (text or "").strip()
     if not txt:
@@ -54,23 +63,34 @@ def is_gibberish_text(text: str | None, *, expected_lang: str | None = None) -> 
     if mod_cnt >= 3 or (mod_cnt >= 2 and (mod_cnt / len(non_space)) >= 0.08):
         return True
 
-    # 3. Alien-script salad: Telugu/Kannada/Malayalam/Tamil/Hangul/CJK mixed with unrelated text
+    # 3. Alien-script salad: unexpected Indic/Hangul/CJK mixed with unrelated text
     base_lang = (expected_lang or "").split("-")[0].strip().lower()
-    foreign_indic_cnt = sum(len(m.group(0)) for m in _FOREIGN_NON_BN_INDIC_RE.finditer(non_space))
+    own_block = _INDIC_OWN_BLOCK_BY_LANG.get(base_lang)
+    foreign_indic_cnt = 0
+    for m in _FOREIGN_NON_BN_INDIC_RE.finditer(non_space):
+        tok = m.group(0)
+        if own_block is not None:
+            lo, hi = own_block
+            foreign_indic_cnt += sum(1 for ch in tok if not (lo <= ord(ch) <= hi))
+        else:
+            foreign_indic_cnt += len(tok)
     cjk_hangul_cnt = sum(len(m.group(0)) for m in _CJK_HANGUL_RE.finditer(non_space))
     bn_cnt = len(_BENGALI_OR_AS_RE.findall(non_space))
     latin_cnt = sum(1 for ch in non_space if "a" <= ch.lower() <= "z")
 
     if base_lang in ("en", "bn", "as", "hi", "ur", "es", "fr", "de", "pt", "it", "nl", "ru"):
-        if foreign_indic_cnt >= 3 and (bn_cnt >= 2 or latin_cnt >= 3):
+        if foreign_indic_cnt >= 4 and (bn_cnt >= 2 or latin_cnt >= 4):
             return True
         if base_lang in ("en", "bn", "as") and foreign_indic_cnt >= 6 and (foreign_indic_cnt / len(non_space)) >= 0.25:
             return True
-        if cjk_hangul_cnt >= 2 and (bn_cnt >= 2 or latin_cnt >= 4 or foreign_indic_cnt >= 2):
+        if base_lang == "en":
+            if cjk_hangul_cnt >= 4 and (cjk_hangul_cnt / len(non_space)) >= 0.25:
+                return True
+        elif cjk_hangul_cnt >= 2 and (bn_cnt >= 2 or latin_cnt >= 4 or foreign_indic_cnt >= 2):
             return True
     elif foreign_indic_cnt >= 3 and cjk_hangul_cnt >= 1:
         return True
-    elif foreign_indic_cnt >= 4 and latin_cnt >= 4 and (latin_cnt / len(non_space)) >= 0.15:
+    elif own_block is None and foreign_indic_cnt >= 4 and latin_cnt >= 4 and (latin_cnt / len(non_space)) >= 0.15:
         return True
     return False
 
@@ -86,7 +106,20 @@ _DANGLING_TAIL_WORDS = frozenset({
 
 
 def _alpha_tokens(text: str) -> list[str]:
-    return re.findall(r"[^\W_]+", text.lower(), flags=re.UNICODE)
+    """Extract lowercase word tokens while keeping Indic/Arabic combining marks intact."""
+    import unicodedata
+
+    tokens: list[str] = []
+    buf: list[str] = []
+    for ch in text.lower():
+        if ch.isalnum() or unicodedata.category(ch).startswith("M"):
+            buf.append(ch)
+        elif buf:
+            tokens.append("".join(buf))
+            buf.clear()
+    if buf:
+        tokens.append("".join(buf))
+    return tokens
 
 
 def _ends_with_dangling_ellipsis(text: str) -> bool:
@@ -495,12 +528,8 @@ def reconcile_cross_window_boundary(
         pw = prev_toks[-1]
         nw = nxt_toks[0]
         is_echo = (
-            pw == nw
-            or (
-                len(nw) >= 3
-                and len(pw) >= 3
-                and (pw.endswith(nw) or nw.startswith(pw) or pw.startswith(nw))
-            )
+            (len(nxt_toks) == 1 and (pw == nw or (len(nw) >= 3 and len(pw) >= 3 and pw.endswith(nw))))
+            or (gap <= 0.05 and pw == nw)
         )
         if is_echo:
             expanded = Sentence(
@@ -639,7 +668,7 @@ def compute_window_commit(
             else:
                 return [], start_t, False
 
-        last_term_idx = sents.index(terminated[-1])
+        last_term_idx = next(i for i, x in enumerate(sents) if x is terminated[-1])
         if (
             boundary_guard_s > 0.0
             and len(terminated) >= 2
@@ -647,7 +676,7 @@ def compute_window_commit(
             and terminated[-2].end > (start_t + 1.0)
         ):
             terminated = terminated[:-1]
-            last_term_idx = sents.index(terminated[-1])
+            last_term_idx = next(i for i, x in enumerate(sents) if x is terminated[-1])
 
         commit = sents[: last_term_idx + 1]
         next_start = commit[-1].end

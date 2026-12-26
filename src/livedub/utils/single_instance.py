@@ -40,14 +40,20 @@ def normalize_open_args(files: list[str] | None, cwd: Path | None = None) -> lis
         if not s:
             continue
         if s.lower().startswith("file://"):
+            raw_after = s[7:]
+            # Preserve raw '#' and '?' in unescaped local file:// URIs (e.g. "Lecture #1.mp4")
             parsed = urlparse(s)
-            local = unquote(parsed.path)
-            if parsed.netloc and parsed.netloc.lower() != "localhost":
-                # UNC path on Windows: file://server/share/video.mp4
-                local = f"//{parsed.netloc}{local}"
-            elif len(local) >= 3 and local[0] == "/" and local[2] == ":":
-                # Windows file URI: file:///C:/Users/... -> C:/Users/...
-                local = local[1:]
+            netloc = parsed.netloc
+            if len(netloc) == 2 and netloc[0].isalpha() and netloc[1] == ":":
+                # Two-slash Windows file URI: file://C:/Users/video.mp4
+                local = unquote(raw_after)
+            elif netloc and netloc.lower() != "localhost":
+                local = f"//{netloc}{unquote(parsed.path)}"
+            else:
+                path_part = raw_after[len(netloc):] if netloc else raw_after
+                local = unquote(path_part)
+                if len(local) >= 3 and local[0] == "/" and local[1].isalpha() and local[2] == ":":
+                    local = local[1:]
             s = local
         if "://" in s:
             out.append(s)
@@ -69,7 +75,7 @@ def default_server_name(config_path: str | None = None) -> str:
     except Exception:
         user = os.environ.get("USER") or os.environ.get("USERNAME") or "default"
     uid = str(os.getuid()) if hasattr(os, "getuid") else ""
-    cfg_scope = str(Path(config_path).resolve()) if config_path else "default"
+    cfg_scope = os.path.normcase(str(Path(config_path).resolve())) if config_path else "default"
     raw = f"kovence-player:{user}:{uid}:{cfg_scope}"
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
     return f"kovence-player-{digest}"
@@ -105,15 +111,32 @@ class SingleInstanceManager(QObject):
 
         payload = (json.dumps({"files": list(files)}, ensure_ascii=False) + "\n").encode("utf-8")
         try:
+            import time
+
+            deadline = time.monotonic() + (timeout_ms / 1000.0)
             sock.write(payload)
-            if not sock.waitForBytesWritten(timeout_ms):
+            sock.flush()
+            while (
+                sock.bytesToWrite() > 0
+                and sock.state() == QLocalSocket.LocalSocketState.ConnectedState
+            ):
+                rem_ms = int((deadline - time.monotonic()) * 1000)
+                if rem_ms <= 0 or not sock.waitForBytesWritten(rem_ms):
+                    break
+            rem_ms = max(1, int((deadline - time.monotonic()) * 1000))
+            while sock.bytesAvailable() <= 0 and sock.state() == QLocalSocket.LocalSocketState.ConnectedState:
+                slice_ms = min(25, max(1, int((deadline - time.monotonic()) * 1000)))
+                if sock.waitForReadyRead(slice_ms):
+                    break
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.005)
+            ack = bytes(sock.readAll()).decode("utf-8", errors="ignore").strip()
+            if not ack.startswith("OK"):
                 return False
-            if sock.waitForReadyRead(timeout_ms):
-                ack = bytes(sock.readAll()).decode("utf-8", errors="ignore").strip()
-                if ack.startswith("OK"):
-                    parts = ack.split()
-                    if len(parts) >= 2 and parts[1].isdigit():
-                        allow_windows_set_foreground(int(parts[1]))
+            parts = ack.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                allow_windows_set_foreground(int(parts[1]))
             return True
         except Exception as exc:
             logger.debug("Single-instance send failed: %s", exc)
@@ -128,6 +151,17 @@ class SingleInstanceManager(QObject):
     def start_server(self) -> bool:
         """Bind the single-instance local IPC server, recovering from stale crash sockets."""
         self.stop()
+        # Probe first so we never unlink/steal a live peer's Unix socket (Qt6 on Linux may
+        # otherwise allow listen() over an active peer during concurrent launches).
+        probe = QLocalSocket()
+        probe.connectToServer(self._server_name)
+        if probe.waitForConnected(150):
+            probe.disconnectFromServer()
+            probe.close()
+            return False
+        probe.abort()
+        probe.close()
+
         srv = QLocalServer(self)
         srv.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
 
@@ -202,6 +236,10 @@ class SingleInstanceManager(QObject):
         if buf is None:
             return
         buf.extend(bytes(sock.readAll()))
+        if len(buf) > 1024 * 1024 and b"\n" not in buf:
+            self._buffers.pop(sock, None)
+            sock.abort()
+            return
         if b"\n" not in buf:
             return
         line, _sep, _rest = buf.partition(b"\n")
@@ -217,12 +255,13 @@ class SingleInstanceManager(QObject):
         try:
             sock.write(f"OK {os.getpid()}\n".encode("ascii"))
             sock.flush()
-            sock.waitForBytesWritten(200)
+            if sock.bytesToWrite() > 0 and sock.state() == QLocalSocket.LocalSocketState.ConnectedState:
+                sock.waitForBytesWritten(200)
         except Exception:
             pass
         sock.disconnectFromServer()
         if sys.platform.startswith("win"):
-            QTimer.singleShot(20, lambda f=files: self.message_received.emit(f))
+            QTimer.singleShot(20, self, lambda f=files: self.message_received.emit(f))
         else:
             self.message_received.emit(files)
 

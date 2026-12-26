@@ -80,20 +80,57 @@ def _as_bool(val: Any, default: bool) -> bool:
     return default
 
 
-def _as_int(val: Any, default: int, lo: int, hi: int) -> int:
+def _is_finite_number(val: Any) -> bool:
+    import math
+
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return False
+    return math.isfinite(float(val))
+
+
+def has_ai_endpoint_creds(base_url: str, model: str, api_key: str) -> bool:
+    """Return True when an AI endpoint has a URL+model and either an API key or localhost target."""
+    from urllib.parse import urlparse
+
+    url = (base_url or "").strip()
+    mdl = (model or "").strip()
+    key = (api_key or "").strip()
+    if not url or not mdl:
+        return False
+    if key:
+        return True
     try:
-        return int(_clamp(int(round(float(val))), lo, hi))
-    except (TypeError, ValueError):
+        host = (urlparse(url).hostname or "").lower()
+    except Exception:
+        host = ""
+    return host in ("localhost", "127.0.0.1", "::1")
+
+
+def _as_int(val: Any, default: int, lo: int, hi: int) -> int:
+    import math
+
+    if isinstance(val, bool):
+        return default
+    try:
+        f = float(val)
+        if not math.isfinite(f):
+            return default
+        return int(_clamp(int(round(f)), lo, hi))
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
 def _as_float(val: Any, default: float, lo: float, hi: float) -> float:
+    import math
+
+    if isinstance(val, bool):
+        return default
     try:
         v = float(val)
-        if v != v:  # NaN
+        if not math.isfinite(v):
             return default
         return float(_clamp(v, lo, hi))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -316,11 +353,7 @@ def validate_and_clamp(cfg: AppConfig) -> AppConfig:
 
     tr_c = cfg.translate
     tr_c.provider = _as_choice(tr_c.provider, "google", ("google", "ai", "mymemory", "libretranslate"))
-    if tr_c.provider == "ai" and not tr_c.ai_api_key.strip():
-        tr_c.provider = "google"
-    if tr_c.provider == "libretranslate" and not tr_c.libretranslate_key.strip():
-        tr_c.provider = "google"
-    tr_c.timeout_s = _as_int(tr_c.timeout_s, 20, 2, 120)
+    tr_c.timeout_s = _as_int(tr_c.timeout_s, 35, 2, 120)
     tr_c.retries = _as_int(tr_c.retries, 3, 0, 10)
     if not isinstance(tr_c.libretranslate_url, str):
         tr_c.libretranslate_url = ""
@@ -336,6 +369,12 @@ def validate_and_clamp(cfg: AppConfig) -> AppConfig:
         tr_c.ai_api_key = ""
     if not isinstance(tr_c.ai_extra_body, str):
         tr_c.ai_extra_body = ""
+    if tr_c.provider == "ai" and not has_ai_endpoint_creds(
+        tr_c.ai_base_url, tr_c.ai_model, tr_c.ai_api_key
+    ):
+        tr_c.provider = "google"
+    if tr_c.provider == "libretranslate" and not tr_c.libretranslate_key.strip():
+        tr_c.provider = "google"
     if (
         not isinstance(tr_c.ai_system_prompt, str)
         or not tr_c.ai_system_prompt.strip()
@@ -398,16 +437,20 @@ def validate_and_clamp(cfg: AppConfig) -> AppConfig:
         [int(v) for v in w.screen_geometry]
         if isinstance(w.screen_geometry, list)
         and len(w.screen_geometry) == 4
-        and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in w.screen_geometry)
+        and all(_is_finite_number(v) for v in w.screen_geometry)
         else []
     )
     w.window_rect = (
         [int(v) for v in w.window_rect]
         if isinstance(w.window_rect, list)
         and len(w.window_rect) == 4
-        and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in w.window_rect)
+        and all(_is_finite_number(v) for v in w.window_rect)
         else []
     )
+    if not isinstance(w.geometry, str):
+        w.geometry = ""
+    if not isinstance(w.state, str):
+        w.state = ""
     w.maximized = _as_bool(w.maximized, False)
     w.playlist_visible = _as_bool(w.playlist_visible, False)
     w.always_on_top = _as_bool(w.always_on_top, False)

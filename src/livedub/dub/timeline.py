@@ -117,7 +117,8 @@ class DubTimeline(QObject):
             self._asr_until = self._window_start
             self._finished = False
             self._forward_finished = False
-        self.ready_until_changed.emit(self._ready_until)
+            ru = self._ready_until
+        self.ready_until_changed.emit(ru)
         self.timeline_updated.emit()
 
     def reposition_preserving_progress(self, position: float, covered_until: float | None = None) -> None:

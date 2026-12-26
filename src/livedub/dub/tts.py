@@ -42,7 +42,7 @@ _TRIM_SILENCE_FILTER = (
 )
 
 
-def _trim_mp3_bytes_silence(mp3_bytes: bytes, min_valid_s: float = 0.15) -> bytes:
+def _trim_mp3_bytes_silence(mp3_bytes: bytes, min_valid_s: float = 0.20) -> bytes:
     """Trim dead leading/trailing silence in memory via ffmpeg pipe (0 temp files)."""
     if not mp3_bytes:
         return mp3_bytes
@@ -494,7 +494,13 @@ def _fit_mp3_to_target_duration(
     max_speed: float = 1.40,
 ) -> float:
     """Gently time-fit an overflowing clip (e.g. Mithi fallback or long split) toward target slot."""
-    if target_duration_s is None or target_duration_s < 1.0 or cur_dur <= 0.4:
+    if (
+        target_duration_s is None
+        or not math.isfinite(float(target_duration_s))
+        or not math.isfinite(float(cur_dur))
+        or target_duration_s < 1.0
+        or cur_dur <= 0.4
+    ):
         return cur_dur
     target_s = float(target_duration_s)
     if cur_dur <= target_s * 1.04:
@@ -524,13 +530,16 @@ def _fit_mp3_to_target_duration(
         )
         if res.returncode == 0 and fit_tmp.exists():
             new_dur = measure_mp3_duration(fit_tmp)
-            if new_dur >= 0.15:
+            if new_dur >= 0.20:
                 fit_tmp.replace(mp3_path)
                 return new_dur
     except Exception:
         pass
     finally:
-        fit_tmp.unlink(missing_ok=True)
+        try:
+            fit_tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
     return cur_dur
 
 
@@ -542,7 +551,14 @@ def _fit_mp3_bytes_to_target_duration(
     max_speed: float = 1.40,
 ) -> tuple[bytes, float]:
     """Gently time-fit an overflowing MP3 buffer in memory toward target slot."""
-    if not mp3_bytes or target_duration_s is None or target_duration_s < 1.0 or cur_dur <= 0.4:
+    if (
+        not mp3_bytes
+        or target_duration_s is None
+        or not math.isfinite(float(target_duration_s))
+        or not math.isfinite(float(cur_dur))
+        or target_duration_s < 1.0
+        or cur_dur <= 0.4
+    ):
         return mp3_bytes, cur_dur
     target_s = float(target_duration_s)
     if cur_dur <= target_s * 1.04:
@@ -673,6 +689,7 @@ class EdgeTTSProvider(TTSProvider):
         self._io_executor = DaemonThreadPool(max_workers=4, thread_name_prefix="EdgeTTSExec")
         self._loop_ready = threading.Event()
         self._loop_stopped = threading.Event()
+        self._loop_lock = threading.Lock()
         self._closed = False
         self._sem: asyncio.Semaphore | None = None
         self._pace_lock: asyncio.Lock | None = None
@@ -690,7 +707,11 @@ class EdgeTTSProvider(TTSProvider):
         self._pace_lock = asyncio.Lock()
         self._loop_ready.set()
         try:
-            if not self._closed:
+            with self._loop_lock:
+                should_run = not self._closed
+                if should_run:
+                    self._loop.call_soon(lambda: self._loop.stop() if self._closed else None)
+            if should_run:
                 self._loop.run_forever()
         finally:
             try:
@@ -771,11 +792,12 @@ class EdgeTTSProvider(TTSProvider):
         self._loop.create_task(_drain_and_stop())
 
     def shutdown(self) -> None:
-        self._closed = True
+        with self._loop_lock:
+            self._closed = True
         if threading.current_thread() is not self._thread and self._thread.is_alive():
             self._loop_ready.wait(timeout=0.5)
         try:
-            if not self._loop.is_closed() and self._loop.is_running():
+            if not self._loop.is_closed():
                 self._loop.call_soon_threadsafe(self._request_loop_stop)
         except Exception:
             try:
@@ -1910,7 +1932,10 @@ class MithiProvider:
                     _, err = proc.communicate(input=audio.astype("float32").tobytes(), timeout=60)
                 except subprocess.TimeoutExpired:
                     proc.kill()
-                    proc.communicate()
+                    try:
+                        proc.communicate(timeout=2.0)
+                    except (subprocess.TimeoutExpired, OSError, ValueError):
+                        pass
                     raise RuntimeError("ffmpeg timed out encoding Mithi output")
             finally:
                 for pipe in (getattr(proc, "stdin", None), getattr(proc, "stderr", None)):
@@ -1942,10 +1967,16 @@ class MithiProvider:
             tmp_mp3.replace(out_path)
             return dur
         except OfflineTTSUnavailableError:
-            tmp_mp3.unlink(missing_ok=True)
+            try:
+                tmp_mp3.unlink(missing_ok=True)
+            except OSError:
+                pass
             raise
         except Exception as in_proc_exc:
-            tmp_mp3.unlink(missing_ok=True)
+            try:
+                tmp_mp3.unlink(missing_ok=True)
+            except OSError:
+                pass
             logger.warning("In-process Mithi synthesis failed (%s); falling back to subprocess.", in_proc_exc)
 
         # 2. Subprocess fallback
@@ -1959,7 +1990,9 @@ class MithiProvider:
             os.close(fd_wav)
 
             # Build a clean subprocess environment: venv python only, no Anaconda/Conda leakage
-            venv_dir = Path(sys.executable).parent.parent  # .venv/
+            exe_dir = Path(sys.executable).parent
+            venv_dir = exe_dir.parent
+            is_venv = (venv_dir / "pyvenv.cfg").exists()
             clean_env = {
                 k: v for k, v in os.environ.items()
                 if k not in {
@@ -1969,9 +2002,16 @@ class MithiProvider:
                 }
             }
             clean_env["PYTHONPATH"] = ""
-            clean_env["VIRTUAL_ENV"] = str(venv_dir)
+            clean_env["PYTHONIOENCODING"] = "utf-8"
+            clean_env["PYTHONUTF8"] = "1"
+            if is_venv:
+                clean_env["VIRTUAL_ENV"] = str(venv_dir)
             path_parts = os.environ.get("PATH", "").split(os.pathsep)
-            clean_parts = [str(venv_dir / "bin")] + [
+            scripts_dir = venv_dir / ("Scripts" if os.name == "nt" else "bin")
+            head_dirs = [str(exe_dir)]
+            if is_venv and scripts_dir.exists() and str(scripts_dir) != str(exe_dir):
+                head_dirs.append(str(scripts_dir))
+            clean_parts = head_dirs + [
                 p for p in path_parts
                 if "anaconda" not in p.lower() and "conda" not in p.lower()
                 and "miniforge" not in p.lower() and "mambaforge" not in p.lower()
@@ -1994,6 +2034,8 @@ class MithiProvider:
                     env=clean_env,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=120,
                     creationflags=creationflags,
                 )
@@ -2098,7 +2140,11 @@ class AutoTTSProvider:
         """
         base_pct = self._parse_rate_pct(base_rate)
         clean_base = f"{base_pct:+d}%"
-        if target_duration_s is None or target_duration_s < 1.2:
+        if (
+            target_duration_s is None
+            or not math.isfinite(float(target_duration_s))
+            or target_duration_s < 1.2
+        ):
             return clean_base
 
         spoken_chars = len(re.sub(r"\s+", "", normalize_tts_text(text)))
@@ -2349,9 +2395,15 @@ class AutoTTSProvider:
             max_attempts=max_attempts,
             attempt_timeout_s=attempt_timeout_s,
         )
+        edge_clean = sanitize_tts_text_for_lang(
+            text, "bn" if voice.lower().startswith("bn-") else None
+        )
+        safe_rate = self.edge._sanitize_rate_vol(eff_rate)
+        safe_pitch = self.edge._sanitize_pitch(pitch)
+        safe_vol = self.edge._sanitize_rate_vol(volume)
         dur = maybe_fit_cached_tts_clip(
             cache,
-            make_tts_key(cleaned, voice, eff_rate, pitch, volume),
+            make_tts_key(edge_clean or cleaned, voice, safe_rate, safe_pitch, safe_vol),
             clip_path,
             dur,
             target_duration_s,

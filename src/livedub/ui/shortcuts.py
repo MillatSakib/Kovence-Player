@@ -47,11 +47,19 @@ SHORTCUT_LABELS: dict[str, str] = {
 
 
 def find_shortcut_conflicts(shortcuts: dict[str, str]) -> dict[str, list[str]]:
-    """Return {key_seq: [action_keys]} for any key sequence assigned to >1 action."""
+    """Return {key_seq: [action_keys]} for any key sequence assigned to >1 action (or reserved Escape)."""
+    from PySide6.QtGui import QKeySequence
+
     by_seq: dict[str, list[str]] = {}
     for action, seq in shortcuts.items():
-        norm = seq.strip()
-        if not norm:
+        raw = seq.strip()
+        if not raw:
             continue
+        norm = QKeySequence(raw).toString(QKeySequence.SequenceFormat.PortableText) or raw
         by_seq.setdefault(norm, []).append(action)
-    return {seq: acts for seq, acts in by_seq.items() if len(acts) > 1}
+    conflicts = {seq: acts for seq, acts in by_seq.items() if len(acts) > 1}
+    if "Esc" in by_seq or "Escape" in by_seq:
+        esc_key = "Esc" if "Esc" in by_seq else "Escape"
+        acts = list(by_seq.get("Esc", [])) + list(by_seq.get("Escape", []))
+        conflicts[esc_key] = [*acts, "(Reserved: Exit Fullscreen)"]
+    return conflicts

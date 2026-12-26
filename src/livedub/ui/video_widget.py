@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
+import unicodedata
 import weakref
 from typing import Callable, TYPE_CHECKING
 
-from PySide6.QtCore import QMetaObject, QSize, Qt, QTimer, Signal, Slot
+from PySide6.QtCore import QMetaObject, QSize, Qt, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import (
     QDragEnterEvent,
     QDropEvent,
@@ -66,13 +68,22 @@ def _pack_words_balanced(words: list[str], fits_fn: Callable[[str], bool]) -> li
             if fits_fn(w):
                 cur = w
             else:
-                # Hard-wrap an unusually long unbroken token.
-                piece = ""
+                # Hard-wrap an unusually long unbroken token along grapheme boundaries (preserving Indic combining marks).
+                clusters: list[str] = []
                 for ch in w:
-                    ch_cand = piece + ch
+                    if clusters and (
+                        unicodedata.category(ch).startswith("M")
+                        or clusters[-1].endswith("\u09cd")
+                    ):
+                        clusters[-1] += ch
+                    else:
+                        clusters.append(ch)
+                piece = ""
+                for cl in clusters:
+                    ch_cand = piece + cl
                     if piece and not fits_fn(ch_cand):
                         greedy.append(piece)
-                        piece = ch
+                        piece = cl
                     else:
                         piece = ch_cand
                 cur = piece
@@ -171,7 +182,8 @@ def pick_caption_cue(cues: list[str], progress: float | None) -> str:
         return ""
     if len(cues) == 1 or progress is None:
         return cues[0]
-    p = max(0.0, min(1.0, float(progress)))
+    pf = float(progress)
+    p = max(0.0, min(1.0, pf)) if math.isfinite(pf) else 0.0
     if p >= 1.0:
         return cues[-1]
     weights = [max(4, len(c)) for c in cues]
@@ -386,6 +398,7 @@ class VideoWidget(QWidget):
 
         # Dub / Whisper cinema subtitle pill: ~71% dark scrim keeps text legible even over solid white video frames.
         self.caption_label = QLabel(self)
+        self.caption_label.setTextFormat(Qt.TextFormat.PlainText)
         self.caption_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.caption_label.setWordWrap(True)
         self.caption_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
@@ -398,6 +411,7 @@ class VideoWidget(QWidget):
 
         # Toast notification (mouse-transparent so clicking video is never blocked)
         self.toast_label = QLabel(self)
+        self.toast_label.setTextFormat(Qt.TextFormat.PlainText)
         self.toast_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.toast_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.toast_label.setStyleSheet(
@@ -440,6 +454,7 @@ class VideoWidget(QWidget):
         self._osd_icon_lbl.hide()
 
         self.osd_label = QLabel(self.osd_badge)
+        self.osd_label.setTextFormat(Qt.TextFormat.PlainText)
         self.osd_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.osd_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.osd_label.setStyleSheet(
@@ -454,6 +469,7 @@ class VideoWidget(QWidget):
         self._osd_sep_lbl.hide()
 
         self._osd_detail_lbl = QLabel(self.osd_badge)
+        self._osd_detail_lbl.setTextFormat(Qt.TextFormat.PlainText)
         self._osd_detail_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self._osd_detail_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._osd_detail_lbl.setStyleSheet(
@@ -612,8 +628,8 @@ class VideoWidget(QWidget):
         self._osd_timer.start(duration_ms)
 
     def _caption_layout_width(self) -> int:
-        cap_w = max(280, int(self.width() * 0.85))
-        return max(120, cap_w - 30)
+        cap_w = min(self.width(), max(280, int(self.width() * 0.85)))
+        return max(80, cap_w - 30)
 
     def _text_fits_lines(self, text: str, max_width: int, max_lines: int) -> bool:
         font = self.caption_label.font()
@@ -649,10 +665,13 @@ class VideoWidget(QWidget):
             raw_dst,
             raw_src,
             layout_w,
+            round(float(self.devicePixelRatioF()), 2),
             font.family(),
             font.pointSize(),
             font.pixelSize(),
             int(font.weight()),
+            font.italic(),
+            font.styleName(),
         )
         if cache_key != self._caption_cache_key:
             self._caption_cache_key = cache_key
@@ -693,7 +712,8 @@ class VideoWidget(QWidget):
         self._raw_caption_dst = raw_dst
         self._raw_caption_src = raw_src
         if progress is not None:
-            self._caption_progress = max(0.0, min(1.0, float(progress)))
+            pf = float(progress)
+            self._caption_progress = max(0.0, min(1.0, pf)) if math.isfinite(pf) else 0.0
         elif text_changed:
             self._caption_progress = 0.0
         self._render_caption_cue()
@@ -701,7 +721,10 @@ class VideoWidget(QWidget):
     def set_caption_progress(self, progress: float) -> None:
         if not self._raw_caption_dst and not self._raw_caption_src:
             return
-        self._caption_progress = max(0.0, min(1.0, float(progress)))
+        pf = float(progress)
+        if not math.isfinite(pf):
+            return
+        self._caption_progress = max(0.0, min(1.0, pf))
         self._render_caption_cue()
 
     def resizeEvent(self, event: QResizeEvent) -> None:
@@ -712,14 +735,14 @@ class VideoWidget(QWidget):
     def _position_caption(self) -> None:
         w, h = self.width(), self.height()
         if self.caption_label.text():
-            cap_w = max(280, int(w * 0.85))
+            cap_w = min(w, max(280, int(w * 0.85)))
             fm = self.caption_label.fontMetrics()
             rect = fm.boundingRect(
-                0, 0, max(120, cap_w - 28), 1000,
+                0, 0, max(80, cap_w - 28), 1000,
                 Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignCenter,
                 self.caption_label.text(),
             )
-            target_w = max(120, min(cap_w, rect.width() + 30))
+            target_w = max(min(120, cap_w), min(cap_w, rect.width() + 30))
             target_h = max(36, rect.height() + 18)
             self.caption_label.setFixedSize(target_w, target_h)
             bottom_margin = 72 if self.loading_overlay.isVisible() else 22
@@ -742,7 +765,7 @@ class VideoWidget(QWidget):
         w, h = self.width(), self.height()
         self.idle_widget.setGeometry(0, 0, w, h)
         # Loading overlay near bottom edge
-        ov_w = min(560, max(280, w - 40))
+        ov_w = min(w, min(560, max(280, w - 40)))
         ov_h = 46
         self.loading_overlay.setGeometry((w - ov_w) // 2, max(10, h - ov_h - 14), ov_w, ov_h)
         self.loading_overlay.raise_()
@@ -795,11 +818,19 @@ class VideoWidget(QWidget):
         items: list[str] = []
         if event.mimeData().hasUrls():
             for u in event.mimeData().urls():
-                items.append(u.toLocalFile() if u.isLocalFile() else u.toString())
+                val = (u.toLocalFile() if u.isLocalFile() else u.toString()).strip()
+                if val:
+                    items.append(val)
         elif event.mimeData().hasText():
-            txt = event.mimeData().text().strip()
-            if txt:
-                items.append(txt)
+            for line in event.mimeData().text().splitlines():
+                txt = line.strip()
+                if not txt:
+                    continue
+                if txt.lower().startswith("file://"):
+                    u = QUrl(txt)
+                    txt = (u.toLocalFile() if u.isLocalFile() else txt).strip()
+                if txt:
+                    items.append(txt)
         if items:
             self.files_dropped.emit(items)
             event.acceptProposedAction()

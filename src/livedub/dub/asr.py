@@ -381,30 +381,33 @@ class ASREngine:
                 if not is_bad and not (det_base in _NICHE_CONFUSABLE_LANGS and det_p < 0.78):
                     return None
                 if top_probs:
-                    # Prefer strong English runner-up when a niche language is shaky on accented speech.
-                    for cand, prob in top_probs:
-                        cb = cand.split("-")[0].strip().lower()
-                        if cb == "en" and det_base != "en" and (
-                            (det_base in _NICHE_CONFUSABLE_LANGS and prob >= 0.20)
-                            or (is_bad and prob >= 0.18)
+                    # Pick the strongest non-niche runner-up fairly (preferring 'en' only on ties/high prob).
+                    candidates = [
+                        (cand, prob, cand.split("-")[0].strip().lower())
+                        for cand, prob in top_probs
+                        if cand.split("-")[0].strip().lower() != det_base
+                        and cand.split("-")[0].strip().lower() not in _NICHE_CONFUSABLE_LANGS
+                    ]
+                    candidates.sort(key=lambda item: (item[1], 1 if item[2] == "en" else 0), reverse=True)
+                    if candidates:
+                        best_cand, best_prob, best_cb = candidates[0]
+                        if (
+                            best_prob >= 0.25
+                            or (det_base in _NICHE_CONFUSABLE_LANGS and best_cb == "en" and best_prob >= 0.20)
+                            or (is_bad and best_prob >= 0.18)
                         ):
-                            return "en"
-                    for cand, prob in top_probs:
-                        cb = cand.split("-")[0].strip().lower()
-                        if cb != det_base and cb not in _NICHE_CONFUSABLE_LANGS and prob >= 0.25:
-                            return cand
-                if is_bad and det_base in _NICHE_CONFUSABLE_LANGS:
-                    return "en"
+                            return best_cand
                 return None
 
-            def _quality_score(raw_list: list[RawSegment], filtered_list: list[RawSegment]) -> tuple[int, float, float]:
+            def _quality_score(raw_list: list[RawSegment], filtered_list: list[RawSegment]) -> tuple[int, float, float, float]:
                 word_cnt = sum(len(r.words) for r in filtered_list)
+                kept_ratio = (len(filtered_list) / len(raw_list)) if raw_list else 0.0
                 avg_lp = (
                     sum(r.avg_logprob for r in filtered_list) / len(filtered_list)
                     if filtered_list
                     else -9.0
                 )
-                return (1 if word_cnt >= 2 else 0, avg_lp, float(word_cnt))
+                return (1 if word_cnt >= 2 else 0, round(kept_ratio, 2), avg_lp, float(word_cnt))
 
             segments_iter, info = _run_model_transcribe(lang_arg)
             det_lang = str(getattr(info, "language", language or "en") or "en")
@@ -443,7 +446,19 @@ class ASREngine:
                     det_prob,
                     rescue_lang,
                 )
-                r_iter, _r_info = _run_model_transcribe(rescue_lang)
+                r_iter, r_info = _run_model_transcribe(rescue_lang)
+                rescue_base = rescue_lang.split("-")[0].strip().lower()
+                if abort_if_language and rescue_base == abort_if_language.split("-")[0].strip().lower():
+                    return ASRResult(
+                        words=[],
+                        language=rescue_lang,
+                        language_probability=max(
+                            0.6,
+                            float(getattr(r_info, "language_probability", 0.0) or 0.0),
+                        ),
+                        raw_segments=[],
+                        all_language_probs=top_probs,
+                    )
                 r_raw, r_filtered = _consume_segments(
                     r_iter,
                     expected_lang=rescue_lang,
@@ -455,7 +470,6 @@ class ASREngine:
                 ):
                     raw_segments, filtered = r_raw, r_filtered
                     det_lang = rescue_lang
-                    rescue_base = rescue_lang.split("-")[0].strip().lower()
                     rescue_prob = next(
                         (p for l_code, p in (top_probs or ()) if l_code.split("-")[0].lower() == rescue_base),
                         0.0,
@@ -465,10 +479,13 @@ class ASREngine:
                         if r_filtered
                         else -9.0
                     )
-                    if rescue_base not in _NICHE_CONFUSABLE_LANGS and r_avg_lp >= -0.95:
-                        det_prob = max(0.75, rescue_prob)
+                    kept_ratio = (len(r_filtered) / len(r_raw)) if r_raw else 0.0
+                    if rescue_base not in _NICHE_CONFUSABLE_LANGS and rescue_prob >= 0.25 and kept_ratio >= 0.8 and r_avg_lp >= -0.95:
+                        det_prob = max(rescue_prob, 0.75)
+                    elif rescue_base not in _NICHE_CONFUSABLE_LANGS and rescue_prob >= 0.18 and r_avg_lp >= -0.95:
+                        det_prob = max(rescue_prob, 0.55)
                     else:
-                        det_prob = max(0.55, rescue_prob)
+                        det_prob = rescue_prob
 
             all_words: list[Word] = []
             for rs in filtered:

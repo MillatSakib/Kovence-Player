@@ -19,6 +19,8 @@ class DuckController(QObject):
         self._ducked: bool = False
         self._dub_active: bool = False
         self._fallback_unmute: bool = False
+        self._duck_muted: bool = False
+        self._user_muted: bool = False
 
         self._current_factor: float = 1.0
         self._target_factor: float = 1.0
@@ -35,14 +37,27 @@ class DuckController(QObject):
         otherwise_pct: int,
         dub_active: bool,
     ) -> None:
+        was_active = self._dub_active
         self._user_volume = max(0, min(130, int(user_volume)))
         self._during_speech_pct = max(0, min(100, int(during_speech_pct)))
         self._otherwise_pct = max(0, min(100, int(otherwise_pct)))
         self._dub_active = bool(dub_active)
+        if not self._dub_active and was_active and self._duck_muted:
+            self._duck_muted = False
+            if not self._user_muted:
+                self._mpv.set_mute(False)
         if self._dub_active and self._during_speech_pct == 0 and self._otherwise_pct == 0:
+            self._duck_muted = True
             self._mpv.set_volume(0.0)
             self._mpv.set_mute(True)
         self._update_target()
+
+    def set_user_mute(self, muted: bool) -> None:
+        self._user_muted = bool(muted)
+        if self._user_muted:
+            self._mpv.set_mute(True)
+        elif not self._duck_muted:
+            self._mpv.set_mute(False)
 
     def set_user_volume(self, vol: int) -> None:
         self._user_volume = max(0, min(130, int(vol)))
@@ -66,10 +81,12 @@ class DuckController(QObject):
         self._ducked = False
         self._dub_active = False
         self._fallback_unmute = False
+        self._duck_muted = False
         self._target_factor = 1.0
         self._current_factor = 1.0
         self._timer.stop()
-        self._mpv.set_mute(False)
+        if not self._user_muted:
+            self._mpv.set_mute(False)
         self._apply_current()
 
     def _update_target(self) -> None:
@@ -106,18 +123,20 @@ class DuckController(QObject):
     def _apply_current(self) -> None:
         if self._dub_active:
             if self._fallback_unmute:
-                self._mpv.set_mute(False)
+                self._duck_muted = False
+                if not self._user_muted:
+                    self._mpv.set_mute(False)
                 self._mpv.set_volume(float(self._user_volume))
                 return
             if self._during_speech_pct == 0 and self._otherwise_pct == 0:
+                self._duck_muted = True
                 self._mpv.set_volume(0.0)
                 self._mpv.set_mute(True)
                 return
-            self._mpv.set_mute(False)
-            if not self._ducked:
-                target_pct = min(self._otherwise_pct, 10) if self._during_speech_pct == 0 else self._otherwise_pct
-                self._mpv.set_volume(self._user_volume * (target_pct / 100.0))
-            else:
-                self._mpv.set_volume(self._user_volume * (self._during_speech_pct / 100.0))
+            if self._duck_muted:
+                self._duck_muted = False
+                if not self._user_muted:
+                    self._mpv.set_mute(False)
+            self._mpv.set_volume(self._user_volume * self._current_factor)
             return
         self._mpv.set_volume(self._user_volume * self._current_factor)
