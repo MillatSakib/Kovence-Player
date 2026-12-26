@@ -172,12 +172,14 @@ class TranslateConfig:
     ai_base_url: str = "https://ollama.com/v1"
     ai_model: str = "gemma4:31b-cloud"
     ai_api_key: str = ""
+    ai_extra_body: str = ""  # Optional JSON object merged into primary AI request body (e.g. disable thinking)
     ai_system_prompt: str = DEFAULT_AI_SYSTEM_PROMPT
     ai_fallback_enabled: bool = False
     ai_fallback_provider: str = "ollama_cloud"
     ai_fallback_base_url: str = "https://ollama.com/v1"
     ai_fallback_model: str = ""
     ai_fallback_api_key: str = ""
+    ai_fallback_extra_body: str = ""  # Optional JSON object merged into fallback AI request body
     ai_recovery_check_seconds: int = 45
 
 
@@ -332,6 +334,8 @@ def validate_and_clamp(cfg: AppConfig) -> AppConfig:
         tr_c.ai_model = "gemma4:31b-cloud"
     if not isinstance(tr_c.ai_api_key, str):
         tr_c.ai_api_key = ""
+    if not isinstance(tr_c.ai_extra_body, str):
+        tr_c.ai_extra_body = ""
     if (
         not isinstance(tr_c.ai_system_prompt, str)
         or not tr_c.ai_system_prompt.strip()
@@ -347,6 +351,8 @@ def validate_and_clamp(cfg: AppConfig) -> AppConfig:
         tr_c.ai_fallback_model = ""
     if not isinstance(tr_c.ai_fallback_api_key, str):
         tr_c.ai_fallback_api_key = ""
+    if not isinstance(tr_c.ai_fallback_extra_body, str):
+        tr_c.ai_fallback_extra_body = ""
     tr_c.ai_recovery_check_seconds = _as_int(tr_c.ai_recovery_check_seconds, 45, 15, 300)
 
     c = cfg.cache

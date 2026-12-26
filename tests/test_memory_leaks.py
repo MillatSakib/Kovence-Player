@@ -398,3 +398,181 @@ def test_dialogs_do_not_accumulate_children_and_icon_cache_is_bounded(tmp_path):
     assert len(_PIXMAP_CACHE) <= 256
     clear_icon_caches()
     assert len(ICON_CACHE) == 0
+
+
+def test_app_and_main_window_import_defer_heavy_modules():
+    """Startup imports must not eagerly load numpy, requests, certifi, deno, ML stacks, or heavy dialogs."""
+    import os
+    import sys
+
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = src_dir + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    probe = (
+        "import sys\n"
+        "import livedub.app\n"
+        "import livedub.ui.main_window\n"
+        "forbidden = [\n"
+        "    'numpy', 'requests', 'urllib3', 'certifi', 'deno', 'faster_whisper', 'torch',\n"
+        "    'edge_tts', 'aiohttp', 'mutagen', 'yt_dlp', 'livedub.dub.stream',\n"
+        "    'livedub.ui.dialogs', 'livedub.ui.settings_dialog', 'livedub.ui.model_manager_dialog',\n"
+        "]\n"
+        "loaded = [m for m in forbidden if m in sys.modules]\n"
+        "assert not loaded, f'Eagerly imported heavy modules at startup: {loaded}'\n"
+    )
+    res = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=15, env=env)
+    assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+
+
+def test_daemon_thread_pool_and_run_in_thread_exit_instantly_without_leaks():
+    """DaemonThreadPool and run_in_thread must not block process exit or retain completed payload refs."""
+    import sys
+    import warnings
+    from livedub.utils.threads import (
+        DaemonThreadPool,
+        _ACTIVE_WORKERS,
+        clear_active_workers,
+        run_in_thread,
+    )
+
+    # 1. Payload release (zero RAM leak in idle pool workers) & cancellation on shutdown
+    pool = DaemonThreadPool(max_workers=2, thread_name_prefix="TestPool")
+    try:
+        class _Payload:
+            pass
+
+        payload = _Payload()
+        wr = weakref.ref(payload)
+        fut = pool.submit(lambda obj: id(obj), payload)
+        assert fut.result(timeout=2.0) == id(payload)
+        del payload, fut
+        # Wait briefly for worker loop to clear locals and return to idle get()
+        deadline = time.monotonic() + 1.0
+        while wr() is not None and time.monotonic() < deadline:
+            gc.collect()
+            time.sleep(0.01)
+        assert wr() is None
+    finally:
+        pool.shutdown(wait=True)
+
+    # 2. run_in_thread releases _ACTIVE_WORKERS on ok, error, no-callback, and clear without RuntimeWarning
+    clear_active_workers()
+    results: list[object] = []
+    errors: list[str] = []
+    no_cb_done = threading.Event()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        run_in_thread(lambda: 42, on_finished=results.append)
+        run_in_thread(lambda: (_ for _ in ()).throw(ValueError("boom")), on_error=errors.append)
+        run_in_thread(lambda: no_cb_done.set())
+
+        deadline = time.monotonic() + 2.0
+        while (not results or not errors or not no_cb_done.is_set() or _ACTIVE_WORKERS) and time.monotonic() < deadline:
+            QCoreApplication.processEvents()
+            time.sleep(0.01)
+        clear_active_workers()
+
+    assert results == [42]
+    assert errors == ["boom"]
+    assert no_cb_done.is_set()
+    assert len(_ACTIVE_WORKERS) == 0
+    assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
+
+    # 3. Subprocess exit with 10s sleeping tasks in DaemonThreadPool + run_in_thread finishes in <1.5s
+    import os
+
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = src_dir + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    exit_probe = (
+        "import time\n"
+        "from livedub.utils.threads import DaemonThreadPool, run_in_thread\n"
+        "pool = DaemonThreadPool(max_workers=2, thread_name_prefix='ExitProbe')\n"
+        "pool.submit(time.sleep, 10.0)\n"
+        "run_in_thread(time.sleep, 10.0)\n"
+        "time.sleep(0.05)\n"
+        "pool.shutdown(wait=False, cancel_futures=True)\n"
+    )
+    t0 = time.monotonic()
+    res = subprocess.run([sys.executable, "-c", exit_probe], capture_output=True, text=True, timeout=5, env=env)
+    elapsed = time.monotonic() - t0
+    assert res.returncode == 0, res.stderr
+    assert elapsed < 1.5, f"Process exit hung for {elapsed:.2f}s"
+
+
+def test_mainwindow_close_instant_while_whisper_locked_and_ipc_released(tmp_path):
+    """MainWindow.close() must not block on active Whisper/Mithi locks or slow pipeline workers and must release IPC."""
+    from livedub.paths import AppPaths
+    from livedub.ui.main_window import MainWindow
+    from livedub.utils.single_instance import SingleInstanceManager
+
+    paths = AppPaths(config_override=tmp_path / "cfg.json")
+    cfg = AppConfig()
+    cfg.dub.enabled = False
+    cfg.player.resume_position = True
+
+    locale.setlocale(locale.LC_NUMERIC, "C")
+    win = MainWindow(cfg=cfg, paths=paths)
+    ipc = SingleInstanceManager(f"kovence-test-close-{tmp_path.name}")
+    assert ipc.start_server() is True
+    win.set_single_instance_manager(ipc)
+
+    # Seed a pipeline dub_state segment so we verify CloseSave persists it before CacheManager.close()
+    seg = DubSegment(id=1, src_start=0.0, src_end=2.0, src_text="Hello.", dst_text="ওহে।", status="translated")
+    win.timeline.add_segments([seg])
+    win.pipeline._state_owner_key = ("fp_close_test", "bn", 0, "auto")
+    win.pipeline._duration = 10.0
+
+    # Hold ASREngine._lock and MithiProvider._lock on daemon threads to simulate active inference
+    asr = ASREngine.instance()
+    asr._model = object()
+    release_locks = threading.Event()
+    asr_locked = threading.Event()
+    mithi_locked = threading.Event()
+
+    def _hold_asr():
+        with asr._lock:
+            asr_locked.set()
+            release_locks.wait(timeout=3.0)
+
+    def _hold_mithi():
+        with MithiProvider._lock:
+            mithi_locked.set()
+            release_locks.wait(timeout=3.0)
+
+    t_asr = threading.Thread(target=_hold_asr, daemon=True)
+    t_mithi = threading.Thread(target=_hold_mithi, daemon=True)
+    t_asr.start()
+    t_mithi.start()
+    assert asr_locked.wait(timeout=1.0)
+    assert mithi_locked.wait(timeout=1.0)
+
+    # Submit a slow task into pipeline._post_executor to simulate an in-flight AI translation HTTP request
+    win.pipeline._post_executor.submit(release_locks.wait, 3.0)
+
+    try:
+        assert asr.unload(non_blocking=True) is False
+        t0 = time.monotonic()
+        win.close()
+        elapsed = time.monotonic() - t0
+
+        assert elapsed < 0.75, f"MainWindow.close() blocked for {elapsed:.2f}s while ML locks held"
+        assert ipc.is_listening is False
+        assert paths.config_file.exists()
+
+        # Re-open CacheManager to verify dub_state was flushed cleanly before CacheManager.close()
+        from livedub.dub.cache import make_dub_state_key
+
+        reopened = CacheManager(paths.cache_dir)
+        try:
+            saved = reopened.get_dub_state(make_dub_state_key("fp_close_test", "bn", 0, "auto"))
+            assert saved is not None
+            assert len(saved["segments"]) == 1
+        finally:
+            reopened.close()
+    finally:
+        release_locks.set()
+        t_asr.join(timeout=1.0)
+        t_mithi.join(timeout=1.0)
+        assert asr.unload(non_blocking=True) is True
+        ipc.stop()

@@ -54,6 +54,7 @@ class DubSegment:
     clip_key: str | None = None
     clip_bytes: bytes | None = None
     clip_rate: str | None = None
+    untranslated_fallback: bool = False
 
     def has_audio(self) -> bool:
         return self.clip_path is not None or self.clip_key is not None or self.clip_bytes is not None

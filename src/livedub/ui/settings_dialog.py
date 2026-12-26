@@ -6,9 +6,11 @@ import copy
 import os
 import re
 import tempfile
+import time
 from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QFontDatabase
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -38,9 +40,15 @@ from PySide6.QtWidgets import (
 )
 
 from ..config import AppConfig, DEFAULT_SHORTCUTS, reset_section, validate_and_clamp
-from ..constants import AI_PROVIDER_PRESETS, DEFAULT_AI_SYSTEM_PROMPT, SUPPORTED_LANGUAGES
+from ..constants import (
+    AI_PROVIDER_PRESETS,
+    AI_THINKING_OFF_PRESETS,
+    DEFAULT_AI_SYSTEM_PROMPT,
+    SUPPORTED_LANGUAGES,
+)
 from ..dub.cache import CacheManager
 from ..dub.model_manager import ModelManager
+from ..dub.translate import AITranslatorProvider, LibreTranslateProvider, parse_ai_extra_body
 from ..dub.tts import (
     EdgeTTSProvider,
     VoiceInfo,
@@ -108,6 +116,8 @@ class SettingsDialog(QDialog):
         self._dub_player = dub_player
         self._audio_devices = list(audio_devices)
         self._all_voices: list[VoiceInfo] = []
+        self._api_test_gens: dict[str, int] = {}
+        self._syncing_extra_preset: bool = False
 
         root = QVBoxLayout(self)
         self.tabs = QTabWidget()
@@ -532,12 +542,49 @@ class SettingsDialog(QDialog):
 
         self.ed_ai_base_url = QLineEdit()
         self.ed_ai_base_url.setPlaceholderText("https://ollama.com/v1")
+        self.ed_ai_base_url.textChanged.connect(lambda _: self._update_translation_options_state())
         self.ed_ai_model = QLineEdit()
         self.ed_ai_model.setPlaceholderText("e.g. gemma4:31b-cloud, gpt-4o-mini")
+        self.ed_ai_model.textChanged.connect(lambda _: self._update_translation_options_state())
         self.ed_ai_key = QLineEdit()
         self.ed_ai_key.setEchoMode(QLineEdit.EchoMode.Password)
         self.ed_ai_key.setPlaceholderText("Enter API key to enable AI translation")
         self.ed_ai_key.textChanged.connect(lambda _: self._update_translation_options_state())
+
+        mono_font = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
+        self.cmb_ai_thinking_preset = QComboBox()
+        for pid, plabel, _tpl in AI_THINKING_OFF_PRESETS:
+            self.cmb_ai_thinking_preset.addItem(plabel, pid)
+        self.cmb_ai_thinking_preset.currentIndexChanged.connect(
+            lambda: self._on_thinking_preset_changed(
+                self.cmb_ai_thinking_preset, self.ed_ai_extra_body
+            )
+        )
+
+        self.ed_ai_extra_body = QPlainTextEdit()
+        self.ed_ai_extra_body.setFont(mono_font)
+        self.ed_ai_extra_body.setMinimumHeight(54)
+        self.ed_ai_extra_body.setMaximumHeight(86)
+        self.ed_ai_extra_body.setPlaceholderText(
+            'Optional custom JSON merged into request body to turn off thinking/reasoning, '
+            'e.g. {"enable_thinking": false} or {"reasoning": {"enabled": false}}'
+        )
+        self.ed_ai_extra_body.textChanged.connect(
+            lambda: self._on_extra_body_edited(
+                self.ed_ai_extra_body, self.cmb_ai_thinking_preset, self.lbl_ai_extra_status
+            )
+        )
+        self.lbl_ai_extra_status = self._make_hint_label(
+            "Leave empty for Auto mode, pick a preset above, or enter any custom JSON object for your model."
+        )
+
+        self.btn_test_ai = QPushButton("Test API Connection")
+        self.btn_test_ai.clicked.connect(lambda: self._on_test_ai_api(is_fallback=False))
+        self.lbl_test_ai_status = QLabel("")
+        self.lbl_test_ai_status.setWordWrap(True)
+        row_test_ai = QHBoxLayout()
+        row_test_ai.addWidget(self.btn_test_ai, 0)
+        row_test_ai.addWidget(self.lbl_test_ai_status, 1)
 
         self.ed_ai_prompt = QPlainTextEdit()
         self.ed_ai_prompt.setMinimumHeight(110)
@@ -550,10 +597,19 @@ class SettingsDialog(QDialog):
 
         self.ed_lt_url = QLineEdit()
         self.ed_lt_url.setPlaceholderText("https://libretranslate.com")
+        self.ed_lt_url.textChanged.connect(lambda _: self._update_translation_options_state())
         self.ed_lt_key = QLineEdit()
         self.ed_lt_key.setEchoMode(QLineEdit.EchoMode.Password)
         self.ed_lt_key.setPlaceholderText("Enter API key to enable LibreTranslate")
         self.ed_lt_key.textChanged.connect(lambda _: self._update_translation_options_state())
+
+        self.btn_test_lt = QPushButton("Test LibreTranslate")
+        self.btn_test_lt.clicked.connect(self._on_test_libretranslate_api)
+        self.lbl_test_lt_status = QLabel("")
+        self.lbl_test_lt_status.setWordWrap(True)
+        row_test_lt = QHBoxLayout()
+        row_test_lt.addWidget(self.btn_test_lt, 0)
+        row_test_lt.addWidget(self.lbl_test_lt_status, 1)
 
         self.spn_tr_timeout = QSpinBox()
         self.spn_tr_timeout.setRange(2, 120)
@@ -574,11 +630,49 @@ class SettingsDialog(QDialog):
 
         self.ed_ai_fallback_base_url = QLineEdit()
         self.ed_ai_fallback_base_url.setPlaceholderText("https://ollama.com/v1")
+        self.ed_ai_fallback_base_url.textChanged.connect(lambda _: self._update_fallback_ui_state())
         self.ed_ai_fallback_model = QLineEdit()
         self.ed_ai_fallback_model.setPlaceholderText("Leave empty to skip fallback AI and go to Google Translate")
+        self.ed_ai_fallback_model.textChanged.connect(lambda _: self._update_fallback_ui_state())
         self.ed_ai_fallback_api_key = QLineEdit()
         self.ed_ai_fallback_api_key.setEchoMode(QLineEdit.EchoMode.Password)
         self.ed_ai_fallback_api_key.setPlaceholderText("Enter fallback API key (optional for local Ollama)")
+        self.ed_ai_fallback_api_key.textChanged.connect(lambda _: self._update_fallback_ui_state())
+
+        self.cmb_ai_fallback_thinking_preset = QComboBox()
+        for pid, plabel, _tpl in AI_THINKING_OFF_PRESETS:
+            self.cmb_ai_fallback_thinking_preset.addItem(plabel, pid)
+        self.cmb_ai_fallback_thinking_preset.currentIndexChanged.connect(
+            lambda: self._on_thinking_preset_changed(
+                self.cmb_ai_fallback_thinking_preset, self.ed_ai_fallback_extra_body
+            )
+        )
+
+        self.ed_ai_fallback_extra_body = QPlainTextEdit()
+        self.ed_ai_fallback_extra_body.setFont(mono_font)
+        self.ed_ai_fallback_extra_body.setMinimumHeight(54)
+        self.ed_ai_fallback_extra_body.setMaximumHeight(86)
+        self.ed_ai_fallback_extra_body.setPlaceholderText(
+            'Optional custom JSON for fallback model, e.g. {"enable_thinking": false}'
+        )
+        self.ed_ai_fallback_extra_body.textChanged.connect(
+            lambda: self._on_extra_body_edited(
+                self.ed_ai_fallback_extra_body,
+                self.cmb_ai_fallback_thinking_preset,
+                self.lbl_ai_fallback_extra_status,
+            )
+        )
+        self.lbl_ai_fallback_extra_status = self._make_hint_label(
+            "Leave empty for Auto mode or enter custom JSON params for the fallback model."
+        )
+
+        self.btn_test_ai_fallback = QPushButton("Test Fallback API")
+        self.btn_test_ai_fallback.clicked.connect(lambda: self._on_test_ai_api(is_fallback=True))
+        self.lbl_test_ai_fallback_status = QLabel("")
+        self.lbl_test_ai_fallback_status.setWordWrap(True)
+        row_test_fb = QHBoxLayout()
+        row_test_fb.addWidget(self.btn_test_ai_fallback, 0)
+        row_test_fb.addWidget(self.lbl_test_ai_fallback_status, 1)
 
         self.spn_ai_recovery_s = QSpinBox()
         self.spn_ai_recovery_s.setRange(15, 300)
@@ -595,6 +689,10 @@ class SettingsDialog(QDialog):
         fb_form.addRow("Fallback Base URL:", self.ed_ai_fallback_base_url)
         fb_form.addRow("Fallback Model:", self.ed_ai_fallback_model)
         fb_form.addRow("Fallback API Key:", self.ed_ai_fallback_api_key)
+        fb_form.addRow("Fallback Thinking Preset:", self.cmb_ai_fallback_thinking_preset)
+        fb_form.addRow("Fallback Extra JSON:", self.ed_ai_fallback_extra_body)
+        fb_form.addRow("", self.lbl_ai_fallback_extra_status)
+        fb_form.addRow("", row_test_fb)
         fb_form.addRow("Primary Recovery Check:", self.spn_ai_recovery_s)
         fb_form.addRow("", self.lbl_ai_fallback_note)
 
@@ -603,11 +701,16 @@ class SettingsDialog(QDialog):
         form.addRow("Base URL:", self.ed_ai_base_url)
         form.addRow("Model Name:", self.ed_ai_model)
         form.addRow("API Key:", self.ed_ai_key)
+        form.addRow("Thinking Off Preset:", self.cmb_ai_thinking_preset)
+        form.addRow("Extra Request JSON:", self.ed_ai_extra_body)
+        form.addRow("", self.lbl_ai_extra_status)
+        form.addRow("", row_test_ai)
         form.addRow("System Prompt:", self.ed_ai_prompt)
         form.addRow("", self.lbl_ai_note)
         form.addRow(grp_fallback)
         form.addRow("LibreTranslate URL:", self.ed_lt_url)
         form.addRow("LibreTranslate API Key:", self.ed_lt_key)
+        form.addRow("", row_test_lt)
         form.addRow("Timeout:", self.spn_tr_timeout)
         form.addRow("Retries:", self.spn_tr_retries)
         self._wrap_tab(w, "Translation")
@@ -629,6 +732,101 @@ class SettingsDialog(QDialog):
             self.cmb_ai_fallback_preset, self.ed_ai_fallback_base_url, self.ed_ai_fallback_model
         )
 
+    @staticmethod
+    def _match_thinking_preset_id(raw_text: str) -> str:
+        text = (raw_text or "").strip()
+        if not text:
+            return "auto"
+        parsed_in, err_in = parse_ai_extra_body(text)
+        for pid, _label, tpl in AI_THINKING_OFF_PRESETS:
+            if pid in ("auto", "custom"):
+                continue
+            if text == tpl:
+                return pid
+            if err_in is None and parsed_in is not None:
+                parsed_tpl, _ = parse_ai_extra_body(tpl)
+                if parsed_tpl == parsed_in:
+                    return pid
+        return "custom"
+
+    def _sync_extra_body_ui(
+        self,
+        editor: QPlainTextEdit,
+        preset_combo: QComboBox,
+        status_lbl: QLabel,
+        *,
+        default_hint: str,
+    ) -> None:
+        text = editor.toPlainText().strip()
+        pid = self._match_thinking_preset_id(text)
+        preset_combo.blockSignals(True)
+        idx = preset_combo.findData(pid)
+        if idx >= 0:
+            preset_combo.setCurrentIndex(idx)
+        preset_combo.blockSignals(False)
+
+        _parsed, err = parse_ai_extra_body(text)
+        if err:
+            err_color = "#f87171" if is_dark_theme() else "#b91c1c"
+            status_lbl.setStyleSheet(f"color: {err_color}; font-size: 11px; font-weight: 600;")
+            status_lbl.setText(f"Invalid JSON: {err}")
+        else:
+            status_lbl.setStyleSheet(f"color: {self._hint_color()}; font-size: 11px;")
+            status_lbl.setText(default_hint)
+
+    def _on_thinking_preset_changed(self, preset_combo: QComboBox, editor: QPlainTextEdit) -> None:
+        if self._syncing_extra_preset or self._loading_ui:
+            return
+        pid = preset_combo.currentData()
+        if pid == "custom":
+            return
+        for p_id, _label, tpl in AI_THINKING_OFF_PRESETS:
+            if p_id == pid:
+                self._syncing_extra_preset = True
+                try:
+                    if editor.toPlainText().strip() != tpl:
+                        editor.setPlainText(tpl)
+                finally:
+                    self._syncing_extra_preset = False
+                break
+        is_fb = editor is self.ed_ai_fallback_extra_body
+        self._sync_extra_body_ui(
+            editor,
+            preset_combo,
+            self.lbl_ai_fallback_extra_status if is_fb else self.lbl_ai_extra_status,
+            default_hint=(
+                "Leave empty for Auto mode or enter custom JSON params for the fallback model."
+                if is_fb
+                else "Leave empty for Auto mode, pick a preset above, or enter any custom JSON object for your model."
+            ),
+        )
+
+    def _on_extra_body_edited(
+        self, editor: QPlainTextEdit, preset_combo: QComboBox, status_lbl: QLabel
+    ) -> None:
+        if self._syncing_extra_preset:
+            return
+        is_fb = editor is self.ed_ai_fallback_extra_body
+        self._sync_extra_body_ui(
+            editor,
+            preset_combo,
+            status_lbl,
+            default_hint=(
+                "Leave empty for Auto mode or enter custom JSON params for the fallback model."
+                if is_fb
+                else "Leave empty for Auto mode, pick a preset above, or enter any custom JSON object for your model."
+            ),
+        )
+
+    @staticmethod
+    def _has_ai_endpoint_creds(base_url: str, model: str, api_key: str) -> bool:
+        b = base_url.strip()
+        m = model.strip()
+        if not b or not m:
+            return False
+        low = b.lower()
+        return bool(api_key.strip()) or ("localhost" in low or "127.0.0.1" in low)
+
     def _update_fallback_ui_state(self) -> None:
         enabled = self.chk_ai_fallback_enabled.isChecked()
         for w in (
@@ -636,13 +834,29 @@ class SettingsDialog(QDialog):
             self.ed_ai_fallback_base_url,
             self.ed_ai_fallback_model,
             self.ed_ai_fallback_api_key,
+            self.cmb_ai_fallback_thinking_preset,
+            self.ed_ai_fallback_extra_body,
             self.spn_ai_recovery_s,
         ):
             w.setEnabled(enabled)
+        fb_ready = enabled and self._has_ai_endpoint_creds(
+            self.ed_ai_fallback_base_url.text(),
+            self.ed_ai_fallback_model.text(),
+            self.ed_ai_fallback_api_key.text(),
+        )
+        self.btn_test_ai_fallback.setEnabled(fb_ready)
 
     def _update_translation_options_state(self) -> None:
         has_ai_key = bool(self.ed_ai_key.text().strip())
         has_lt_key = bool(self.ed_lt_key.text().strip())
+        self.btn_test_ai.setEnabled(
+            self._has_ai_endpoint_creds(
+                self.ed_ai_base_url.text(),
+                self.ed_ai_model.text(),
+                self.ed_ai_key.text(),
+            )
+        )
+        self.btn_test_lt.setEnabled(bool(self.ed_lt_url.text().strip()))
 
         ai_idx = self.cmb_tr_provider.findData("ai")
         lt_idx = self.cmb_tr_provider.findData("libretranslate")
@@ -799,6 +1013,13 @@ class SettingsDialog(QDialog):
         self.ed_ai_base_url.setText(c.translate.ai_base_url)
         self.ed_ai_model.setText(c.translate.ai_model)
         self.ed_ai_key.setText(c.translate.ai_api_key)
+        self.ed_ai_extra_body.setPlainText(c.translate.ai_extra_body)
+        self._sync_extra_body_ui(
+            self.ed_ai_extra_body,
+            self.cmb_ai_thinking_preset,
+            self.lbl_ai_extra_status,
+            default_hint="Leave empty for Auto mode, pick a preset above, or enter any custom JSON object for your model.",
+        )
         self.ed_ai_prompt.setPlainText(c.translate.ai_system_prompt)
         self.chk_ai_fallback_enabled.setChecked(c.translate.ai_fallback_enabled)
         self.cmb_ai_fallback_preset.blockSignals(True)
@@ -809,6 +1030,13 @@ class SettingsDialog(QDialog):
         self.ed_ai_fallback_base_url.setText(c.translate.ai_fallback_base_url)
         self.ed_ai_fallback_model.setText(c.translate.ai_fallback_model)
         self.ed_ai_fallback_api_key.setText(c.translate.ai_fallback_api_key)
+        self.ed_ai_fallback_extra_body.setPlainText(c.translate.ai_fallback_extra_body)
+        self._sync_extra_body_ui(
+            self.ed_ai_fallback_extra_body,
+            self.cmb_ai_fallback_thinking_preset,
+            self.lbl_ai_fallback_extra_status,
+            default_hint="Leave empty for Auto mode or enter custom JSON params for the fallback model.",
+        )
         self.spn_ai_recovery_s.setValue(c.translate.ai_recovery_check_seconds)
         self.ed_lt_url.setText(c.translate.libretranslate_url)
         self.ed_lt_key.setText(c.translate.libretranslate_key)
@@ -817,6 +1045,8 @@ class SettingsDialog(QDialog):
 
         self._update_fallback_ui_state()
         self._update_translation_options_state()
+        for lbl in (self.lbl_test_ai_status, self.lbl_test_ai_fallback_status, self.lbl_test_lt_status):
+            lbl.setText("")
         target_prov = c.translate.provider
         if target_prov == "ai" and not c.translate.ai_api_key.strip():
             target_prov = "google"
@@ -896,17 +1126,41 @@ class SettingsDialog(QDialog):
             tr_prov = "google"
         if tr_prov == "libretranslate" and not self.ed_lt_key.text().strip():
             tr_prov = "google"
+        primary_extra_raw = self.ed_ai_extra_body.toPlainText().strip()
+        _, primary_extra_err = parse_ai_extra_body(primary_extra_raw)
+        if primary_extra_err:
+            QMessageBox.warning(
+                self,
+                "Invalid Custom JSON",
+                f"Primary AI Extra Request JSON is invalid:\n{primary_extra_err}\n\n"
+                'Example: {"enable_thinking": false} or {"reasoning": {"enabled": false}}',
+            )
+            return False
+
+        fallback_extra_raw = self.ed_ai_fallback_extra_body.toPlainText().strip()
+        _, fallback_extra_err = parse_ai_extra_body(fallback_extra_raw)
+        if fallback_extra_err:
+            QMessageBox.warning(
+                self,
+                "Invalid Fallback Custom JSON",
+                f"Fallback AI Extra JSON is invalid:\n{fallback_extra_err}\n\n"
+                'Example: {"enable_thinking": false} or {"reasoning": {"enabled": false}}',
+            )
+            return False
+
         c.translate.provider = tr_prov
         c.translate.ai_provider = self.cmb_ai_preset.currentData() or "ollama_cloud"
         c.translate.ai_base_url = self.ed_ai_base_url.text().strip()
         c.translate.ai_model = self.ed_ai_model.text().strip()
         c.translate.ai_api_key = self.ed_ai_key.text().strip()
+        c.translate.ai_extra_body = primary_extra_raw
         c.translate.ai_system_prompt = self.ed_ai_prompt.toPlainText().strip() or DEFAULT_AI_SYSTEM_PROMPT
         c.translate.ai_fallback_enabled = self.chk_ai_fallback_enabled.isChecked()
         c.translate.ai_fallback_provider = self.cmb_ai_fallback_preset.currentData() or "ollama_cloud"
         c.translate.ai_fallback_base_url = self.ed_ai_fallback_base_url.text().strip()
         c.translate.ai_fallback_model = self.ed_ai_fallback_model.text().strip()
         c.translate.ai_fallback_api_key = self.ed_ai_fallback_api_key.text().strip()
+        c.translate.ai_fallback_extra_body = fallback_extra_raw
         c.translate.ai_recovery_check_seconds = self.spn_ai_recovery_s.value()
         c.translate.libretranslate_url = self.ed_lt_url.text().strip()
         c.translate.libretranslate_key = self.ed_lt_key.text().strip()
@@ -997,12 +1251,14 @@ class SettingsDialog(QDialog):
             self.ed_ai_base_url.text().strip(),
             self.ed_ai_model.text().strip(),
             self.ed_ai_key.text().strip(),
+            self.ed_ai_extra_body.toPlainText().strip(),
             self.ed_ai_prompt.toPlainText().strip() or DEFAULT_AI_SYSTEM_PROMPT,
             self.chk_ai_fallback_enabled.isChecked(),
             self.cmb_ai_fallback_preset.currentData() or "ollama_cloud",
             self.ed_ai_fallback_base_url.text().strip(),
             self.ed_ai_fallback_model.text().strip(),
             self.ed_ai_fallback_api_key.text().strip(),
+            self.ed_ai_fallback_extra_body.toPlainText().strip(),
             self.spn_ai_recovery_s.value(),
             self.ed_lt_url.text().strip(),
             self.ed_lt_key.text().strip(),
@@ -1210,6 +1466,163 @@ class SettingsDialog(QDialog):
 
         run_in_thread(_work, on_finished=_done, on_error=_err)
 
+    def _set_api_test_status(self, lbl: QLabel, state: str, text: str) -> None:
+        dark = is_dark_theme()
+        if state == "ok":
+            color = "#4ade80" if dark else "#15803d"
+        elif state == "err":
+            color = "#f87171" if dark else "#b91c1c"
+        else:
+            color = self._hint_color()
+        lbl.setStyleSheet(f"color: {color}; font-size: 11px;")
+        lbl.setText(text)
+
+    def _run_live_api_test(
+        self,
+        key: str,
+        btn: QPushButton,
+        lbl: QLabel,
+        work_fn,
+        refresh_enabled_fn,
+    ) -> None:
+        gen = self._api_test_gens.get(key, 0) + 1
+        self._api_test_gens[key] = gen
+        btn.setEnabled(False)
+        self._set_api_test_status(lbl, "busy", "Testing live request…")
+
+        def _is_current() -> bool:
+            if self._api_test_gens.get(key) != gen:
+                return False
+            try:
+                from shiboken6 import isValid
+                return isValid(self) and isValid(btn) and isValid(lbl)
+            except Exception:
+                return True
+
+        def _done(result: tuple[bool, str]) -> None:
+            if not _is_current():
+                return
+            try:
+                refresh_enabled_fn()
+                ok, msg = result
+                self._set_api_test_status(lbl, "ok" if ok else "err", msg)
+            except RuntimeError:
+                pass
+
+        def _err(err_msg: str) -> None:
+            if not _is_current():
+                return
+            try:
+                refresh_enabled_fn()
+                self._set_api_test_status(lbl, "err", f"Failed: {str(err_msg)[:160]}")
+            except RuntimeError:
+                pass
+
+        run_in_thread(work_fn, on_finished=_done, on_error=_err)
+
+    def _on_test_ai_api(self, *, is_fallback: bool) -> None:
+        if is_fallback:
+            ai_provider = self.cmb_ai_fallback_preset.currentData() or "custom"
+            base_url = self.ed_ai_fallback_base_url.text().strip()
+            model = self.ed_ai_fallback_model.text().strip()
+            api_key = self.ed_ai_fallback_api_key.text().strip()
+            extra_body = self.ed_ai_fallback_extra_body.toPlainText().strip()
+            btn = self.btn_test_ai_fallback
+            lbl = self.lbl_test_ai_fallback_status
+            refresh_fn = self._update_fallback_ui_state
+            key = "fallback_ai"
+        else:
+            ai_provider = self.cmb_ai_preset.currentData() or "custom"
+            base_url = self.ed_ai_base_url.text().strip()
+            model = self.ed_ai_model.text().strip()
+            api_key = self.ed_ai_key.text().strip()
+            extra_body = self.ed_ai_extra_body.toPlainText().strip()
+            btn = self.btn_test_ai
+            lbl = self.lbl_test_ai_status
+            refresh_fn = self._update_translation_options_state
+            key = "primary_ai"
+
+        if not self._has_ai_endpoint_creds(base_url, model, api_key):
+            self._set_api_test_status(lbl, "err", "Enter Base URL, Model Name, and API Key first.")
+            return
+
+        _, extra_err = parse_ai_extra_body(extra_body)
+        if extra_err:
+            self._set_api_test_status(lbl, "err", f"Extra JSON error: {extra_err}")
+            return
+
+        sys_prompt_tpl = self.ed_ai_prompt.toPlainText().strip() or DEFAULT_AI_SYSTEM_PROMPT
+        timeout_s = int(self.spn_tr_timeout.value())
+        target_lang = self.cmb_target_lang.currentData() or "bn"
+        src_lang = self.cmb_source_lang.currentData() or "en"
+        if src_lang == "auto" or src_lang == target_lang:
+            src_lang = "en" if target_lang != "en" else "es"
+
+        def _work() -> tuple[bool, str]:
+            prov = AITranslatorProvider(
+                ai_provider=ai_provider,
+                base_url=base_url,
+                model=model,
+                api_key=api_key,
+                system_prompt=sys_prompt_tpl,
+                timeout_s=timeout_s,
+                fallback_enabled=False,
+                min_request_gap_s=0.0,
+                extra_body=extra_body,
+            )
+            t0 = time.monotonic()
+            try:
+                sys_p, src_n, dst_n = prov._format_system_prompt(src_lang, target_lang)
+                sample = "Hello, welcome to this lesson."
+                user_p = prov._build_user_prompt([sample], src_n, dst_n, [])
+                results, err, _ = prov._try_endpoint(
+                    prov._primary, sys_p, user_p, 1, None, allow_timeout_retry=False
+                )
+                dt = time.monotonic() - t0
+                if results and results[0].strip():
+                    return True, f"Connected ({dt:.2f}s) — Sample: {results[0].strip()[:80]}"
+                detail = str(err or "No valid translation returned")
+                err_resp = getattr(err, "response", None)
+                if err_resp is not None:
+                    body = str(getattr(err_resp, "text", "") or "").strip()
+                    if body:
+                        detail = f"{detail} — {body}"
+                return False, f"Failed ({dt:.2f}s): {detail[:200]}"
+            finally:
+                prov.close()
+
+        self._run_live_api_test(key, btn, lbl, _work, refresh_fn)
+
+    def _on_test_libretranslate_api(self) -> None:
+        lt_url = self.ed_lt_url.text().strip()
+        lt_key = self.ed_lt_key.text().strip()
+        if not lt_url:
+            self._set_api_test_status(self.lbl_test_lt_status, "err", "Enter LibreTranslate URL first.")
+            return
+        timeout_s = int(self.spn_tr_timeout.value())
+        target_lang = self.cmb_target_lang.currentData() or "bn"
+        src_lang = "en" if target_lang != "en" else "es"
+
+        def _work() -> tuple[bool, str]:
+            prov = LibreTranslateProvider(lt_url, lt_key, timeout_s=timeout_s)
+            t0 = time.monotonic()
+            try:
+                out = prov.translate(["Hello, welcome to this lesson."], src_lang, target_lang)
+                dt = time.monotonic() - t0
+                if out and out[0].strip():
+                    return True, f"Connected ({dt:.2f}s) — Sample: {out[0].strip()[:80]}"
+                return False, f"Failed ({dt:.2f}s): Empty response"
+            finally:
+                prov.close()
+
+        self._run_live_api_test(
+            "libretranslate",
+            self.btn_test_lt,
+            self.lbl_test_lt_status,
+            _work,
+            self._update_translation_options_state,
+        )
+
     def _refresh_cache_size_label(self) -> None:
         try:
             sz = self._cache.get_cache_size_bytes()
@@ -1247,6 +1660,18 @@ class SettingsDialog(QDialog):
         hint_css = f"color: {self._hint_color()}; font-size: 11px;"
         for lbl in self._hint_labels:
             lbl.setStyleSheet(hint_css)
+        self._sync_extra_body_ui(
+            self.ed_ai_extra_body,
+            self.cmb_ai_thinking_preset,
+            self.lbl_ai_extra_status,
+            default_hint="Leave empty for Auto mode, pick a preset above, or enter any custom JSON object for your model.",
+        )
+        self._sync_extra_body_ui(
+            self.ed_ai_fallback_extra_body,
+            self.cmb_ai_fallback_thinking_preset,
+            self.lbl_ai_fallback_extra_status,
+            default_hint="Leave empty for Auto mode or enter custom JSON params for the fallback model.",
+        )
         self.model_mgr_widget.refresh_theme()
         self._update_tts_ui_state()
 

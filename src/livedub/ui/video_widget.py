@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import weakref
-from typing import TYPE_CHECKING
+from typing import Callable, TYPE_CHECKING
 
 from PySide6.QtCore import QMetaObject, QSize, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import (
@@ -16,6 +17,8 @@ from PySide6.QtGui import (
     QMouseEvent,
     QOpenGLContext,
     QResizeEvent,
+    QTextLayout,
+    QTextOption,
     QWheelEvent,
 )
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
@@ -28,6 +31,157 @@ from .loading_overlay import LoadingOverlay
 
 if TYPE_CHECKING:
     from ..player.mpv_backend import MpvBackend
+
+_CAPTION_SENT_SPLIT_RE = re.compile(r"(?<=[।৷?!؟])(?:\s+|$)|(?<=\.)(?=\s+)")
+_CAPTION_CLAUSE_SPLIT_RE = re.compile(r"(?<=[,;—–:،])\s+")
+_CAPTION_ABBREV_RE = re.compile(r"(?:\b(?:mr|mrs|ms|dr|prof|st|vs|etc|e\.g|i\.e|u\.s|u\.k))\.$", re.IGNORECASE)
+
+
+def _split_caption_sentences(text: str) -> list[str]:
+    clean = re.sub(r"\s+", " ", (text or "").strip())
+    if not clean:
+        return []
+    raw_parts = [p.strip() for p in _CAPTION_SENT_SPLIT_RE.split(clean) if p.strip()]
+    merged: list[str] = []
+    for part in raw_parts:
+        if merged and (
+            _CAPTION_ABBREV_RE.search(merged[-1])
+            or (merged[-1].endswith(".") and part and part[0].islower())
+        ):
+            merged[-1] = f"{merged[-1]} {part}"
+        else:
+            merged.append(part)
+    return merged
+
+
+def _pack_words_balanced(words: list[str], fits_fn: Callable[[str], bool]) -> list[str]:
+    if not words:
+        return []
+    greedy: list[str] = []
+    cur = ""
+    for w in words:
+        cand = f"{cur} {w}".strip() if cur else w
+        if cur and not fits_fn(cand):
+            greedy.append(cur)
+            if fits_fn(w):
+                cur = w
+            else:
+                # Hard-wrap an unusually long unbroken token.
+                piece = ""
+                for ch in w:
+                    ch_cand = piece + ch
+                    if piece and not fits_fn(ch_cand):
+                        greedy.append(piece)
+                        piece = ch
+                    else:
+                        piece = ch_cand
+                cur = piece
+        else:
+            cur = cand
+    if cur:
+        greedy.append(cur)
+    if len(greedy) < 2:
+        return greedy
+    # Avoid a 1-2 word orphan on the final cue by balancing lengths across the same cue count.
+    if len(greedy[-1].split()) <= 2 or len(greedy[-1]) < max(10, int(len(greedy[-2]) * 0.38)):
+        n_chunks = len(greedy)
+        target = sum(len(w) for w in words) / float(n_chunks)
+        balanced: list[str] = []
+        idx = 0
+        for ci in range(n_chunks):
+            rem_chunks = n_chunks - ci
+            if rem_chunks == 1:
+                tail = " ".join(words[idx:]).strip()
+                if tail and fits_fn(tail):
+                    balanced.append(tail)
+                    idx = len(words)
+                else:
+                    return greedy
+                break
+            chunk_words: list[str] = []
+            while idx < len(words) - (rem_chunks - 1):
+                nxt = words[idx]
+                cand = " ".join([*chunk_words, nxt])
+                if chunk_words and not fits_fn(cand):
+                    break
+                cur_len = len(" ".join(chunk_words))
+                if chunk_words and cur_len >= target:
+                    break
+                chunk_words.append(nxt)
+                idx += 1
+            if not chunk_words:
+                return greedy
+            balanced.append(" ".join(chunk_words))
+        if idx == len(words) and len(balanced) == n_chunks:
+            return balanced
+    return greedy
+
+
+def paginate_caption_text(text: str, fits_fn: Callable[[str], bool]) -> list[str]:
+    """Split text into natural sentence/clause cues where each cue fits within the line budget."""
+    sents = _split_caption_sentences(text)
+    if not sents:
+        return []
+    atomic_units: list[str] = []
+    for sent in sents:
+        if fits_fn(sent):
+            atomic_units.append(sent)
+            continue
+        clauses = [c.strip() for c in _CAPTION_CLAUSE_SPLIT_RE.split(sent) if c.strip()]
+        if len(clauses) >= 2:
+            cur_c = ""
+            for cl in clauses:
+                cand_c = f"{cur_c} {cl}".strip() if cur_c else cl
+                if cur_c and not fits_fn(cand_c):
+                    atomic_units.append(cur_c)
+                    if fits_fn(cl):
+                        cur_c = cl
+                    else:
+                        atomic_units.extend(_pack_words_balanced(cl.split(), fits_fn))
+                        cur_c = ""
+                elif fits_fn(cand_c):
+                    cur_c = cand_c
+                else:
+                    atomic_units.extend(_pack_words_balanced(cl.split(), fits_fn))
+                    cur_c = ""
+            if cur_c:
+                atomic_units.append(cur_c)
+        else:
+            atomic_units.extend(_pack_words_balanced(sent.split(), fits_fn))
+
+    # Greedily combine consecutive short cues up to the 1-2 line budget so captions never flicker.
+    pages: list[str] = []
+    cur = ""
+    for unit in atomic_units:
+        cand = f"{cur} {unit}".strip() if cur else unit
+        if cur and fits_fn(cand):
+            cur = cand
+        else:
+            if cur:
+                pages.append(cur)
+            cur = unit
+    if cur:
+        pages.append(cur)
+    return pages
+
+
+def pick_caption_cue(cues: list[str], progress: float | None) -> str:
+    """Select the active cue by character-weighted playback progress."""
+    if not cues:
+        return ""
+    if len(cues) == 1 or progress is None:
+        return cues[0]
+    p = max(0.0, min(1.0, float(progress)))
+    if p >= 1.0:
+        return cues[-1]
+    weights = [max(4, len(c)) for c in cues]
+    total = float(sum(weights))
+    cum = 0.0
+    for cue, w in zip(cues, weights):
+        cum += w
+        if p < (cum / total):
+            return cue
+    return cues[-1]
 
 logger = logging.getLogger(__name__)
 
@@ -255,6 +409,12 @@ class VideoWidget(QWidget):
         self._toast_timer.setSingleShot(True)
         self._toast_timer.timeout.connect(self.toast_label.hide)
         self._last_caption_text: str | None = None
+        self._raw_caption_dst: str = ""
+        self._raw_caption_src: str = ""
+        self._caption_progress: float = 0.0
+        self._caption_cache_key: tuple | None = None
+        self._caption_dst_cues: list[str] = []
+        self._caption_src_cues: list[str] = []
         self._last_osd_key: tuple[str, str | None, str] | None = None
 
         # Studio-grade center OSD pill with crisp SVG vector icon + clean typography
@@ -451,14 +611,73 @@ class VideoWidget(QWidget):
             self.osd_badge.raise_()
         self._osd_timer.start(duration_ms)
 
-    def set_caption(self, dst_text: str, src_text: str = "") -> None:
-        parts = [p for p in (dst_text.strip(), src_text.strip()) if p]
-        if not parts:
+    def _caption_layout_width(self) -> int:
+        cap_w = max(280, int(self.width() * 0.85))
+        return max(120, cap_w - 30)
+
+    def _text_fits_lines(self, text: str, max_width: int, max_lines: int) -> bool:
+        font = self.caption_label.font()
+        opt = QTextOption(Qt.AlignmentFlag.AlignCenter)
+        opt.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        layout = QTextLayout(text, font)
+        layout.setTextOption(opt)
+        layout.beginLayout()
+        count = 0
+        while True:
+            line = layout.createLine()
+            if not line.isValid():
+                break
+            line.setLineWidth(float(max_width))
+            count += 1
+            if count > max_lines:
+                break
+        layout.endLayout()
+        return count <= max_lines
+
+    def _render_caption_cue(self) -> None:
+        raw_dst = self._raw_caption_dst
+        raw_src = self._raw_caption_src
+        if not raw_dst and not raw_src:
             if self.caption_label.isVisible():
                 self.caption_label.hide()
             self._last_caption_text = ""
             return
-        joined = "\n".join(parts)
+        self.caption_label.ensurePolished()
+        font = self.caption_label.font()
+        layout_w = self._caption_layout_width()
+        cache_key = (
+            raw_dst,
+            raw_src,
+            layout_w,
+            font.family(),
+            font.pointSize(),
+            font.pixelSize(),
+            int(font.weight()),
+        )
+        if cache_key != self._caption_cache_key:
+            self._caption_cache_key = cache_key
+            dual = bool(raw_dst and raw_src)
+            dst_max_lines = 1 if dual else 2
+            src_max_lines = 1
+            self._caption_dst_cues = (
+                paginate_caption_text(
+                    raw_dst,
+                    lambda t, mw=layout_w, ml=dst_max_lines: self._text_fits_lines(t, mw, ml),
+                )
+                if raw_dst
+                else []
+            )
+            self._caption_src_cues = (
+                paginate_caption_text(
+                    raw_src,
+                    lambda t, mw=layout_w, ml=src_max_lines: self._text_fits_lines(t, mw, ml),
+                )
+                if raw_src
+                else []
+            )
+        dst_cue = pick_caption_cue(self._caption_dst_cues, self._caption_progress)
+        src_cue = pick_caption_cue(self._caption_src_cues, self._caption_progress)
+        joined = "\n".join(p for p in (dst_cue, src_cue) if p)
         if joined == self._last_caption_text and self.caption_label.isVisible():
             return
         self._last_caption_text = joined
@@ -466,6 +685,24 @@ class VideoWidget(QWidget):
         self._position_caption()
         self.caption_label.show()
         self.caption_label.raise_()
+
+    def set_caption(self, dst_text: str, src_text: str = "", *, progress: float | None = None) -> None:
+        raw_dst = (dst_text or "").strip()
+        raw_src = (src_text or "").strip()
+        text_changed = (raw_dst != self._raw_caption_dst) or (raw_src != self._raw_caption_src)
+        self._raw_caption_dst = raw_dst
+        self._raw_caption_src = raw_src
+        if progress is not None:
+            self._caption_progress = max(0.0, min(1.0, float(progress)))
+        elif text_changed:
+            self._caption_progress = 0.0
+        self._render_caption_cue()
+
+    def set_caption_progress(self, progress: float) -> None:
+        if not self._raw_caption_dst and not self._raw_caption_src:
+            return
+        self._caption_progress = max(0.0, min(1.0, float(progress)))
+        self._render_caption_cue()
 
     def resizeEvent(self, event: QResizeEvent) -> None:
         super().resizeEvent(event)
@@ -478,11 +715,11 @@ class VideoWidget(QWidget):
             cap_w = max(280, int(w * 0.85))
             fm = self.caption_label.fontMetrics()
             rect = fm.boundingRect(
-                0, 0, cap_w - 22, 1000,
+                0, 0, max(120, cap_w - 28), 1000,
                 Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignCenter,
                 self.caption_label.text(),
             )
-            target_w = max(120, min(cap_w, rect.width() + 28))
+            target_w = max(120, min(cap_w, rect.width() + 30))
             target_h = max(36, rect.height() + 18)
             self.caption_label.setFixedSize(target_w, target_h)
             bottom_margin = 72 if self.loading_overlay.isVisible() else 22
@@ -509,7 +746,10 @@ class VideoWidget(QWidget):
         ov_h = 46
         self.loading_overlay.setGeometry((w - ov_w) // 2, max(10, h - ov_h - 14), ov_w, ov_h)
         self.loading_overlay.raise_()
-        self._position_caption()
+        if self._raw_caption_dst or self._raw_caption_src:
+            self._render_caption_cue()
+        else:
+            self._position_caption()
         self._position_toast()
         self._position_osd()
 

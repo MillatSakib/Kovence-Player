@@ -7,6 +7,7 @@ from livedub.dub.sentences import (
     compute_window_commit,
     filter_hallucinations,
     group_into_sentences,
+    is_gibberish_text,
     is_sentence_terminator,
     reconcile_cross_window_boundary,
 )
@@ -219,3 +220,41 @@ def test_coalesce_dangling_ellipsis_and_cross_window_boundary():
     distinct = Sentence("Completely new topic.", 2.6, 5.0, ends_with_terminator=True)
     res_sep = reconcile_cross_window_boundary(prev_see, [distinct])
     assert [s.text for s in res_sep] == ["Now let's see.", "Completely new topic."]
+
+
+def test_is_gibberish_and_hallucination_guards_extended():
+    assert is_gibberish_text("Normal English lecture sentence.", expected_lang="en") is False
+    assert is_gibberish_text("এটা একটি পরিষ্কার বাংলা বাক্য।", expected_lang="bn") is False
+    assert is_gibberish_text("Use MLOps with Docker.", expected_lang="en") is False
+    assert is_gibberish_text("hello \ufffd\ufffd world", expected_lang="en") is True
+    assert is_gibberish_text("ˋ ˋ ˋ ˋ ˇ ˋ 100 mb .", expected_lang="as") is True
+    assert is_gibberish_text("তুষার মাটিতে পড়ে జర్ప్స్", expected_lang="bn") is True
+    assert is_gibberish_text("చాకటు సి రంటిన మహడ", expected_lang="en") is True
+    assert is_gibberish_text("ఈ లైన్ స్పష్టంగా లేదు", expected_lang="bn") is True
+
+    segs = [
+        RawSegment("Clean sentence here.", 0.0, 2.0, avg_logprob=-0.3),
+        RawSegment("ˋ ˋ ˋ ˋ ˇ noise", 2.0, 5.0, avg_logprob=-0.4),
+        RawSegment("bad \ufffd\ufffd byte loop", 5.0, 8.0, avg_logprob=-0.5),
+        RawSegment(
+            "many words low confidence gibberish output",
+            8.0,
+            12.0,
+            avg_logprob=-1.55,
+            words=[Word(w, 8.0 + i * 0.4, 8.3 + i * 0.4) for i, w in enumerate(["many", "words", "low", "confidence", "gibberish", "output"])],
+        ),
+    ]
+    kept = filter_hallucinations(segs, expected_lang="en")
+    assert [s.text for s in kept] == ["Clean sentence here."]
+
+
+def test_group_into_sentences_splits_extreme_runon_monsters():
+    # 55s / 80-word unpunctuated run-on should be split into bounded pieces
+    words = [
+        Word(f"word{i},", i * 0.68, i * 0.68 + 0.60) if i % 10 == 9 else Word(f"word{i}", i * 0.68, i * 0.68 + 0.60)
+        for i in range(80)
+    ]
+    sents = group_into_sentences(words, max_sentence_seconds=12.0)
+    assert len(sents) >= 2
+    assert all(s.duration <= 30.0 for s in sents)
+    assert " ".join(s.text for s in sents).count("word79") == 1

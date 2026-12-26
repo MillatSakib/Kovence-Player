@@ -39,6 +39,7 @@ class SeekBar(QSlider):
         self._dub_ready_until: float = 0.0
         self._dub_ready_ranges: list[tuple[float, float]] = []
         self._dub_translated_ranges: list[tuple[float, float]] = []
+        self._dub_asr_ranges: list[tuple[float, float]] = []
         self._dub_active: bool = False
         self._last_dub_range_key: tuple | None = None
         self._dragging: bool = False
@@ -69,6 +70,7 @@ class SeekBar(QSlider):
         active: bool,
         ready_ranges: list[tuple[float, float]],
         translated_ranges: list[tuple[float, float]] | None = None,
+        asr_ranges: list[tuple[float, float]] | None = None,
     ) -> None:
         r_clean = tuple(
             (round(max(0.0, float(s)), 2), round(max(0.0, float(e)), 2))
@@ -80,20 +82,26 @@ class SeekBar(QSlider):
             for s, e in (translated_ranges or ())
             if float(e) > max(0.0, float(s))
         )
-        key = (bool(active), r_clean, t_clean)
+        a_clean = tuple(
+            (round(max(0.0, float(s)), 2), round(max(0.0, float(e)), 2))
+            for s, e in (asr_ranges or ())
+            if float(e) > max(0.0, float(s))
+        )
+        key = (bool(active), r_clean, t_clean, a_clean)
         if key == self._last_dub_range_key:
             return
         self._last_dub_range_key = key
         self._dub_active = bool(active)
         self._dub_ready_ranges = list(r_clean)
         self._dub_translated_ranges = list(t_clean)
+        self._dub_asr_ranges = list(a_clean)
         self._dub_window_start = r_clean[0][0] if r_clean else 0.0
         self._dub_ready_until = r_clean[-1][1] if r_clean else 0.0
         self.update()
 
     def set_dub_ready_range(self, active: bool, start_s: float, ready_until_s: float) -> None:
         ranges = [(start_s, ready_until_s)] if ready_until_s > start_s else []
-        self.set_dub_coverage(active, ranges, [])
+        self.set_dub_coverage(active, ranges, [], [])
         self._dub_window_start = start_s
         self._dub_ready_until = ready_until_s
 
@@ -161,7 +169,10 @@ class SeekBar(QSlider):
         p.setBrush(QColor("#2c3547") if dark else QColor("#cbd5e1"))
         p.drawRoundedRect(QRectF(track_left, track_y, track_w, track_h), radius, radius)
 
-        # 2. Dub translated (soft emerald) & audio-ready (bright emerald) intervals
+        # 2. Three-stage dubbing progress:
+        #    (a) Whisper STT / ASR done -> off-white
+        #    (b) Translated (pending TTS) -> off-green
+        #    (c) Audio ready -> full vibrant green
         if self._dub_active and self._duration > 0.0:
             def _draw_ranges(ranges: list[tuple[float, float]], color: QColor) -> None:
                 if not ranges:
@@ -179,13 +190,20 @@ class SeekBar(QSlider):
                         p.drawRoundedRect(QRectF(x1, track_y, x2 - x1, track_h), radius, radius)
 
             _draw_ranges(
+                self._dub_asr_ranges,
+                QColor(235, 238, 242, 165) if dark else QColor(248, 250, 252, 235),
+            )
+            _draw_ranges(
                 self._dub_translated_ranges,
-                QColor(16, 185, 129, 95) if dark else QColor(16, 185, 129, 105),
+                QColor(134, 239, 172, 115) if dark else QColor(110, 231, 183, 145),
             )
             ready_to_draw = self._dub_ready_ranges
             if not ready_to_draw and self._dub_ready_until > self._dub_window_start:
                 ready_to_draw = [(self._dub_window_start, self._dub_ready_until)]
-            _draw_ranges(ready_to_draw, QColor(16, 185, 129, 195))
+            _draw_ranges(
+                ready_to_draw,
+                QColor(16, 185, 129, 235) if dark else QColor(5, 150, 105, 235),
+            )
 
         # 3. Played progress bar (unified Kovence orange accent)
         frac = max(0.0, min(1.0, float(self.value()) / max(1, self.maximum())))

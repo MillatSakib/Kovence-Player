@@ -307,6 +307,13 @@ class DubAudioPlayer(QObject):
                 return None
             return max(0.0, self._audio_dur - self._audio_pos)
 
+    def playback_progress(self) -> float | None:
+        """Return normalized [0.0..1.0] progress through the currently playing clip, or None."""
+        with self._lock:
+            if self._is_idle or self._audio_dur <= 0.0:
+                return None
+            return max(0.0, min(1.0, self._audio_pos / self._audio_dur))
+
     def remaining_wall_seconds(self) -> float | None:
         """Return real wall-clock seconds remaining in the currently active clip at active tempo."""
         with self._lock:

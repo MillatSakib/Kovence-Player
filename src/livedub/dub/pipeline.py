@@ -11,7 +11,7 @@ import queue
 import tempfile
 import threading
 import time
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Executor, Future
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Generic, Literal, TypeVar
@@ -21,7 +21,8 @@ from PySide6.QtCore import QObject, Signal
 from ..config import AppConfig
 from ..constants import FALLBACK_VOICES, LANGUAGE_NAMES
 from ..utils.cancel import CancellationToken, CancelledError
-from .asr import ASREngine
+from ..utils.threads import DaemonThreadPool
+from .asr import _NICHE_CONFUSABLE_LANGS, ASREngine
 from .audio_export import dub_audio_sidecar_path, export_dub_opus
 from .audio_extract import compute_file_fingerprint, extract_audio_slice, has_audible_signal
 from .cache import CacheManager, make_asr_key, make_dub_state_key, make_tts_key
@@ -33,10 +34,17 @@ from .sentences import (
     Word,
     compute_window_commit,
     group_into_sentences,
+    is_gibberish_text,
     reconcile_cross_window_boundary,
 )
 from .timeline import DubSegment, DubTimeline
-from .translate import CachedTranslator, GoogleTranslatorProvider, Translator, build_translator
+from .translate import (
+    AITranslatorProvider,
+    CachedTranslator,
+    GoogleTranslatorProvider,
+    Translator,
+    build_translator,
+)
 from .tts import (
     AutoTTSProvider,
     EdgeTTSProvider,
@@ -63,6 +71,46 @@ _SOUND_TAG_ONLY_RE = _re.compile(
 
 def _is_sound_tag_text(txt: str | None) -> bool:
     return bool(_SOUND_TAG_ONLY_RE.match((txt or "").strip()))
+
+
+def compute_progressive_translation_span(
+    stage_idx: int,
+    *,
+    first_window_s: float = 20.0,
+    max_span_s: float = 160.0,
+) -> float:
+    """Return 2x-doubling window span capped at `max_span_s` (e.g. 20s -> 40s -> 80s -> 160s)."""
+    base = max(10.0, float(first_window_s))
+    cap = max(base, float(max_span_s))
+    idx = max(0, int(stage_idx))
+    return min(cap, base * float(2 ** min(idx, 6)))
+
+
+def _is_untranslated_fallback_segment(
+    src_text: str | None,
+    dst_text: str | None,
+    target_lang: str,
+    src_lang: str | None = None,
+    *,
+    explicit_flag: bool = False,
+) -> bool:
+    """Return True when a segment only contains untranslated source text from total failure."""
+    src_clean = (src_text or "").strip()
+    if not src_clean or _is_sound_tag_text(src_clean):
+        return False
+    dst_base = (target_lang or "").split("-")[0].strip().lower()
+    src_base = (src_lang or "").split("-")[0].strip().lower()
+    if src_base and src_base != "auto" and src_base == dst_base:
+        return False
+    if explicit_flag:
+        return True
+    dst_clean = (dst_text or "").strip()
+    if dst_clean and dst_clean == src_clean and len(src_clean.split()) >= 4:
+        if src_base and src_base != "auto" and src_base != dst_base:
+            return True
+        if (not src_base or src_base == "auto") and dst_base == "bn" and dst_clean.isascii():
+            return True
+    return False
 
 
 def _close_translator_safe(tr: Translator | None) -> None:
@@ -168,7 +216,7 @@ class _OrderedSlidingWindow(Generic[_T, _R]):
 
     def __init__(
         self,
-        executor: ThreadPoolExecutor,
+        executor: Executor,
         window_size: int,
         worker_fn: Callable[[_T], _R],
         commit_fn: Callable[[int, _T, _R], None],
@@ -298,6 +346,7 @@ class _TTSSynthOutcome:
     clip_duration: float | None = None
     clip_rate: str | None = None
     recovered_dst_text: str | None = None
+    recovered_untranslated: bool | None = None
     engine_used: str | None = None
     coverage_span: tuple[float, float] | None = None
     offline_warn_msg: str | None = None
@@ -435,7 +484,10 @@ class _TTSErrorPool:
     def _strategy_for_attempt(self, seg: DubSegment, attempt_no: int) -> dict[str, object]:
         base_txt = (seg.dst_text or seg.src_text or "").strip()
         sibling = fallback_sibling_edge_voice(self._pipeline._cfg.tts.voice)
-        mithi_avail = self._pipeline._mithi_available()
+        mithi_avail = (
+            self._pipeline._cfg.tts.engine in ("auto", "mithi")
+            and self._pipeline._mithi_available()
+        )
         if attempt_no <= 0:
             strat: dict[str, object] = {
                 "max_attempts": 1,
@@ -608,8 +660,8 @@ class DubPipeline(QObject):
         self._generation: int = 0
         self._cancel_token = CancellationToken(0)
         self._asr_thread: threading.Thread | None = None
-        self._post_executor = ThreadPoolExecutor(max_workers=6, thread_name_prefix="DubTrans")
-        self._tts_executor = ThreadPoolExecutor(max_workers=6, thread_name_prefix="DubTTS")
+        self._post_executor = DaemonThreadPool(max_workers=6, thread_name_prefix="DubTrans")
+        self._tts_executor = DaemonThreadPool(max_workers=6, thread_name_prefix="DubTTS")
         self._mithi_tts_sem = threading.Semaphore(max(1, min(2, int(cfg.tts.concurrency or 2))))
         self._sidecar_save_lock = threading.Lock()
         self._last_sidecar_save_ts: float = 0.0
@@ -625,7 +677,7 @@ class DubPipeline(QObject):
         self._tts_progress_cv = threading.Condition()
 
         self._detected_src_lang: str | None = None
-        self._lang_votes: dict[str, int] = {}
+        self._lang_votes: dict[str, float] = {}
         self._degraded: bool = False
         self._startup_emitted: bool = False
         self._offline_warned: bool = False  # warn only once per pipeline lifetime
@@ -782,6 +834,7 @@ class DubPipeline(QObject):
         self._active_range_ctxs.clear()
         if self._error_pool is not None:
             self._error_pool.wake()
+            self._error_pool = None
         self._notify_tts_progress()
 
     def is_position_covered(self, pos: float) -> bool:
@@ -796,8 +849,10 @@ class DubPipeline(QObject):
             return self._coverage.is_covered(max(0.0, p - 0.5), p)
         return self._coverage.is_covered(p, end)
 
-    def get_dub_progress_intervals(self) -> tuple[list[tuple[float, float]], list[tuple[float, float]]]:
-        """Return merged (ready_intervals, translated_only_intervals) for accurate UI timeline progress."""
+    def get_dub_stage_intervals(
+        self,
+    ) -> tuple[list[tuple[float, float]], list[tuple[float, float]], list[tuple[float, float]]]:
+        """Return merged (ready, translated_only, asr_only) intervals for 3-stage UI seekbar progress."""
         covered = [(iv.start, iv.end) for iv in self._coverage.get_covered_intervals()]
         ready_segs = [(s.src_start, s.src_end) for s in self._timeline.registry.get_all_ready()]
         ws = self._timeline.window_start
@@ -808,6 +863,11 @@ class DubPipeline(QObject):
         ready_merged = merge_intervals(ready_raw, tolerance=0.5)
 
         all_segs = self._timeline.get_all()
+        pending_speech = [
+            (s.src_start, s.src_end)
+            for s in all_segs
+            if s.status == "pending"
+        ]
         incomplete_speech = [
             (s.src_start, s.src_end)
             for s in all_segs
@@ -830,8 +890,24 @@ class DubPipeline(QObject):
             *((s.src_start, s.src_end) for s in all_segs if s.status == "translated"),
         ]
         translated_merged = merge_intervals(translated_raw, tolerance=0.5)
-        if ready_merged:
-            translated_merged = subtract_intervals(translated_merged, ready_merged)
+        trans_exclude = [*ready_merged, *pending_speech, *skipped_spans]
+        if trans_exclude:
+            translated_merged = subtract_intervals(translated_merged, trans_exclude)
+
+        asr_cov = [(iv.start, iv.end) for iv in self._asr_coverage.get_covered_intervals()]
+        asr_raw = [
+            *asr_cov,
+            *((s.src_start, s.src_end) for s in all_segs if s.status in ("pending", "translated", "ready")),
+        ]
+        asr_merged = merge_intervals(asr_raw, tolerance=0.5)
+        asr_exclude = [*ready_merged, *translated_merged, *skipped_spans]
+        if asr_exclude:
+            asr_merged = subtract_intervals(asr_merged, asr_exclude)
+        return ready_merged, translated_merged, asr_merged
+
+    def get_dub_progress_intervals(self) -> tuple[list[tuple[float, float]], list[tuple[float, float]]]:
+        """Return merged (ready_intervals, translated_only_intervals) for accurate UI timeline progress."""
+        ready_merged, translated_merged, _asr_only = self.get_dub_stage_intervals()
         return ready_merged, translated_merged
 
     def _compute_owner_key(self, file_fingerprint: str, audio_track: int) -> tuple[str, str, int, str]:
@@ -863,7 +939,13 @@ class DubPipeline(QObject):
                 or self._asr_coverage.get_covered_intervals()
             )
 
-    def _save_dub_state(self, *, complete: bool = False, throttle_s: float = 0.0) -> None:
+    def _save_dub_state(
+        self,
+        *,
+        complete: bool = False,
+        throttle_s: float = 0.0,
+        skip_evict: bool = False,
+    ) -> None:
         """Persist complete/partial dubbing & Whisper subtitle state inside the single DB container."""
         with self._lock:
             owner = self._state_owner_key
@@ -890,6 +972,9 @@ class DubPipeline(QObject):
         tr_ivs = [[float(iv.start), float(iv.end)] for iv in self._translated_coverage.get_covered_intervals()]
         if not all_segs and not asr_ivs and not cov_ivs and not tr_ivs:
             return
+        has_untranslated = any(getattr(s, "untranslated_fallback", False) for s in all_segs)
+        if has_untranslated:
+            is_complete = False
 
         payload = {
             "version": 1,
@@ -915,6 +1000,7 @@ class DubPipeline(QObject):
                     "clip_path": str(s.clip_path) if s.clip_path is not None else None,
                     "clip_duration": s.clip_duration,
                     "clip_rate": s.clip_rate,
+                    **({"untranslated_fallback": True} if getattr(s, "untranslated_fallback", False) else {}),
                 }
                 for s in sorted(all_segs, key=lambda x: x.src_start)
                 if (s.src_text or "").strip()
@@ -922,7 +1008,7 @@ class DubPipeline(QObject):
             "updated_at": time.time(),
         }
         try:
-            self._cache.put_dub_state(make_dub_state_key(*owner), payload)
+            self._cache.put_dub_state(make_dub_state_key(*owner), payload, skip_evict=skip_evict)
         except Exception as exc:
             logger.debug("Dub state persist error: %s", exc)
 
@@ -969,9 +1055,27 @@ class DubPipeline(QObject):
         raw_segs = saved.get("segments")
         if not isinstance(raw_segs, list) or not raw_segs:
             return False
+        saved_target = str(saved.get("target_language") or self._cfg.dub.target_language or "")
+        saved_src = str(saved.get("detected_src_lang") or saved.get("source_language_cfg") or self._cfg.dub.source_language or "")
         voices = self._candidate_voices_for_rate_lookup()
         for item in raw_segs:
-            if not isinstance(item, dict) or str(item.get("status") or "") != "ready":
+            if not isinstance(item, dict):
+                continue
+            src_raw = str(item.get("src_text") or "")
+            dst_raw = str(item.get("dst_text") or "")
+            if is_gibberish_text(src_raw, expected_lang=saved_src):
+                return True
+            if dst_raw and is_gibberish_text(dst_raw, expected_lang=saved_target):
+                return True
+            if _is_untranslated_fallback_segment(
+                src_raw,
+                dst_raw,
+                saved_target,
+                saved_src,
+                explicit_flag=bool(item.get("untranslated_fallback", False)),
+            ):
+                return True
+            if str(item.get("status") or "") != "ready":
                 continue
             dst_txt = str(item.get("dst_text") or "").strip()
             clip_key = item.get("clip_key")
@@ -1016,7 +1120,13 @@ class DubPipeline(QObject):
         self._detected_src_lang = saved.get("detected_src_lang") or None
         raw_votes = saved.get("lang_votes")
         if isinstance(raw_votes, dict):
-            self._lang_votes = {str(k): int(v) for k, v in raw_votes.items()}
+            parsed_votes: dict[str, float] = {}
+            for k, v in raw_votes.items():
+                try:
+                    parsed_votes[str(k)] = float(v)
+                except (TypeError, ValueError):
+                    continue
+            self._lang_votes = parsed_votes
         self._loaded_state_complete = bool(saved.get("complete", False))
         for pair in saved.get("skipped_error_spans") or ():
             if isinstance(pair, (list, tuple)) and len(pair) == 2:
@@ -1032,7 +1142,11 @@ class DubPipeline(QObject):
             if isinstance(iv, (list, tuple)) and len(iv) == 2 and float(iv[1]) > float(iv[0]):
                 self._translated_coverage.add_interval(float(iv[0]), float(iv[1]))
 
+        saved_target = str(saved.get("target_language") or self._cfg.dub.target_language or "")
+        saved_src = str(saved.get("detected_src_lang") or saved.get("source_language_cfg") or self._cfg.dub.source_language or "")
         missing_ready_spans: list[tuple[float, float]] = []
+        untranslated_spans: list[tuple[float, float]] = []
+        poisoned_spans: list[tuple[float, float]] = []
         restored_segs: list[DubSegment] = []
         seen_keys: set[tuple[float, float, str]] = set()
         for item in raw_segs or ():
@@ -1045,6 +1159,9 @@ class DubPipeline(QObject):
                 continue
             src_txt = str(item.get("src_text") or "").strip()
             if not src_txt or s_end <= s_start or s_start < 0.0:
+                continue
+            if is_gibberish_text(src_txt, expected_lang=saved_src):
+                poisoned_spans.append((s_start, s_end))
                 continue
             dedup = (round(s_start, 2), round(s_end, 2), src_txt)
             if dedup in seen_keys:
@@ -1060,7 +1177,21 @@ class DubPipeline(QObject):
             clip_dur_f = float(clip_dur) if clip_dur is not None else None
             clip_rate = item.get("clip_rate") or None
 
-            if st == "ready":
+            if (dst_txt and is_gibberish_text(dst_txt, expected_lang=saved_target)) or _is_untranslated_fallback_segment(
+                src_txt,
+                dst_txt,
+                saved_target,
+                saved_src,
+                explicit_flag=bool(item.get("untranslated_fallback", False)),
+            ):
+                dst_txt = None
+                st = "pending"
+                clip_key = None
+                clip_path = None
+                clip_dur_f = None
+                clip_rate = None
+                untranslated_spans.append((s_start, s_end))
+            elif st == "ready":
                 has_key_audio = bool(clip_key) and self._cache.has_tts_bytes(str(clip_key))
                 has_file_audio = clip_path is not None and clip_path.exists()
                 poisoned_cached = False
@@ -1120,7 +1251,7 @@ class DubPipeline(QObject):
             for s in restored_segs
             if s.status in ("pending", "translated")
         ]
-        scrub_cov_spans = [*missing_ready_spans, *incomplete_spans]
+        scrub_cov_spans = [*missing_ready_spans, *incomplete_spans, *untranslated_spans]
         if scrub_cov_spans:
             kept_cov = subtract_intervals(
                 [(iv.start, iv.end) for iv in self._coverage.get_covered_intervals()],
@@ -1129,7 +1260,43 @@ class DubPipeline(QObject):
             self._coverage.clear()
             for iv_s, iv_e in kept_cov:
                 self._coverage.add_interval(iv_s, iv_e)
-        if missing_ready_spans:
+        if untranslated_spans:
+            self._loaded_state_complete = False
+            kept_tr = subtract_intervals(
+                [(iv.start, iv.end) for iv in self._translated_coverage.get_covered_intervals()],
+                untranslated_spans,
+            )
+            self._translated_coverage.clear()
+            for iv_s, iv_e in kept_tr:
+                self._translated_coverage.add_interval(iv_s, iv_e)
+        if poisoned_spans:
+            self._loaded_state_complete = False
+            saved_det_base = (self._detected_src_lang or "").split("-")[0].strip().lower()
+            if saved.get("source_language_cfg") == "auto" and saved_det_base in _NICHE_CONFUSABLE_LANGS:
+                logger.warning(
+                    "Clearing poisoned saved dub state detected as '%s' (%d gibberish segments).",
+                    self._detected_src_lang,
+                    len(poisoned_spans),
+                )
+                self._detected_src_lang = None
+                self._lang_votes.clear()
+                self._asr_coverage.clear()
+                self._translated_coverage.clear()
+                self._coverage.clear()
+            else:
+                for ledger in (self._asr_coverage, self._translated_coverage, self._coverage):
+                    kept_ivs = subtract_intervals(
+                        [(iv.start, iv.end) for iv in ledger.get_covered_intervals()],
+                        poisoned_spans,
+                    )
+                    ledger.clear()
+                    for iv_s, iv_e in kept_ivs:
+                        ledger.add_interval(iv_s, iv_e)
+        if missing_ready_spans and not (
+            poisoned_spans
+            and saved.get("source_language_cfg") == "auto"
+            and self._detected_src_lang is None
+        ):
             self._loaded_state_complete = False
             for ms, me in missing_ready_spans:
                 self._translated_coverage.add_interval(ms, me)
@@ -1146,7 +1313,11 @@ class DubPipeline(QObject):
                 sum(1 for s in restored_segs if s.status == "ready"),
             )
             return True
-        return bool(asr_ivs or cov_ivs or tr_ivs)
+        return bool(
+            self._asr_coverage.get_covered_intervals()
+            or self._coverage.get_covered_intervals()
+            or self._translated_coverage.get_covered_intervals()
+        )
 
     def restore_saved_state_preview(
         self,
@@ -1246,6 +1417,41 @@ class DubPipeline(QObject):
                 set_active_key(make_dub_state_key(*new_owner))
 
             if same_owner_in_mem:
+                untr_spans_mem: list[tuple[float, float]] = []
+                eff_src_mem = self._detected_src_lang or self._cfg.dub.source_language
+                for s in self._timeline.get_all():
+                    if getattr(s, "untranslated_fallback", False) and _is_untranslated_fallback_segment(
+                        s.src_text,
+                        s.dst_text,
+                        self._cfg.dub.target_language,
+                        eff_src_mem,
+                        explicit_flag=True,
+                    ):
+                        s.dst_text = None
+                        s.status = "pending"
+                        s.clip_key = None
+                        s.clip_path = None
+                        s.clip_bytes = None
+                        s.clip_duration = None
+                        s.clip_rate = None
+                        s.untranslated_fallback = False
+                        untr_spans_mem.append((s.src_start, s.src_end))
+                if untr_spans_mem:
+                    self._loaded_state_complete = False
+                    kept_cov = subtract_intervals(
+                        [(iv.start, iv.end) for iv in self._coverage.get_covered_intervals()],
+                        untr_spans_mem,
+                    )
+                    self._coverage.clear()
+                    for iv_s, iv_e in kept_cov:
+                        self._coverage.add_interval(iv_s, iv_e)
+                    kept_tr = subtract_intervals(
+                        [(iv.start, iv.end) for iv in self._translated_coverage.get_covered_intervals()],
+                        untr_spans_mem,
+                    )
+                    self._translated_coverage.clear()
+                    for iv_s, iv_e in kept_tr:
+                        self._translated_coverage.add_interval(iv_s, iv_e)
                 covered_end = self._coverage.covered_end_from(start_pos)
                 self._timeline.reposition_preserving_progress(start_pos, covered_until=covered_end)
             else:
@@ -1274,17 +1480,24 @@ class DubPipeline(QObject):
         self._asr_thread.start()
         return gen
 
-    def stop(self) -> None:
+    def save_state_snapshot(self) -> None:
+        """Persist current dubbing & Whisper subtitle state immediately (safe off GUI thread)."""
+        self._save_dub_state(complete=self._loaded_state_complete, throttle_s=0.0, skip_evict=True)
+
+    def stop(self, *, save_state: bool = True) -> None:
         with self._lock:
             self._cancel_token.cancel()
             self._generation += 1
             self._wake_range_contexts_locked()
-            self._save_dub_state(complete=self._loaded_state_complete, throttle_s=0.0)
+            should_save = bool(save_state)
+            is_complete = self._loaded_state_complete
+        if should_save:
+            self._save_dub_state(complete=is_complete, throttle_s=0.0)
         with self._playhead_cv:
             self._playhead_cv.notify_all()
 
-    def shutdown(self) -> None:
-        self.stop()
+    def shutdown(self, *, save_state: bool = True) -> None:
+        self.stop(save_state=save_state)
         for ex in (self._post_executor, self._tts_executor):
             try:
                 ex.shutdown(wait=False, cancel_futures=True)
@@ -1345,6 +1558,24 @@ class DubPipeline(QObject):
             if not segs:
                 return None
             if require_complete:
+                if any(bool(s.get("untranslated_fallback")) for s in segs):
+                    return None
+                sidecar_src = str(data.get("source_language") or "")
+                sidecar_tgt = str(data.get("target_language") or target_lang)
+                long_segs = [s for s in segs if len(str(s.get("src_text") or "").split()) >= 4 and not _is_sound_tag_text(str(s.get("src_text") or ""))]
+                if long_segs:
+                    untr_cnt = sum(
+                        1
+                        for s in long_segs
+                        if _is_untranslated_fallback_segment(
+                            str(s.get("src_text") or ""),
+                            str(s.get("dst_text") or ""),
+                            sidecar_tgt,
+                            sidecar_src,
+                        )
+                    )
+                    if untr_cnt * 2 >= len(long_segs):
+                        return None
                 if "complete" in data:
                     if data.get("complete") is not True:
                         logger.info(
@@ -1419,6 +1650,7 @@ class DubPipeline(QObject):
                         "src_end": round(s.src_end, 3),
                         "src_text": s.src_text,
                         "dst_text": s.dst_text or "",
+                        **({"untranslated_fallback": True} if getattr(s, "untranslated_fallback", False) else {}),
                     }
                     for s in ordered
                     if s.src_text.strip()
@@ -1489,19 +1721,22 @@ class DubPipeline(QObject):
         if self._heal_asr_silent_gaps_into_coverage():
             self.coverage_changed.emit()
         all_segs = self._timeline.registry.get_all_ready() or self._timeline.get_all()
+        has_untranslated = any(getattr(s, "untranslated_fallback", False) for s in all_segs)
+        eff_complete = not has_untranslated
         with self._lock:
-            self._loaded_state_complete = True
-        self._save_dub_state(complete=True, throttle_s=0.0)
+            self._loaded_state_complete = eff_complete
+        self._save_dub_state(complete=eff_complete, throttle_s=0.0)
         if all_segs and self._save_dub_sidecar(
             sidecar,
             self._cfg.dub.target_language,
             self._detected_src_lang or self._cfg.dub.source_language,
             self._duration,
             all_segs,
-            complete=True,
+            complete=eff_complete,
         ):
             self.dub_script_saved.emit(str(sidecar))
-        self._maybe_export_dub_audio(gen, token)
+        if eff_complete:
+            self._maybe_export_dub_audio(gen, token)
 
     def _recover_empty_translation(
         self,
@@ -1509,9 +1744,18 @@ class DubPipeline(QObject):
         token: CancellationToken,
     ) -> str:
         """Recover spoken text when a translation engine returned empty/punctuation for non-tag speech."""
+        txt, _ = self._recover_empty_translation_ex(seg, token)
+        return txt
+
+    def _recover_empty_translation_ex(
+        self,
+        seg: DubSegment,
+        token: CancellationToken,
+    ) -> tuple[str, bool]:
+        """Recover spoken text and report whether it had to fall back to untranslated source."""
         src_txt = (seg.src_text or "").strip()
         if not src_txt or _is_sound_tag_text(src_txt):
-            return ""
+            return "", False
         dst_lang = self._cfg.dub.target_language
         src_lang = self._detected_src_lang or self._cfg.dub.source_language
         g_prov: GoogleTranslatorProvider | None = None
@@ -1519,14 +1763,17 @@ class DubPipeline(QObject):
             g_prov = GoogleTranslatorProvider(timeout_s=min(10, int(self._cfg.translate.timeout_s)))
             res = g_prov.translate([src_txt], src_lang, dst_lang, cancel_token=token)
             if res and normalize_tts_text(res[0]):
-                return res[0].strip()
+                return res[0].strip(), False
         except CancelledError:
             raise
         except Exception as exc:
             logger.debug("Empty-translation recovery via Google failed for seg %d (%s)", seg.id, exc)
         finally:
             _close_translator_safe(g_prov)
-        return src_txt
+        src_base = (src_lang or "").split("-")[0].strip().lower()
+        dst_base = (dst_lang or "").split("-")[0].strip().lower()
+        same_lang = bool(src_base and src_base != "auto" and src_base == dst_base)
+        return src_txt, not same_lang
 
     def _prepare_segment_tts(
         self,
@@ -1548,6 +1795,7 @@ class DubPipeline(QObject):
 
         txt = override_text if override_text is not None else (seg.dst_text or "")
         recovered_dst_text: str | None = None
+        recovered_untranslated: bool | None = None
         is_sound_tag = _is_sound_tag_text(seg.src_text)
         if not txt.strip() or not normalize_tts_text(txt):
             if is_sound_tag:
@@ -1556,7 +1804,7 @@ class DubPipeline(QObject):
                     new_status="failed",
                     coverage_span=(seg.src_start, seg.src_end),
                 )
-            txt = self._recover_empty_translation(seg, token)
+            txt, recovered_untranslated = self._recover_empty_translation_ex(seg, token)
             if self._is_stale(gen, token):
                 return _TTSSynthOutcome(seg=seg, cancelled_or_stale=True)
             if not txt.strip() or not normalize_tts_text(txt):
@@ -1713,6 +1961,7 @@ class DubPipeline(QObject):
                 clip_duration=dur,
                 clip_rate=used_rate,
                 recovered_dst_text=recovered_dst_text,
+                recovered_untranslated=recovered_untranslated,
                 engine_used="mithi" if use_mithi_sem else "edge",
                 coverage_span=(seg.src_start, seg.src_end),
                 network_degraded_state=(False, ""),
@@ -1738,6 +1987,7 @@ class DubPipeline(QObject):
                     clip_duration=dur,
                     clip_rate=used_rate,
                     recovered_dst_text=recovered_dst_text,
+                    recovered_untranslated=recovered_untranslated,
                     engine_used="edge",
                     coverage_span=(seg.src_start, seg.src_end),
                     offline_warn_msg=str(exc),
@@ -1751,6 +2001,7 @@ class DubPipeline(QObject):
                     seg=seg,
                     new_status="failed",
                     recovered_dst_text=recovered_dst_text,
+                    recovered_untranslated=recovered_untranslated,
                     offline_warn_msg=str(exc),
                     network_degraded_state=(True, str(edge_exc)),
                     had_failure=True,
@@ -1796,6 +2047,7 @@ class DubPipeline(QObject):
                             clip_duration=dur,
                             clip_rate=used_rate,
                             recovered_dst_text=recovered_dst_text,
+                            recovered_untranslated=recovered_untranslated,
                             engine_used="edge",
                             coverage_span=(seg.src_start, seg.src_end),
                             network_degraded_state=(False, ""),
@@ -1816,6 +2068,7 @@ class DubPipeline(QObject):
                     seg=seg,
                     new_status="failed",
                     recovered_dst_text=recovered_dst_text,
+                    recovered_untranslated=recovered_untranslated,
                     had_failure=True,
                 )
             logger.warning("TTS failed for seg %d (%s), retrying with Edge TTS fallback", seg.id, exc)
@@ -1833,6 +2086,7 @@ class DubPipeline(QObject):
                     clip_duration=dur,
                     clip_rate=used_rate,
                     recovered_dst_text=recovered_dst_text,
+                    recovered_untranslated=recovered_untranslated,
                     engine_used="edge",
                     coverage_span=(seg.src_start, seg.src_end),
                 )
@@ -1844,6 +2098,7 @@ class DubPipeline(QObject):
                     seg=seg,
                     new_status="failed",
                     recovered_dst_text=recovered_dst_text,
+                    recovered_untranslated=recovered_untranslated,
                     had_failure=True,
                 )
 
@@ -1860,6 +2115,8 @@ class DubPipeline(QObject):
         seg = outcome.seg
         if outcome.recovered_dst_text is not None:
             seg.dst_text = outcome.recovered_dst_text
+        if outcome.recovered_untranslated is not None:
+            seg.untranslated_fallback = outcome.recovered_untranslated
         if outcome.offline_warn_msg is not None and not self._offline_warned:
             self._offline_warned = True
             self.offline_tts_warning.emit(outcome.offline_warn_msg, self._cfg.tts.engine == "mithi")
@@ -2089,13 +2346,19 @@ class DubPipeline(QObject):
             else:
                 self._exported_gen = -1
 
-    def _earliest_incomplete_t(self, zone_start: float, up_to_t: float) -> float | None:
-        """Return earliest `src_start` among incomplete ('pending'/'translated') segments in `[zone_start, up_to_t)`."""
+    def _earliest_incomplete_t(
+        self,
+        zone_start: float,
+        up_to_t: float,
+        *,
+        statuses: tuple[str, ...] = ("pending", "translated"),
+    ) -> float | None:
+        """Return earliest `src_start` among matching segments in `[zone_start, up_to_t)`."""
         min_t: float | None = None
         for seg in self._timeline.get_all():
             if seg.src_end <= zone_start or seg.src_start >= (up_to_t - 0.1):
                 continue
-            if seg.status in ("pending", "translated"):
+            if seg.status in statuses:
                 if min_t is None or seg.src_start < min_t:
                     min_t = seg.src_start
         return min_t
@@ -2108,21 +2371,22 @@ class DubPipeline(QObject):
         first_window: bool,
         gen: int,
         token: CancellationToken,
+        *,
+        pending_budget_override_s: float | None = None,
+        on_before_wait: Callable[[], None] | None = None,
     ) -> bool:
-        """Throttle ASR cursor to stay bounded ahead of active TTS (and playhead when continuous_processing=False)."""
+        """Pause ASR only in buffer-only mode (`continuous_processing=False`); continuous mode never stops Whisper."""
+        if self._cfg.dub.continuous_processing:
+            return not self._is_stale(gen, token)
         buf_s = float(self._cfg.dub.buffer_seconds)
-        lookahead_budget_s = min(120.0, max(45.0, buf_s))
         while not self._is_stale(gen, token):
-            if not first_window and is_forward_range and not self._cfg.dub.continuous_processing:
+            if not first_window and is_forward_range:
                 with self._playhead_cv:
                     if (self._timeline.ready_until - self._playhead) >= buf_s:
+                        if on_before_wait is not None:
+                            on_before_wait()
                         self._playhead_cv.wait(timeout=0.35)
                         continue
-            earliest_t = self._earliest_incomplete_t(zone_start, cursor)
-            if earliest_t is not None and (cursor - earliest_t) > lookahead_budget_s:
-                with self._tts_progress_cv:
-                    self._tts_progress_cv.wait(timeout=0.35)
-                continue
             return True
         return False
 
@@ -2137,11 +2401,14 @@ class DubPipeline(QObject):
         *,
         slot_overrides: dict[int, float | None] | None = None,
         tts_gate_event: threading.Event | None = None,
+        zone_start: float = 0.0,
         on_batch_tts_committed: Callable[[float, float, bool], None] | None = None,
         on_tts_stage_exit: Callable[[], None] | None = None,
     ) -> tuple[queue.Queue[object], queue.Queue[object], object, threading.Thread, threading.Thread]:
-        """Start bounded Translator -> TTS worker threads sharing one chronological pipeline."""
-        translate_q: queue.Queue[object] = queue.Queue(maxsize=4)
+        """Start decoupled Whisper -> Translator -> TTS worker threads sharing one chronological pipeline."""
+        # Keep translate_q unbounded so local Whisper ASR runs continuously to EOF without stalling
+        # behind slow AI/network translation; tts_q + translation lookahead keep API/TTS bounded.
+        translate_q: queue.Queue[object] = queue.Queue()
         tts_q: queue.Queue[object] = queue.Queue(maxsize=4)
         _STOP = object()
 
@@ -2171,7 +2438,7 @@ class DubPipeline(QObject):
                         s.status = "translated"
                     self._timeline.notify_segments_translated(batch_segs)
                     tr_s, tr_e = tr_ov if tr_ov is not None else (win_start_t, win_end_t)
-                    if tr_e > tr_s:
+                    if tr_e > tr_s and not all(getattr(s, "untranslated_fallback", False) for s in batch_segs):
                         self._translated_coverage.add_interval(tr_s, tr_e)
                     self.coverage_changed.emit()
                     self._save_partial_sidecar_throttled()
@@ -2180,15 +2447,34 @@ class DubPipeline(QObject):
                     slot_map = {s.id: slot_overrides.get(s.id) for s in batch_segs}
                 else:
                     slot_map = self._slot_map_for_segments(batch_segs)
-                _put_q_or_stale(
-                    tts_q,
-                    (batch_segs, slot_map, win_start_t, win_end_t, is_startup_batch),
-                    lambda: self._is_stale(gen, token),
-                )
+                tts_chunk = 4
+                if len(batch_segs) <= tts_chunk:
+                    _put_q_or_stale(
+                        tts_q,
+                        (batch_segs, slot_map, win_start_t, win_end_t, is_startup_batch),
+                        lambda: self._is_stale(gen, token),
+                    )
+                else:
+                    cur_ws = win_start_t
+                    for j in range(0, len(batch_segs), tts_chunk):
+                        sub = batch_segs[j : j + tts_chunk]
+                        is_tail_sub = (j + tts_chunk) >= len(batch_segs)
+                        cur_we = win_end_t if is_tail_sub else sub[-1].src_end
+                        sub_slots = {s.id: slot_map.get(s.id) for s in sub}
+                        if not _put_q_or_stale(
+                            tts_q,
+                            (sub, sub_slots, cur_ws, cur_we, is_startup_batch and j == 0),
+                            lambda: self._is_stale(gen, token),
+                        ):
+                            return
+                        cur_ws = cur_we
 
+            # Run 1 AI translation batch at a time so slow proxies/free tiers never get flooded
+            # by concurrent requests or triple-trigger 429 cooldowns across primary/fallback/Google.
+            trans_slots = 1 if self._cfg.translate.provider == "ai" else 3
             trans_window: _OrderedSlidingWindow[tuple, list[str] | None] = _OrderedSlidingWindow(
                 self._post_executor,
-                3,
+                trans_slots,
                 _trans_worker,
                 _trans_commit,
                 lambda: self._is_stale(gen, token),
@@ -2201,6 +2487,39 @@ class DubPipeline(QObject):
                         continue
                     if job is _STOP:
                         break
+                    # Keep Translation politely bounded ahead of slow TTS / preceding preserved units
+                    # so API quota does not sprint 20+ minutes ahead while Whisper runs freely to EOF.
+                    job_segs = job[0]  # type: ignore[index]
+                    job_is_startup = bool(job[4])  # type: ignore[index]
+                    job_skip = bool(job[7])  # type: ignore[index]
+                    if not job_skip and not job_is_startup and job_segs:
+                        job_start = float(job_segs[0].src_start)
+                        buf_s = float(self._cfg.dub.buffer_seconds)
+                        base_tr_budget = min(120.0, max(45.0, buf_s))
+                        tr_budget = (
+                            max(base_tr_budget, 175.0)
+                            if self._cfg.translate.provider == "ai"
+                            else base_tr_budget
+                        )
+                        while not self._is_stale(gen, token):
+                            if tts_gate_event is not None and not tts_gate_event.is_set():
+                                earliest_prev = self._earliest_incomplete_t(
+                                    zone_start, job_start, statuses=("translated", "pending")
+                                )
+                                if earliest_prev is not None and (job_start - earliest_prev) > base_tr_budget:
+                                    with self._tts_progress_cv:
+                                        self._tts_progress_cv.wait(timeout=0.35)
+                                    continue
+                            earliest_tr = self._earliest_incomplete_t(
+                                zone_start, job_start, statuses=("translated",)
+                            )
+                            if earliest_tr is not None and (job_start - earliest_tr) > tr_budget:
+                                with self._tts_progress_cv:
+                                    self._tts_progress_cv.wait(timeout=0.35)
+                                continue
+                            break
+                        if self._is_stale(gen, token):
+                            break
                     if not trans_window.submit(job):  # type: ignore[arg-type]
                         break
                 trans_window.drain()
@@ -2353,6 +2672,7 @@ class DubPipeline(QObject):
                 is_forward,
                 unit_tag,
                 slot_overrides=slot_map_all,
+                zone_start=unit.start_t,
                 on_batch_tts_committed=_on_pres_batch,
             )
             try:
@@ -2360,15 +2680,43 @@ class DubPipeline(QObject):
                 segs = unit.segs
                 n = len(segs)
                 first_batch = is_forward and not self._startup_emitted
+                pres_ai_stage = 0
                 while idx < n and not self._is_stale(gen, token):
                     need_tr = segs[idx].status == "pending"
+                    is_ai_pres = need_tr and self._cfg.translate.provider == "ai"
                     if first_batch:
                         max_cnt = 2 if (idx + 1 < n and (segs[idx].src_end - segs[idx].src_start) < 1.8) else 1
+                    elif is_ai_pres:
+                        max_cnt = 14
                     else:
                         max_cnt = 5
                     end_idx = idx + 1
-                    while end_idx < n and (end_idx - idx) < max_cnt and (segs[end_idx].status == "pending") == need_tr:
-                        end_idx += 1
+                    if is_ai_pres and not first_batch:
+                        target_span_s = compute_progressive_translation_span(
+                            pres_ai_stage,
+                            first_window_s=float(self._cfg.dub.startup_window_seconds),
+                            max_span_s=160.0,
+                        )
+                        b_start_t = segs[idx].src_start
+                        char_total = len(segs[idx].src_text)
+                        while (
+                            end_idx < n
+                            and (end_idx - idx) < max_cnt
+                            and segs[end_idx].status == "pending"
+                        ):
+                            next_chars = char_total + len(segs[end_idx].src_text)
+                            if (segs[end_idx].src_end - b_start_t) > target_span_s and (end_idx - idx) >= 1:
+                                break
+                            if next_chars > 1800 and (end_idx - idx) >= 1:
+                                break
+                            char_total = next_chars
+                            end_idx += 1
+                        pres_ai_stage += 1
+                    else:
+                        while end_idx < n and (end_idx - idx) < max_cnt and (segs[end_idx].status == "pending") == need_tr:
+                            end_idx += 1
+                        if is_ai_pres and first_batch:
+                            pres_ai_stage = max(pres_ai_stage, 1)
                     batch = segs[idx:end_idx]
                     idx = end_idx
 
@@ -2455,6 +2803,7 @@ class DubPipeline(QObject):
             is_forward_range,
             unit_tag,
             tts_gate_event=tts_gate_event,
+            zone_start=zone_start,
         )
 
         all_existing = self._timeline.get_all()
@@ -2465,6 +2814,14 @@ class DubPipeline(QObject):
         ][-4:]
         held_tail: tuple[Sentence, str, float] | None = None
         cursor = range_start
+        ai_stage = 0
+        ai_pending: list[DubSegment] = []
+        ai_buf_start: float | None = None
+        ai_buf_end: float = range_start
+        ai_buf_lang: str = ""
+        ai_buf_chars = 0
+        MAX_AI_BATCH_SEGS = 14
+        MAX_AI_BATCH_CHARS = 1800
 
         def _dispatch_segments(
             all_segs: list[DubSegment],
@@ -2472,11 +2829,13 @@ class DubPipeline(QObject):
             win_start_t: float,
             win_end_t: float,
             allow_startup_split: bool,
+            *,
+            chunk_limit: int = 5,
         ) -> None:
             nonlocal prev_src_tail
             if not all_segs:
                 return
-            chunk_size = 5
+            chunk_size = max(1, int(chunk_limit))
             idx = 0
             chunk_cursor = win_start_t
             if allow_startup_split and len(all_segs) >= 2:
@@ -2550,7 +2909,44 @@ class DubPipeline(QObject):
                 chunk_cursor = b_end
                 idx += chunk_size
 
-        def _flush_held_tail() -> None:
+        def _flush_ai_pending(*, advance_stage: bool = True) -> None:
+            nonlocal ai_buf_start, ai_buf_end, ai_buf_lang, ai_buf_chars, ai_stage
+            if not ai_pending:
+                ai_buf_start = None
+                ai_buf_chars = 0
+                return
+            segs_out = list(ai_pending)
+            b_start = ai_buf_start if ai_buf_start is not None else segs_out[0].src_start
+            b_end = max(ai_buf_end, segs_out[-1].src_end)
+            b_lang = ai_buf_lang or self._cfg.dub.source_language
+            ai_pending.clear()
+            ai_buf_start = None
+            ai_buf_chars = 0
+            _dispatch_segments(
+                segs_out,
+                b_lang,
+                b_start,
+                b_end,
+                allow_startup_split=False,
+                chunk_limit=MAX_AI_BATCH_SEGS,
+            )
+            if advance_stage:
+                ai_stage += 1
+
+        def _append_ai_pending(segs_in: list[DubSegment], lang_in: str, span_s: float, span_e: float) -> None:
+            nonlocal ai_buf_start, ai_buf_end, ai_buf_lang, ai_buf_chars
+            if not segs_in:
+                return
+            if ai_buf_start is None:
+                ai_buf_start = span_s
+                ai_buf_lang = lang_in
+            elif not ai_buf_lang:
+                ai_buf_lang = lang_in
+            ai_buf_end = max(ai_buf_end, span_e)
+            ai_pending.extend(segs_in)
+            ai_buf_chars += sum(len(s.src_text) for s in segs_in)
+
+        def _flush_held_tail(*, into_ai_buffer: bool = False) -> None:
             nonlocal held_tail
             if held_tail is None or self._is_stale(gen, token):
                 held_tail = None
@@ -2567,15 +2963,19 @@ class DubPipeline(QObject):
                 )
                 self._timeline.add_segments([seg])
                 self._asr_coverage.add_interval(ht_start, ht_sent.end)
+                self.coverage_changed.emit()
                 if is_forward_range:
                     self._timeline.mark_asr_window_done(ht_sent.end, is_last=False)
-                _dispatch_segments(
-                    [seg],
-                    ht_lang,
-                    ht_start,
-                    ht_sent.end,
-                    allow_startup_split=False,
-                )
+                if into_ai_buffer and self._cfg.translate.provider == "ai":
+                    _append_ai_pending([seg], ht_lang, ht_start, ht_sent.end)
+                else:
+                    _dispatch_segments(
+                        [seg],
+                        ht_lang,
+                        ht_start,
+                        ht_sent.end,
+                        allow_startup_split=False,
+                    )
             elif ht_sent.end > ht_start:
                 self._asr_coverage.add_interval(ht_start, ht_sent.end)
                 self._coverage.add_interval(ht_start, ht_sent.end)
@@ -2584,19 +2984,42 @@ class DubPipeline(QObject):
         try:
             while cursor < range_end - 0.1 and not self._is_stale(gen, token):
                 first_window = first_window_state[0]
+                is_ai_mode = self._cfg.translate.provider == "ai"
+                if not is_ai_mode and ai_pending:
+                    _flush_ai_pending(advance_stage=False)
+                ai_target_s = (
+                    compute_progressive_translation_span(
+                        ai_stage,
+                        first_window_s=float(self._cfg.dub.startup_window_seconds),
+                        max_span_s=160.0,
+                    )
+                    if is_ai_mode
+                    else None
+                )
                 if not self._wait_asr_lookahead_budget(
-                    cursor, zone_start, is_forward_range, first_window, gen, token
+                    cursor,
+                    zone_start,
+                    is_forward_range,
+                    first_window,
+                    gen,
+                    token,
+                    pending_budget_override_s=ai_target_s,
+                    on_before_wait=(lambda: _flush_ai_pending(advance_stage=False)) if ai_pending else None,
                 ):
                     return
 
-                win_len = (
-                    float(self._cfg.dub.startup_window_seconds)
-                    if first_window
-                    else min(22.0, float(self._cfg.dub.buffer_seconds))
-                )
+                if first_window:
+                    win_len = float(self._cfg.dub.startup_window_seconds)
+                elif is_ai_mode and ai_target_s is not None:
+                    acc_start = ai_buf_start if ai_buf_start is not None else cursor
+                    rem_target = max(16.0, ai_target_s - max(0.0, cursor - acc_start))
+                    win_len = min(40.0, rem_target)
+                else:
+                    win_len = min(22.0, float(self._cfg.dub.buffer_seconds))
                 end_t = min(cursor + win_len, range_end)
                 if self._coverage.is_covered(cursor, end_t) or self._asr_coverage.is_covered(cursor, end_t):
-                    _flush_held_tail()
+                    _flush_held_tail(into_ai_buffer=is_ai_mode)
+                    _flush_ai_pending(advance_stage=False)
                     if is_forward_range:
                         self._timeline.mark_asr_window_done(end_t, is_last=False)
                     if first_window and not self._startup_emitted:
@@ -2624,10 +3047,14 @@ class DubPipeline(QObject):
                 streamed_startup_sents: list[Sentence] = []
                 streamed_lock = threading.Lock()
                 pcm_audible = False
+                locked_window_failed = False
                 attempt_end = end_t
                 cached = self._cache.get_asr_window(asr_key)
                 if cached is not None:
-                    sents = [
+                    cached_det_lang = cached.get("detected_lang", effective_src)
+                    cached_det_prob = float(cached.get("detected_prob", 1.0))
+                    cached_base = (cached_det_lang or "").split("-")[0].strip().lower()
+                    cached_sents = [
                         Sentence(
                             text=s["text"],
                             start=float(s["start"]),
@@ -2637,12 +3064,18 @@ class DubPipeline(QObject):
                         )
                         for s in cached["sentences"]
                     ]
+                    if any(is_gibberish_text(s.text, expected_lang=cached_base) for s in cached_sents) or (
+                        cached_base in _NICHE_CONFUSABLE_LANGS and cached_det_prob < 0.55
+                    ):
+                        cached = None
+                if cached is not None:
+                    sents = cached_sents
                     next_start = float(cached["next_start"])
                     attempt_end = max(end_t, next_start)
                     # Evaluate termination against the active range horizon, never stale narrower cache bounds.
                     is_last = next_start >= range_end - 0.25
-                    det_lang = cached.get("detected_lang", effective_src)
-                    det_prob = float(cached.get("detected_prob", 1.0))
+                    det_lang = cached_det_lang
+                    det_prob = cached_det_prob
                 else:
                     if not ASREngine.instance().is_loaded:
                         self.stage_changed.emit("dub.stage.model")
@@ -2655,7 +3088,7 @@ class DubPipeline(QObject):
                     if self._is_stale(gen, token):
                         return
                     attempt_end = end_t
-                    max_extend_s = max(90.0, win_len * 3.0)
+                    max_extend_s = min(60.0, max(win_len + 20.0, win_len * 1.6))
                     extend_step_s = 15.0
                     extract_retries = 0
                     try:
@@ -2701,13 +3134,19 @@ class DubPipeline(QObject):
                             def _on_first_sentences_stream(first_sents: list[Sentence]) -> None:
                                 if self._is_stale(gen, token) or not first_sents:
                                     return
+                                clean_first = [
+                                    s for s in first_sents
+                                    if s.text.strip() and not is_gibberish_text(s.text)
+                                ]
+                                if not clean_first:
+                                    return
                                 with streamed_lock:
                                     if streamed_startup_sents:
                                         return
                                     take = (
-                                        first_sents[:2]
-                                        if (len(first_sents) >= 2 and first_sents[0].duration < 1.8)
-                                        else first_sents[:1]
+                                        clean_first[:2]
+                                        if (len(clean_first) >= 2 and clean_first[0].duration < 1.8)
+                                        else clean_first[:1]
                                     )
                                     streamed_startup_sents.extend(take)
                                     early_segs = [
@@ -2725,6 +3164,7 @@ class DubPipeline(QObject):
                                     return
                                 self._timeline.add_segments(early_segs)
                                 self._asr_coverage.add_interval(cursor, early_segs[-1].src_end)
+                                self.coverage_changed.emit()
                                 if is_forward_range:
                                     self._timeline.mark_asr_window_done(early_segs[-1].src_end, is_last=False)
                                 _dispatch_segments(
@@ -2825,15 +3265,20 @@ class DubPipeline(QObject):
                                 boundary_guard_s=1.6,
                             )
                             has_unterminated = any(not s.ends_with_terminator for s in raw_sents)
+                            det_base_chk = (det_lang or effective_src or "").split("-")[0].strip().lower()
+                            has_gibberish_raw = any(
+                                is_gibberish_text(s.text, expected_lang=det_base_chk) for s in raw_sents
+                            )
                             needs_full_stop = (
                                 not is_last
                                 and bool(raw_sents)
+                                and not has_gibberish_raw
                                 and has_unterminated
                                 and (not commit_sents or next_start <= cursor + 1.0)
                             )
                             can_extend = (
                                 attempt_end < range_end - 0.25
-                                and (attempt_end - cursor) < max_extend_s - 0.5
+                                and (attempt_end - cursor) < min(50.0, max_extend_s - 0.5)
                             )
                             if needs_full_stop and can_extend:
                                 new_end = min(range_end, attempt_end + extend_step_s, cursor + max_extend_s)
@@ -2857,8 +3302,29 @@ class DubPipeline(QObject):
                                     boundary_guard_s=1.6,
                                 )
 
-                            sents = commit_sents
-                            if sents or not pcm_audible:
+                            if (
+                                src_lang_cfg == "auto"
+                                and self._detected_src_lang
+                                and effective_src == self._detected_src_lang
+                                and not skipped_same
+                                and pcm_audible
+                                and (
+                                    not raw_sents
+                                    or all(
+                                        is_gibberish_text(s.text, expected_lang=det_base_chk)
+                                        for s in raw_sents
+                                    )
+                                )
+                            ):
+                                locked_window_failed = True
+
+                            sents = [
+                                s for s in commit_sents
+                                if not is_gibberish_text(s.text, expected_lang=det_base_chk)
+                            ]
+                            shaky_niche = det_base_chk in _NICHE_CONFUSABLE_LANGS and det_prob < 0.55
+                            has_gibberish_sents = len(sents) != len(commit_sents)
+                            if (sents or not pcm_audible) and not has_gibberish_sents and not shaky_niche:
                                 self._cache.put_asr_window(
                                     asr_key,
                                     {
@@ -2906,29 +3372,53 @@ class DubPipeline(QObject):
                             continue
                         raise
 
-                # Language detection tracking (§7.4)
-                if src_lang_cfg == "auto" and det_lang:
-                    self._lang_votes[det_lang] = self._lang_votes.get(det_lang, 0) + 1
-                    if first_window and det_prob >= 0.6:
-                        self._detected_src_lang = det_lang
+                # Language detection tracking (§7.4): weighted votes + niche-language guard + self-heal unlock
+                if locked_window_failed and src_lang_cfg == "auto" and self._detected_src_lang:
+                    bad_lang = self._detected_src_lang
+                    logger.info(
+                        "Audible window [%.1f..%.1fs] returned empty/gibberish under locked '%s'; unlocking auto-detect.",
+                        cursor,
+                        attempt_end,
+                        bad_lang,
+                    )
+                    self._detected_src_lang = None
+                    decayed = float(self._lang_votes.get(bad_lang, 0.0)) - 1.0
+                    if decayed > 0.05:
+                        self._lang_votes[bad_lang] = decayed
                     else:
-                        self._detected_src_lang = max(
-                            self._lang_votes.items(), key=lambda kv: kv[1]
-                        )[0]
+                        self._lang_votes.pop(bad_lang, None)
+                elif src_lang_cfg == "auto" and det_lang:
+                    det_base_raw = det_lang.split("-")[0].strip().lower()
+                    all_gib = bool(sents) and all(
+                        is_gibberish_text(s.text, expected_lang=det_base_raw) for s in sents
+                    )
+                    if det_prob >= 0.45 and not all_gib:
+                        self._lang_votes[det_lang] = float(self._lang_votes.get(det_lang, 0.0)) + float(det_prob)
+                    if self._lang_votes:
+                        best_lang, best_vote = max(self._lang_votes.items(), key=lambda kv: kv[1])
+                        best_base = best_lang.split("-")[0].strip().lower()
+                        if det_prob >= 0.75 and det_base_raw not in _NICHE_CONFUSABLE_LANGS and not all_gib:
+                            self._detected_src_lang = det_lang
+                        elif best_vote >= 1.25 and (
+                            best_base not in _NICHE_CONFUSABLE_LANGS
+                            or (best_lang == det_lang and det_prob >= 0.85)
+                        ):
+                            self._detected_src_lang = best_lang
 
-                    target_base = self._cfg.dub.target_language.split("-")[0].lower()
-                    det_base = self._detected_src_lang.split("-")[0].lower()
-                    if self._cfg.dub.skip_when_same_language and det_base == target_base:
-                        _flush_held_tail()
-                        lang_label = LANGUAGE_NAMES.get(det_base, self._detected_src_lang)
-                        self.same_language_detected.emit(lang_label)
-                        self._timeline.mark_asr_window_done(self._duration, True)
-                        if not self._startup_emitted:
-                            self._startup_emitted = True
-                            self.startup_ready.emit(gen)
-                        token.cancel()
-                        error_pool.mark_discovery_done()
-                        return
+                    if self._detected_src_lang:
+                        target_base = self._cfg.dub.target_language.split("-")[0].lower()
+                        det_base = self._detected_src_lang.split("-")[0].lower()
+                        if self._cfg.dub.skip_when_same_language and det_base == target_base:
+                            _flush_held_tail()
+                            lang_label = LANGUAGE_NAMES.get(det_base, self._detected_src_lang)
+                            self.same_language_detected.emit(lang_label)
+                            self._timeline.mark_asr_window_done(self._duration, True)
+                            if not self._startup_emitted:
+                                self._startup_emitted = True
+                                self.startup_ready.emit(gen)
+                            token.cancel()
+                            error_pool.mark_discovery_done()
+                            return
 
                 if self._is_stale(gen, token):
                     return
@@ -3031,16 +3521,42 @@ class DubPipeline(QObject):
                 else:
                     if new_segs:
                         self._asr_coverage.add_interval(dispatch_win_start, dispatch_end)
+                        self.coverage_changed.emit()
                         self._save_partial_sidecar_throttled()
                         if is_forward_range:
                             self._timeline.mark_asr_window_done(dispatch_end, is_last=False)
-                        _dispatch_segments(
-                            new_segs,
-                            eff_lang,
-                            dispatch_win_start,
-                            dispatch_end,
-                            allow_startup_split=allow_split,
-                        )
+                        if is_ai_mode:
+                            if first_window:
+                                _dispatch_segments(
+                                    new_segs,
+                                    eff_lang,
+                                    dispatch_win_start,
+                                    dispatch_end,
+                                    allow_startup_split=allow_split,
+                                    chunk_limit=MAX_AI_BATCH_SEGS,
+                                )
+                                ai_stage = max(ai_stage, 1)
+                            else:
+                                _append_ai_pending(new_segs, eff_lang, dispatch_win_start, dispatch_end)
+                                cur_start = ai_buf_start if ai_buf_start is not None else dispatch_win_start
+                                reached_target = (
+                                    (attempt_end - cur_start) >= ((ai_target_s or 40.0) - 0.25)
+                                    or (next_start - cur_start) >= ((ai_target_s or 40.0) - 2.0)
+                                )
+                                hit_budget = (
+                                    len(ai_pending) >= MAX_AI_BATCH_SEGS
+                                    or ai_buf_chars >= MAX_AI_BATCH_CHARS
+                                )
+                                if reached_target or hit_budget or is_last:
+                                    _flush_ai_pending(advance_stage=reached_target or not hit_budget)
+                        else:
+                            _dispatch_segments(
+                                new_segs,
+                                eff_lang,
+                                dispatch_win_start,
+                                dispatch_end,
+                                allow_startup_split=allow_split,
+                            )
                     elif already_streamed and next_start > already_streamed[-1].end:
                         self._asr_coverage.add_interval(already_streamed[-1].end, next_start)
                         if is_forward_range:
@@ -3048,11 +3564,21 @@ class DubPipeline(QObject):
                         self._coverage.add_interval(already_streamed[-1].end, next_start)
                         self.coverage_changed.emit()
 
+                if is_ai_mode and first_window and ai_stage == 0:
+                    ai_stage = 1
                 cursor = next_start
                 first_window_state[0] = False
                 if is_last:
                     break
-            _flush_held_tail()
+            _flush_held_tail(into_ai_buffer=(self._cfg.translate.provider == "ai"))
+            _flush_ai_pending(advance_stage=True)
+            if not self._is_stale(gen, token):
+                self.coverage_changed.emit()
+                self._save_dub_state(complete=False, throttle_s=0.0)
+                if trans_thread.is_alive():
+                    self.stage_changed.emit("dub.stage.translate")
+                elif tts_thread.is_alive():
+                    self.stage_changed.emit("dub.stage.tts")
         finally:
             _put_stop_safe(translate_q, _STOP)
             while trans_thread.is_alive() and not self._is_stale(gen, token):
@@ -3348,12 +3874,14 @@ class DubPipeline(QObject):
             tr.ai_base_url,
             tr.ai_model,
             tr.ai_api_key,
+            tr.ai_extra_body,
             tr.ai_system_prompt,
             tr.ai_fallback_enabled,
             tr.ai_fallback_provider,
             tr.ai_fallback_base_url,
             tr.ai_fallback_model,
             tr.ai_fallback_api_key,
+            tr.ai_fallback_extra_body,
             tr.ai_recovery_check_seconds,
         )
 
@@ -3374,12 +3902,14 @@ class DubPipeline(QObject):
                 ai_base_url=tr.ai_base_url,
                 ai_model=tr.ai_model,
                 ai_api_key=tr.ai_api_key,
+                ai_extra_body=tr.ai_extra_body,
                 ai_system_prompt=tr.ai_system_prompt,
                 ai_fallback_enabled=tr.ai_fallback_enabled,
                 ai_fallback_provider=tr.ai_fallback_provider,
                 ai_fallback_base_url=tr.ai_fallback_base_url,
                 ai_fallback_model=tr.ai_fallback_model,
                 ai_fallback_api_key=tr.ai_fallback_api_key,
+                ai_fallback_extra_body=tr.ai_fallback_extra_body,
                 ai_recovery_check_seconds=tr.ai_recovery_check_seconds,
             )
             # Preserve sliding context across live settings tweaks within the same range
@@ -3414,16 +3944,28 @@ class DubPipeline(QObject):
         translator = CachedTranslator(
             translator_impl, self._cache, retries=self._cfg.translate.retries
         )
+        max_batch = max(30, len(segs)) if isinstance(translator_impl, AITranslatorProvider) else None
         self.stage_changed.emit("dub.stage.translate")
         try:
             if prior_source_lines:
                 translated = translator.translate_batch(
-                    texts, src_lang, dst_lang, cancel_token=token, prior_source_lines=prior_source_lines
+                    texts,
+                    src_lang,
+                    dst_lang,
+                    cancel_token=token,
+                    prior_source_lines=prior_source_lines,
+                    max_batch_size=max_batch,
                 )
             else:
                 translated = translator.translate_batch(
-                    texts, src_lang, dst_lang, cancel_token=token
+                    texts,
+                    src_lang,
+                    dst_lang,
+                    cancel_token=token,
+                    max_batch_size=max_batch,
                 )
+            for s in segs:
+                s.untranslated_fallback = False
             if self._degraded:
                 self._degraded = False
                 self.network_degraded.emit(False, "")
@@ -3434,6 +3976,11 @@ class DubPipeline(QObject):
         except Exception as exc:
             if self._is_stale(gen, token):
                 return None
+            src_base = (src_lang or "").split("-")[0].strip().lower()
+            dst_base = (dst_lang or "").split("-")[0].strip().lower()
+            if not (src_base and src_base != "auto" and src_base == dst_base):
+                for s in segs:
+                    s.untranslated_fallback = True
             logger.warning(
                 "Translation failed (%s); falling back to source text to prevent speech drop",
                 exc,

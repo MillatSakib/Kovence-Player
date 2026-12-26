@@ -608,11 +608,13 @@ class StreamManager:
         ytdl = shutil.which("yt-dlp") or shutil.which("youtube-dl")
         if ytdl:
             try:
+                creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
                 proc = subprocess.run(
                     [ytdl, "--no-playlist", "-f", "bestaudio/best", "-g", url],
                     capture_output=True,
                     text=True,
                     timeout=min(20.0, timeout_s),
+                    creationflags=creationflags,
                 )
                 for line in proc.stdout.splitlines():
                     line = line.strip()

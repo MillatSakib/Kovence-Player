@@ -6,7 +6,7 @@ import hashlib
 import json
 import logging
 import re
-import requests
+import sys
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -30,6 +30,40 @@ _SOUND_TAG_ONLY_RE = re.compile(
     r"^[\s\[\(\{♪♫♬♩]*(?:music|applause|laughter|sigh|silence|noise|inaudible)[\s\]\)\}♪♫♬♩]*$",
     re.IGNORECASE,
 )
+_NON_BN_INDIC_TR_RE = re.compile(
+    r"[\u0A00-\u0A7F\u0A80-\u0AFF\u0B00-\u0B7F\u0B80-\u0BFF\u0C00-\u0C7F\u0C80-\u0CFF\u0D00-\u0D7F]+"
+)
+_CJK_HANGUL_TR_RE = re.compile(r"[\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF]+")
+_BN_CHAR_TR_RE = re.compile(r"[\u0980-\u09FF]")
+
+
+def _clean_or_reject_foreign_script_for_target(
+    src_text: str, dst_text: str, dst_lang: str
+) -> str | None:
+    """Guard Bengali targets against foreign-script LLM errors or stray script leaks.
+
+    Returns cleaned text, or None if the translation is unusable foreign-script garbage
+    and should fall back instead of poisoning cache/context.
+    """
+    txt = (dst_text or "").strip()
+    if not txt:
+        return ""
+    if _SOUND_TAG_ONLY_RE.match((src_text or "").strip()):
+        return txt
+    dst_base = (dst_lang or "").split("-")[0].strip().lower()
+    if dst_base != "bn":
+        return txt
+    if not _NON_BN_INDIC_TR_RE.search(txt) and not _CJK_HANGUL_TR_RE.search(txt):
+        return txt
+    if not _BN_CHAR_TR_RE.search(txt):
+        return None
+    cleaned = _NON_BN_INDIC_TR_RE.sub(" ", txt)
+    cleaned = _CJK_HANGUL_TR_RE.sub(" ", cleaned)
+    cleaned = re.sub(r"\s+([,?!।.])", r"\1", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not cleaned or not _BN_CHAR_TR_RE.search(cleaned):
+        return None
+    return cleaned
 
 
 def _sleep_or_cancel(seconds: float, cancel_token: CancellationToken | None) -> None:
@@ -37,6 +71,19 @@ def _sleep_or_cancel(seconds: float, cancel_token: CancellationToken | None) -> 
         cancel_token.sleep(seconds)
     elif seconds > 0.0:
         time.sleep(seconds)
+
+
+def _is_timeout_exc(exc: BaseException | None) -> bool:
+    if exc is None:
+        return False
+    if isinstance(exc, TimeoutError):
+        return True
+    req_mod = sys.modules.get("requests")
+    if req_mod is not None:
+        timeout_cls = getattr(getattr(req_mod, "exceptions", None), "Timeout", None)
+        if timeout_cls is not None and isinstance(exc, timeout_cls):
+            return True
+    return False
 
 
 def _close_response(resp: Any) -> None:
@@ -185,24 +232,120 @@ class GoogleTranslatorProvider(Translator):
         return out
 
 
+_MYMEMORY_LANG_MAP: dict[str, str] = {
+    "en": "en-GB",
+    "bn": "bn-IN",
+    "hi": "hi-IN",
+    "ar": "ar-SA",
+    "zh": "zh-CN",
+    "zh-cn": "zh-CN",
+    "zh-tw": "zh-TW",
+    "es": "es-ES",
+    "fr": "fr-FR",
+    "de": "de-DE",
+    "ja": "ja-JP",
+    "ko": "ko-KR",
+    "ru": "ru-RU",
+    "pt": "pt-PT",
+    "tr": "tr-TR",
+    "id": "id-ID",
+    "vi": "vi-VN",
+    "th": "th-TH",
+    "ur": "ur-PK",
+    "ta": "ta-IN",
+    "te": "te-IN",
+    "mr": "mr-IN",
+    "ne": "ne-NP",
+    "it": "it-IT",
+    "nl": "nl-NL",
+    "pl": "pl-PL",
+    "uk": "uk-UA",
+    "ms": "ms-MY",
+    "fa": "fa-IR",
+    "he": "he-IL",
+    "sv": "sv-SE",
+    "da": "da-DK",
+    "fi": "fi-FI",
+    "nb": "nb-NO",
+    "no": "nb-NO",
+    "el": "el-GR",
+    "cs": "cs-CZ",
+    "ro": "ro-RO",
+    "hu": "hu-HU",
+    "pa": "pa-IN",
+    "gu": "gu-IN",
+    "kn": "kn-IN",
+    "ml": "ml-IN",
+    "si": "si-LK",
+    "my": "my-MM",
+    "km": "km-KH",
+    "lo": "lo-LA",
+    "as": "as-IN",
+    "or": "or-IN",
+}
+
+
+def _normalize_lang_for_mymemory(code: str, *, default: str) -> str:
+    raw = (code or "").strip()
+    if not raw or raw.lower() == "auto":
+        return default
+    low = raw.lower()
+    if low in _MYMEMORY_LANG_MAP:
+        return _MYMEMORY_LANG_MAP[low]
+    if "-" in raw:
+        return raw
+    return _MYMEMORY_LANG_MAP.get(low.split("-")[0], raw)
+
+
+def _split_text_for_mymemory(text: str, max_chars: int = 450) -> list[str]:
+    clean = (text or "").strip()
+    if len(clean) <= max_chars:
+        return [clean]
+    parts: list[str] = []
+    rest = clean
+    while len(rest) > max_chars:
+        cut = max(
+            rest.rfind(sep, 0, max_chars + 1)
+            for sep in (". ", "! ", "? ", "; ", ", ", " ")
+        )
+        if cut < max_chars // 3:
+            cut = max_chars
+        else:
+            cut += 1
+        chunk = rest[:cut].strip()
+        if chunk:
+            parts.append(chunk)
+        rest = rest[cut:].strip()
+    if rest:
+        parts.append(rest)
+    return parts or [clean]
+
+
 class MyMemoryTranslatorProvider(Translator):
     name = "mymemory"
 
     def translate(self, texts: list[str], src: str, dst: str) -> list[str]:
         from deep_translator import MyMemoryTranslator
 
-        s_code = "en" if (not src or src == "auto") else src
-        mm = MyMemoryTranslator(source=s_code, target=dst)
+        s_code = _normalize_lang_for_mymemory(src, default="en-GB")
+        d_code = _normalize_lang_for_mymemory(dst, default="bn-IN")
+        mm = MyMemoryTranslator(source=s_code, target=d_code)
         out: list[str] = []
         for t in texts:
-            res = mm.translate(t)
-            if not res:
-                out.append(t)
-                continue
-            upper = str(res).upper()
-            if "MYMEMORY WARNING" in upper or "QUERY LENGTH LIMIT" in upper or "INVALID TARGET LANGUAGE" in upper:
-                raise RuntimeError(f"MyMemory quota/limit error: {str(res)[:120]}")
-            out.append(str(res))
+            pieces = _split_text_for_mymemory(t)
+            piece_out: list[str] = []
+            for p in pieces:
+                if not p:
+                    continue
+                res = mm.translate(p)
+                if not res:
+                    piece_out.append(p)
+                    continue
+                upper = str(res).upper()
+                if "MYMEMORY WARNING" in upper or "QUERY LENGTH LIMIT" in upper or "INVALID TARGET LANGUAGE" in upper:
+                    raise RuntimeError(f"MyMemory quota/limit error: {str(res)[:120]}")
+                piece_out.append(str(res).strip())
+            out.append(" ".join(piece_out).strip() if piece_out else t)
         return out
 
 
@@ -235,12 +378,67 @@ class LibreTranslateProvider(Translator):
         return out
 
 
+def parse_ai_extra_body(
+    raw: str | dict[str, Any] | None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Parse optional custom JSON request-body overrides (e.g. thinking-off params).
+
+    Returns `(parsed_dict, error_message)`:
+    - Empty/blank input -> `(None, None)` (use built-in automatic defaults).
+    - Valid JSON object (or brace-less `"key": value` snippet) -> `(dict, None)`.
+    - Invalid JSON or non-object -> `(None, error_message)`.
+    """
+    if raw is None:
+        return None, None
+    if isinstance(raw, dict):
+        return dict(raw), None
+    text = str(raw).strip()
+    if not text:
+        return None, None
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        if not text.startswith("{"):
+            wrapped = "{" + text.rstrip().rstrip(",") + "}"
+            try:
+                parsed = json.loads(wrapped)
+            except json.JSONDecodeError:
+                return None, f"Invalid JSON ({exc.msg} at pos {exc.pos})"
+        else:
+            return None, f"Invalid JSON ({exc.msg} at pos {exc.pos})"
+    if not isinstance(parsed, dict):
+        return None, 'Custom request params must be a JSON object, e.g. {"enable_thinking": false}'
+    return parsed, None
+
+
+def _merge_extra_body(payload: dict[str, Any], extra: dict[str, Any]) -> None:
+    """Deep-merge user-configured JSON params into an API request payload safely."""
+    for key, val in extra.items():
+        if key == "messages":
+            continue
+        if isinstance(val, dict) and isinstance(payload.get(key), dict):
+            merged = dict(payload[key])
+            _merge_extra_body(merged, val)
+            payload[key] = merged
+        else:
+            payload[key] = val
+
+
 @dataclass(frozen=True)
 class _AIEndpoint:
     ai_provider: str
     base_url: str
     model: str
     api_key: str
+    extra_body: str = ""
+
+    @property
+    def extra_body_dict(self) -> dict[str, Any] | None:
+        parsed, err = parse_ai_extra_body(self.extra_body)
+        if err:
+            logger.warning("Ignoring invalid custom AI extra_body JSON for %s: %s", self.model, err)
+            return None
+        return parsed
 
     @property
     def is_local(self) -> bool:
@@ -293,12 +491,15 @@ class AITranslatorProvider(Translator):
         fallback_api_key: str = "",
         recovery_check_s: int = 45,
         min_request_gap_s: float = DEFAULT_REQUEST_GAP_S,
+        extra_body: str = "",
+        fallback_extra_body: str = "",
     ) -> None:
         self._primary = _AIEndpoint(
             ai_provider=ai_provider,
             base_url=base_url.strip().rstrip("/"),
             model=model.strip(),
             api_key=api_key.strip(),
+            extra_body=(extra_body or "").strip(),
         )
         # Preserve legacy attribute aliases for compatibility
         self._ai_provider = self._primary.ai_provider
@@ -311,6 +512,7 @@ class AITranslatorProvider(Translator):
             base_url=(fallback_base_url or "").strip().rstrip("/"),
             model=(fallback_model or "").strip(),
             api_key=(fallback_api_key or "").strip(),
+            extra_body=(fallback_extra_body or "").strip(),
         )
         self._fallback_ai: _AIEndpoint | None = (
             fb_ep if (fallback_enabled and fb_ep.has_credentials) else None
@@ -441,7 +643,7 @@ class AITranslatorProvider(Translator):
                 return (
                     f"Adapt these {len(texts)} spoken educational lines from {src_name} into clear, well-organized, natural {dst_name} in order. "
                     f"{flow_hint}\n"
-                    f"Return ONLY JSON {{\"translations\": [...]}} with {len(texts)} strings:\n\n{numbered}"
+                    f"Return ONLY JSON {{\"translations\": [...]}} with EXACTLY {len(texts)} strings matching lines 1..{len(texts)} 1-for-1 (never merge or skip any numbered line):\n\n{numbered}"
                 )
             src_ctx = "\n".join(f"- {s}" for s in prior_src[-4:])
             return (
@@ -450,7 +652,7 @@ class AITranslatorProvider(Translator):
                 f"{src_ctx}\n\n"
                 f"Now adapt ONLY these {len(texts)} new lines from {src_name} into clear, well-organized, natural {dst_name} in order "
                 f"as a seamless continuation. {flow_hint}\n"
-                f"Return ONLY JSON {{\"translations\": [...]}} with {len(texts)} strings:\n\n{numbered}"
+                f"Return ONLY JSON {{\"translations\": [...]}} with EXACTLY {len(texts)} strings matching lines 1..{len(texts)} 1-for-1 (never merge or skip any numbered line):\n\n{numbered}"
             )
 
         if len(prev_responses) == 1:
@@ -474,7 +676,7 @@ class AITranslatorProvider(Translator):
             f"{ctx_block}"
             f"Now adapt ONLY these {len(texts)} new lines from {src_name} into clear, well-organized, natural {dst_name} in order "
             f"as a seamless continuation of the explanation above. {flow_hint}\n"
-            f"Return ONLY JSON {{\"translations\": [...]}} with {len(texts)} strings:\n\n{numbered}"
+            f"Return ONLY JSON {{\"translations\": [...]}} with EXACTLY {len(texts)} strings matching lines 1..{len(texts)} 1-for-1 (never merge or skip any numbered line):\n\n{numbered}"
         )
 
     @staticmethod
@@ -497,6 +699,17 @@ class AITranslatorProvider(Translator):
                 continue
         return found
 
+    @staticmethod
+    def _coerce_json_item_list(raw_list: list[Any]) -> list[str]:
+        out: list[str] = []
+        for x in raw_list:
+            if isinstance(x, dict):
+                val = x.get("text") or x.get("translation") or x.get("dst") or x.get("value") or ""
+                out.append(str(val).strip())
+            else:
+                out.append(str(x).strip())
+        return out
+
     def _parse_json_translations(self, content: str, expected_count: int) -> list[str]:
         txt = content.strip()
         # Strip markdown code fences if present
@@ -504,28 +717,23 @@ class AITranslatorProvider(Translator):
             txt = re.sub(r"^```(?:json)?\s*", "", txt)
             txt = re.sub(r"\s*```$", "", txt)
 
-        items: list[str] | None = None
         for data in self._iter_json_values(txt):
             candidate: list[str] | None = None
             if isinstance(data, dict) and isinstance(data.get("translations"), list):
-                candidate = [str(x).strip() for x in data["translations"]]
+                candidate = self._coerce_json_item_list(data["translations"])
+            elif isinstance(data, dict) and isinstance(data.get("items"), list):
+                candidate = self._coerce_json_item_list(data["items"])
             elif isinstance(data, list):
-                candidate = [str(x).strip() for x in data]
+                candidate = self._coerce_json_item_list(data)
 
             if candidate is None:
                 continue
             if len(candidate) == expected_count:
                 return candidate
-            if 0 < len(candidate) < expected_count and items is None:
-                items = candidate  # partial — save and try other candidates first
-
-        if items is not None:
-            # Partial response: use what we got, leave the rest empty (caller will fallback per-item)
-            logger.warning(
-                "AI returned %d/%d translations — using partial result.", len(items), expected_count
-            )
-            # Pad with empty strings so caller can detect missing entries
-            return items + [""] * (expected_count - len(items))
+            if expected_count == 1 and len(candidate) > 1:
+                joined = " ".join(x for x in candidate if x).strip()
+                if joined:
+                    return [joined]
 
         raise ValueError(f"AI response did not contain {expected_count} translations: {txt[:200]}")
 
@@ -566,6 +774,7 @@ class AITranslatorProvider(Translator):
         *,
         endpoint: _AIEndpoint | None = None,
         timeout_override: int | None = None,
+        allow_timeout_retry: bool = True,
     ) -> str:
         ep = endpoint or self._primary
         req_timeout = timeout_override or max(self._timeout_s, 35)
@@ -576,24 +785,28 @@ class AITranslatorProvider(Translator):
             "anthropic-version": "2023-06-01",
             "content-type": "application/json",
         }
-        payload = {
+        payload: dict[str, Any] = {
             "model": ep.model,
             "max_tokens": self.MAX_OUTPUT_TOKENS,
             "system": sys_prompt,
             "messages": [{"role": "user", "content": user_prompt}],
             "temperature": 0.4,
         }
+        custom_extra = ep.extra_body_dict
+        if custom_extra:
+            _merge_extra_body(payload, custom_extra)
         for attempt in range(3):
             if cancel_token is not None:
                 cancel_token.raise_if_cancelled()
             self._reserve_ai_request_slot(cancel_token)
             try:
                 resp = self._session.post(url, headers=headers, json=payload, timeout=req_timeout)
-            except requests.exceptions.Timeout:
-                if attempt == 0:
-                    logger.warning("Anthropic API request timed out (%ss); retrying once...", req_timeout)
-                    _sleep_or_cancel(1.0, cancel_token)
-                    continue
+            except Exception as exc:
+                if _is_timeout_exc(exc):
+                    if attempt == 0 and allow_timeout_retry:
+                        logger.warning("Anthropic API request timed out (%ss); retrying once...", req_timeout)
+                        _sleep_or_cancel(1.0, cancel_token)
+                        continue
                 raise
             if resp.status_code == 429 or (resp.status_code in (500, 502, 503, 504) and attempt == 0):
                 wait_s = 2.0 * (attempt + 1)
@@ -614,6 +827,7 @@ class AITranslatorProvider(Translator):
         *,
         endpoint: _AIEndpoint | None = None,
         timeout_override: int | None = None,
+        allow_timeout_retry: bool = True,
     ) -> str:
         ep = endpoint or self._primary
         req_timeout = timeout_override or max(self._timeout_s, 35)
@@ -644,6 +858,9 @@ class AITranslatorProvider(Translator):
                     "temperature": 0.4,
                 },
             }
+            custom_extra = ep.extra_body_dict
+            if custom_extra:
+                _merge_extra_body(native_payload, custom_extra)
             for attempt in range(3):
                 if cancel_token is not None:
                     cancel_token.raise_if_cancelled()
@@ -673,14 +890,27 @@ class AITranslatorProvider(Translator):
             "messages": messages,
             "temperature": 0.4,
         }
-        lower_base = base.lower()
-        with self._state_lock:
-            disable_reasoning = (
-                ("tokenharbor.ai" in lower_base or "openrouter.ai" in lower_base)
-                and url not in self._reasoning_rejected_urls
-            )
-        if disable_reasoning:
-            payload["reasoning"] = {"enabled": False}
+        custom_extra = ep.extra_body_dict
+        auto_injected_reasoning = False
+        if custom_extra is not None:
+            # Explicit custom JSON (including `{}`) takes full precedence over automatic reasoning hints.
+            if custom_extra:
+                _merge_extra_body(payload, custom_extra)
+        else:
+            lower_base = base.lower()
+            lower_model = ep.model.strip().lower()
+            with self._state_lock:
+                disable_reasoning = (
+                    (
+                        "tokenharbor.ai" in lower_base
+                        or "openrouter.ai" in lower_base
+                        or lower_model.endswith(":free")
+                    )
+                    and url not in self._reasoning_rejected_urls
+                )
+            if disable_reasoning:
+                payload["reasoning"] = {"enabled": False}
+                auto_injected_reasoning = True
 
         for attempt in range(3):
             if cancel_token is not None:
@@ -688,14 +918,16 @@ class AITranslatorProvider(Translator):
             self._reserve_ai_request_slot(cancel_token)
             try:
                 resp = self._session.post(url, headers=headers, json=payload, timeout=req_timeout)
-            except requests.exceptions.Timeout:
-                if attempt == 0:
-                    logger.warning("AI API request timed out (%ss); retrying once...", req_timeout)
-                    _sleep_or_cancel(1.0, cancel_token)
-                    continue
+            except Exception as exc:
+                if _is_timeout_exc(exc):
+                    if attempt == 0 and allow_timeout_retry:
+                        logger.warning("AI API request timed out (%ss); retrying once...", req_timeout)
+                        _sleep_or_cancel(1.0, cancel_token)
+                        continue
                 raise
-            if resp.status_code == 400 and "reasoning" in payload:
+            if resp.status_code == 400 and auto_injected_reasoning and "reasoning" in payload:
                 payload.pop("reasoning", None)
+                auto_injected_reasoning = False
                 with self._state_lock:
                     self._reasoning_rejected_urls.add(url)
                 continue
@@ -739,6 +971,7 @@ class AITranslatorProvider(Translator):
         cancel_token: CancellationToken | None,
         *,
         timeout_override: int | None = None,
+        allow_timeout_retry: bool = True,
     ) -> tuple[list[str] | None, Exception | None, bool]:
         """Attempt one AI endpoint, returning (translations, error, should_cooldown).
 
@@ -753,7 +986,7 @@ class AITranslatorProvider(Translator):
                 cancel_token.raise_if_cancelled()
             try:
                 if ep.ai_provider == "anthropic":
-                    if ep is self._primary and timeout_override is None:
+                    if ep is self._primary and timeout_override is None and allow_timeout_retry:
                         raw = self._call_anthropic(sys_prompt, user_prompt, cancel_token=cancel_token)
                     else:
                         raw = self._call_anthropic(
@@ -762,9 +995,10 @@ class AITranslatorProvider(Translator):
                             cancel_token=cancel_token,
                             endpoint=ep,
                             timeout_override=timeout_override,
+                            allow_timeout_retry=allow_timeout_retry,
                         )
                 else:
-                    if ep is self._primary and timeout_override is None:
+                    if ep is self._primary and timeout_override is None and allow_timeout_retry:
                         raw = self._call_openai_compat(sys_prompt, user_prompt, cancel_token=cancel_token)
                     else:
                         raw = self._call_openai_compat(
@@ -773,6 +1007,7 @@ class AITranslatorProvider(Translator):
                             cancel_token=cancel_token,
                             endpoint=ep,
                             timeout_override=timeout_override,
+                            allow_timeout_retry=allow_timeout_retry,
                         )
                 return self._parse_json_translations(raw, expected_count), None, False
             except CancelledError:
@@ -780,6 +1015,9 @@ class AITranslatorProvider(Translator):
             except ValueError as exc:
                 last_exc = exc
                 should_cooldown = False
+                if "budget on reasoning" in str(exc).lower():
+                    logger.debug("AI (%s) exhausted reasoning max_tokens; skipping retry.", ep.model)
+                    break
                 if ai_try == 0:
                     logger.debug("AI (%s) JSON format slip (%s); retrying once.", ep.model, exc)
                     continue
@@ -788,6 +1026,23 @@ class AITranslatorProvider(Translator):
                 should_cooldown = True
                 break
         return None, last_exc, should_cooldown
+
+    def _sanitize_ai_batch_results(
+        self, results: list[str], texts: list[str], dst: str
+    ) -> tuple[list[str], int]:
+        cleaned_out: list[str] = []
+        rejected = 0
+        for orig, res in zip(texts, results):
+            if not res:
+                cleaned_out.append("")
+                continue
+            sanitized = _clean_or_reject_foreign_script_for_target(orig, res, dst)
+            if sanitized is None:
+                cleaned_out.append("")
+                rejected += 1
+            else:
+                cleaned_out.append(sanitized)
+        return cleaned_out, rejected
 
     def _fill_missing_items(
         self,
@@ -808,7 +1063,8 @@ class AITranslatorProvider(Translator):
                 [texts[i] for i in missing], src, dst, cancel_token=cancel_token
             )
             for idx, tr in zip(missing, fb):
-                results[idx] = tr
+                sanitized = _clean_or_reject_foreign_script_for_target(texts[idx], tr, dst)
+                results[idx] = sanitized if sanitized else texts[idx]
         except CancelledError:
             raise
         except Exception as fb_exc:
@@ -855,37 +1111,78 @@ class AITranslatorProvider(Translator):
                     claimed_probe = True
 
         # 1. Try Primary AI when credentials exist and primary is not in cooldown
+        base_timeout = max(self._timeout_s, 35)
+        batch_timeout = (
+            base_timeout
+            if len(texts) <= 6
+            else min(75, base_timeout + (len(texts) - 6) * 3)
+        )
+        primary_format_failed = False
+        primary_timeout_split = False
         if primary_ready:
             try:
-                probe_timeout = min(self._timeout_s, 10) if is_probe else None
+                req_timeout = max(self._timeout_s, 30) if is_probe else batch_timeout
+                allow_retry = (not is_probe) and (len(texts) <= 6)
                 results, last_primary_exc, primary_cooldown = self._try_endpoint(
                     self._primary,
                     sys_prompt,
                     user_prompt,
                     len(texts),
                     cancel_token,
-                    timeout_override=probe_timeout,
+                    timeout_override=req_timeout,
+                    allow_timeout_retry=allow_retry,
                 )
             finally:
                 if claimed_probe:
                     with self._state_lock:
                         self._primary_probe_in_flight = False
             if results is not None:
-                with self._state_lock:
-                    was_recovering = self._primary_failures > 0
-                    self._primary_failures = 0
-                    self._cooldown_until = 0.0
-                if was_recovering:
-                    logger.info(
-                        "Primary AI (%s) recovered — switched back from fallback.",
+                results, rejected_cnt = self._sanitize_ai_batch_results(results, texts, dst)
+                speech_slots = sum(
+                    1 for t in texts if t.strip() and not _SOUND_TAG_ONLY_RE.match(t.strip())
+                )
+                if rejected_cnt > 0 and rejected_cnt >= max(1, speech_slots):
+                    primary_format_failed = True
+                    logger.warning(
+                        "Primary AI (%s) returned foreign-script/unusable output for all %d slots; falling back.",
                         self._primary.model,
+                        rejected_cnt,
                     )
-                self._set_active_cache_id(self._primary.cache_id(is_fallback=False))
-                self._fill_missing_items(results, texts, src, dst, cancel_token)
-                self.push_context(results)
-                return results
+                else:
+                    if rejected_cnt > 0:
+                        logger.warning(
+                            "Primary AI (%s) returned foreign-script output for %d/%d slots; filling via fallback.",
+                            self._primary.model,
+                            rejected_cnt,
+                            speech_slots,
+                        )
+                    with self._state_lock:
+                        was_recovering = self._primary_failures > 0
+                        self._primary_failures = 0
+                        self._cooldown_until = 0.0
+                    if was_recovering:
+                        logger.info(
+                            "Primary AI (%s) recovered — switched back from fallback.",
+                            self._primary.model,
+                        )
+                    self._set_active_cache_id(self._primary.cache_id(is_fallback=False))
+                    self._fill_missing_items(results, texts, src, dst, cancel_token)
+                    self.push_context(results)
+                    return results
 
-            if primary_cooldown:
+            if (
+                primary_cooldown
+                and not is_probe
+                and len(texts) > 6
+                and _is_timeout_exc(last_primary_exc)
+            ):
+                primary_timeout_split = True
+                logger.warning(
+                    "Primary AI (%s) timed out on %d-item batch; splitting batch instead of cooling down.",
+                    self._primary.model,
+                    len(texts),
+                )
+            elif primary_cooldown:
                 fail_now = time.monotonic()
                 log_cooldown: float | None = None
                 with self._state_lock:
@@ -907,14 +1204,30 @@ class AITranslatorProvider(Translator):
                         last_primary_exc,
                         log_cooldown,
                     )
-            else:
+            elif not primary_format_failed:
+                primary_format_failed = True
                 logger.warning(
                     "Primary AI (%s) format issue (%s); falling back for this batch.",
                     self._primary.model,
                     last_primary_exc,
                 )
 
+        # If a large consolidated batch hit a JSON count/format slip or read timeout while primary
+        # is healthy, bisect once into smaller halves before cooling down or falling back.
+        if (primary_format_failed and len(texts) > 6) or primary_timeout_split:
+            mid = len(texts) // 2
+            left = self._translate_single_batch(
+                texts[:mid], src, dst, cancel_token=cancel_token, prior_source_lines=prior_source_lines
+            )
+            sub_prior = ((prior_source_lines or []) + texts[:mid])[-4:]
+            right = self._translate_single_batch(
+                texts[mid:], src, dst, cancel_token=cancel_token, prior_source_lines=sub_prior
+            )
+            return left + right
+
         # 2. Try Optional Fallback AI Model (same prompt + sliding context window)
+        fallback_format_failed = False
+        fallback_timeout_split = False
         with self._state_lock:
             fallback_ready = (
                 self._fallback_ai is not None and time.monotonic() >= self._fallback_cooldown_until
@@ -926,26 +1239,68 @@ class AITranslatorProvider(Translator):
                 user_prompt,
                 len(texts),
                 cancel_token,
+                timeout_override=batch_timeout,
+                allow_timeout_retry=(len(texts) <= 6),
             )
             if fb_results is not None:
-                with self._state_lock:
-                    self._fallback_failures = 0
-                    self._fallback_cooldown_until = 0.0
-                self._set_active_cache_id(self._fallback_ai.cache_id(is_fallback=True))
-                self._fill_missing_items(fb_results, texts, src, dst, cancel_token)
-                self.push_context(fb_results)
-                return fb_results
+                fb_results, fb_rejected = self._sanitize_ai_batch_results(fb_results, texts, dst)
+                fb_speech_slots = sum(
+                    1 for t in texts if t.strip() and not _SOUND_TAG_ONLY_RE.match(t.strip())
+                )
+                if fb_rejected > 0 and fb_rejected >= max(1, fb_speech_slots):
+                    fallback_format_failed = True
+                    logger.warning(
+                        "Fallback AI (%s) returned foreign-script/unusable output for all %d slots; falling back to Google Translate.",
+                        self._fallback_ai.model,
+                        fb_rejected,
+                    )
+                else:
+                    if fb_rejected > 0:
+                        logger.warning(
+                            "Fallback AI (%s) returned foreign-script output for %d/%d slots; filling via Google fallback.",
+                            self._fallback_ai.model,
+                            fb_rejected,
+                            fb_speech_slots,
+                        )
+                    with self._state_lock:
+                        self._fallback_failures = 0
+                        self._fallback_cooldown_until = 0.0
+                    self._set_active_cache_id(self._fallback_ai.cache_id(is_fallback=True))
+                    self._fill_missing_items(fb_results, texts, src, dst, cancel_token)
+                    self.push_context(fb_results)
+                    return fb_results
 
-            if fb_cooldown:
+            if (
+                fb_cooldown
+                and len(texts) > 6
+                and _is_timeout_exc(fb_err)
+            ):
+                fallback_timeout_split = True
+            elif fb_cooldown:
                 with self._state_lock:
                     self._fallback_failures += 1
                     if self._fallback_failures >= 2:
                         self._fallback_cooldown_until = time.monotonic() + 45.0
-            logger.warning(
-                "Fallback AI (%s) failed (%s); falling back to Google Translate.",
-                self._fallback_ai.model,
-                fb_err,
+            elif not fallback_format_failed:
+                fallback_format_failed = True
+            if not (fallback_format_failed and fb_err is None):
+                logger.warning(
+                    "Fallback AI (%s) failed (%s); %s.",
+                    self._fallback_ai.model,
+                    fb_err,
+                    "splitting batch" if fallback_timeout_split else "falling back to Google Translate",
+                )
+
+        if (fallback_format_failed and len(texts) > 6) or fallback_timeout_split:
+            mid = len(texts) // 2
+            left = self._translate_single_batch(
+                texts[:mid], src, dst, cancel_token=cancel_token, prior_source_lines=prior_source_lines
             )
+            sub_prior = ((prior_source_lines or []) + texts[:mid])[-4:]
+            right = self._translate_single_batch(
+                texts[mid:], src, dst, cancel_token=cancel_token, prior_source_lines=sub_prior
+            )
+            return left + right
 
         # 3. Final automatic fallback to Google Translate
         fb_results = self._invoke_fallback(texts, src, dst, cancel_token=cancel_token)
@@ -960,6 +1315,7 @@ class AITranslatorProvider(Translator):
         dst: str,
         cancel_token: CancellationToken | None = None,
         prior_source_lines: list[str] | None = None,
+        max_batch_size: int | None = None,
     ) -> list[str]:
         if not texts:
             return []
@@ -971,11 +1327,16 @@ class AITranslatorProvider(Translator):
             self._set_active_cache_id("google")
             return self._invoke_fallback(texts, src, dst, cancel_token=cancel_token)
 
-        # Batch in chunks of CHUNK_SIZE full sentences so each request updates the sliding window
-        if len(texts) > self.CHUNK_SIZE:
+        chunk_limit = (
+            max(1, int(max_batch_size))
+            if max_batch_size is not None
+            else self.CHUNK_SIZE
+        )
+        # Batch in chunks so each request updates the sliding window without exceeding output token budget
+        if len(texts) > chunk_limit:
             all_results: list[str] = []
-            for i in range(0, len(texts), self.CHUNK_SIZE):
-                chunk = texts[i : i + self.CHUNK_SIZE]
+            for i in range(0, len(texts), chunk_limit):
+                chunk = texts[i : i + chunk_limit]
                 sub_prior = texts[max(0, i - 4) : i] if i > 0 else prior_source_lines
                 all_results.extend(
                     self._translate_single_batch(
@@ -1005,6 +1366,8 @@ def build_translator(
     ai_fallback_model: str = "",
     ai_fallback_api_key: str = "",
     ai_recovery_check_seconds: int = 45,
+    ai_extra_body: str = "",
+    ai_fallback_extra_body: str = "",
 ) -> Translator:
     if provider == "ai":
         return AITranslatorProvider(
@@ -1020,6 +1383,8 @@ def build_translator(
             fallback_model=ai_fallback_model,
             fallback_api_key=ai_fallback_api_key,
             recovery_check_s=ai_recovery_check_seconds,
+            extra_body=ai_extra_body,
+            fallback_extra_body=ai_fallback_extra_body,
         )
     if provider == "mymemory":
         return MyMemoryTranslatorProvider()
@@ -1059,6 +1424,7 @@ class CachedTranslator:
         dst: str,
         cancel_token: CancellationToken | None = None,
         prior_source_lines: list[str] | None = None,
+        max_batch_size: int | None = None,
     ) -> list[str]:
         if not texts:
             return []
@@ -1068,7 +1434,11 @@ class CachedTranslator:
             return list(texts)
 
         if hasattr(self._provider, "cache_provider_key") and hasattr(self._provider, "push_context"):
-            chunk_size = max(1, int(getattr(self._provider, "CHUNK_SIZE", 5)))
+            chunk_size = (
+                max(1, int(max_batch_size))
+                if max_batch_size is not None
+                else max(1, int(getattr(self._provider, "CHUNK_SIZE", 5)))
+            )
             out: list[str] = []
             for i in range(0, len(texts), chunk_size):
                 if cancel_token is not None:
@@ -1132,8 +1502,10 @@ class CachedTranslator:
                     if cached is not None:
                         hit_alt = True
                 if cached is not None:
-                    results[i] = cached
-                    continue
+                    sanitized_cached = _clean_or_reject_foreign_script_for_target(txt, cached, dst)
+                    if sanitized_cached:
+                        results[i] = sanitized_cached
+                        continue
             missing_indices.append(i)
             missing_texts.append(txt)
 
@@ -1153,9 +1525,14 @@ class CachedTranslator:
             else:
                 write_provider = active_id
             for idx, orig, tr_txt in zip(missing_indices, missing_texts, translated):
-                results[idx] = tr_txt
-                if self._cache is not None and tr_txt:
-                    self._cache.put_translation(orig, src, dst, write_provider, tr_txt)
+                sanitized_tr = (
+                    _clean_or_reject_foreign_script_for_target(orig, tr_txt, dst)
+                    if tr_txt
+                    else ""
+                )
+                results[idx] = sanitized_tr if sanitized_tr is not None else orig
+                if self._cache is not None and sanitized_tr:
+                    self._cache.put_translation(orig, src, dst, write_provider, sanitized_tr)
         elif hasattr(self._provider, "push_context"):
             if hasattr(self._provider, "_set_active_cache_id"):
                 cid = (
@@ -1185,17 +1562,16 @@ class CachedTranslator:
     ) -> list[str]:
         fn = self._provider.translate
         if (
-            prior_source_lines
-            and isinstance(self._provider, AITranslatorProvider)
+            isinstance(self._provider, AITranslatorProvider)
             and not hasattr(fn, "assert_called")
         ):
-            return fn(  # type: ignore[call-arg]
-                texts,
-                src,
-                dst,
-                cancel_token=cancel_token,
-                prior_source_lines=prior_source_lines,
-            )
+            kw: dict[str, Any] = {
+                "cancel_token": cancel_token,
+                "max_batch_size": max(1, len(texts)),
+            }
+            if prior_source_lines:
+                kw["prior_source_lines"] = prior_source_lines
+            return fn(texts, src, dst, **kw)  # type: ignore[call-arg]
         if (
             cancel_token is not None
             and getattr(self._provider, "_supports_cancel", False)

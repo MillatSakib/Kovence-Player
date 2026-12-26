@@ -8,11 +8,12 @@ import shutil
 import subprocess
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np
 
 from ..utils.cancel import CancellationToken
-from .stream import StreamManager
 
 logger = logging.getLogger(__name__)
 
@@ -37,8 +38,11 @@ def compute_file_fingerprint(file_path: str) -> str:
     Compute `sha1(size + mtime + first 1 MB + last 1 MB)` for local files,
     or stream id for network streams.
     """
-    if StreamManager.is_stream_url(file_path):
-        return StreamManager.get_stream_id(file_path)
+    if file_path and "://" in file_path:
+        from .stream import StreamManager
+
+        if StreamManager.is_stream_url(file_path):
+            return StreamManager.get_stream_id(file_path)
 
     p = Path(file_path)
     try:
@@ -76,6 +80,8 @@ def extract_audio_slice(
     if cancel_token is not None:
         cancel_token.raise_if_cancelled()
 
+    import numpy as np
+
     ffmpeg = find_ffmpeg()
     if not ffmpeg:
         raise RuntimeError("ffmpeg binary not found (install imageio-ffmpeg or system ffmpeg)")
@@ -85,7 +91,14 @@ def extract_audio_slice(
     track_idx = max(0, int(audio_track_index))
 
     orig_file_path = file_path
-    is_stream = StreamManager.is_stream_url(orig_file_path)
+    stream_mgr = None
+    is_stream = False
+    if orig_file_path and "://" in orig_file_path:
+        from .stream import StreamManager
+
+        if StreamManager.is_stream_url(orig_file_path):
+            stream_mgr = StreamManager
+            is_stream = True
     max_wait_s = max(45.0, duration_s * 3.0)
 
     creationflags = 0
@@ -94,7 +107,7 @@ def extract_audio_slice(
 
     max_tries = 2 if is_stream else 1
     for attempt in range(max_tries):
-        resolved_path = StreamManager.resolve_audio_source(orig_file_path) if is_stream else orig_file_path
+        resolved_path = stream_mgr.resolve_audio_source(orig_file_path) if (is_stream and stream_mgr is not None) else orig_file_path
         eff_track = 0 if is_stream else track_idx
 
         cmd = [
@@ -180,9 +193,9 @@ def extract_audio_slice(
             cancel_token.raise_if_cancelled()
 
         if timed_out:
-            if is_stream and attempt == 0:
+            if is_stream and attempt == 0 and stream_mgr is not None:
                 logger.warning("ffmpeg stream slice timed out; refreshing stream URL and retrying once.")
-                StreamManager.invalidate_cache(orig_file_path)
+                stream_mgr.invalidate_cache(orig_file_path)
                 continue
             raise RuntimeError(f"ffmpeg timed out after {max_wait_s:.0f}s extracting slice at {start_s:.1f}s")
 
@@ -191,10 +204,11 @@ def extract_audio_slice(
             if (
                 is_stream
                 and attempt == 0
+                and stream_mgr is not None
                 and any(tok in err_msg for tok in ("403", "404", "410", "Forbidden", "HTTP error", "Server returned"))
             ):
                 logger.warning("Stream audio URL expired/failed (%s); refreshing and retrying once.", err_msg[:120])
-                StreamManager.invalidate_cache(orig_file_path)
+                stream_mgr.invalidate_cache(orig_file_path)
                 continue
             raise RuntimeError(f"ffmpeg failed (code {proc.returncode}): {err_msg}")
 
@@ -214,6 +228,8 @@ def has_audible_signal(
     min_peak: float = 0.015,
 ) -> bool:
     """Return True if float32 mono PCM contains audible energy above digital silence."""
+    import numpy as np
+
     if pcm.size < 400:
         return False
     arr = pcm if pcm.dtype == np.float32 else pcm.astype(np.float32, copy=False)

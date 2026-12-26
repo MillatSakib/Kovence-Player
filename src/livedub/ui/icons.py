@@ -233,8 +233,9 @@ def make_icon(
     normal_svg = template.format(color=color)
     disabled_svg = template.format(color=disabled_color)
     for dpr in (1.0, 1.5, 2.0):
-        icon.addPixmap(_render_pixmap(normal_svg, size, dpr), QIcon.Mode.Normal, QIcon.State.Off)
-        icon.addPixmap(_render_pixmap(normal_svg, size, dpr), QIcon.Mode.Normal, QIcon.State.On)
+        normal_pm = _render_pixmap(normal_svg, size, dpr)
+        icon.addPixmap(normal_pm, QIcon.Mode.Normal, QIcon.State.Off)
+        icon.addPixmap(normal_pm, QIcon.Mode.Normal, QIcon.State.On)
         icon.addPixmap(_render_pixmap(disabled_svg, size, dpr), QIcon.Mode.Disabled, QIcon.State.Off)
     _lru_put(_CACHE, key, icon)
     return icon
@@ -274,9 +275,17 @@ def load_app_icon() -> QIcon:
     icon = QIcon()
     if svg_path.exists():
         try:
-            svg_text = svg_path.read_text(encoding="utf-8")
-            for sz in _APP_ICON_SIZES:
-                icon.addPixmap(_render_pixmap(svg_text, sz, 1.0))
+            svg_bytes = QByteArray(svg_path.read_bytes())
+            renderer = QSvgRenderer(svg_bytes)
+            if renderer.isValid():
+                for sz in _APP_ICON_SIZES:
+                    pm = QPixmap(sz, sz)
+                    pm.fill(Qt.GlobalColor.transparent)
+                    painter = QPainter(pm)
+                    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                    renderer.render(painter, QRectF(0.0, 0.0, float(sz), float(sz)))
+                    painter.end()
+                    icon.addPixmap(pm)
         except Exception:
             pass
 

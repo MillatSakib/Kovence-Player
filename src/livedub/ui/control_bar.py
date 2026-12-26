@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtCore import QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QLinearGradient, QMouseEvent, QPainter, QPaintEvent, QPen
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -11,6 +12,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSlider,
     QToolButton,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -29,6 +31,127 @@ class ClickableTimeLabel(QLabel):
         if ev.button() == Qt.MouseButton.LeftButton:
             self.clicked.emit()
         super().mousePressEvent(ev)
+
+
+class VolumeSlider(QSlider):
+    """Horizontal volume slider with full-track click-and-drag and crisp vector painting."""
+
+    _PAD_X = 8.0
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(Qt.Orientation.Horizontal, parent)
+        self.setRange(0, 130)
+        self.setValue(80)
+        self.setFixedSize(96, 24)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("Volume")
+        self._dragging = False
+        self._hovered = False
+        self._dark_override: bool | None = None
+
+    def set_dark_mode(self, is_dark: bool) -> None:
+        self._dark_override = bool(is_dark)
+        self.update()
+
+    def _x_to_value(self, x: float) -> int:
+        usable = max(1.0, float(self.width()) - 2.0 * self._PAD_X)
+        ratio = max(0.0, min(1.0, (x - self._PAD_X) / usable))
+        return int(round(self.minimum() + ratio * (self.maximum() - self.minimum())))
+
+    def _apply_pos(self, ev: QMouseEvent) -> None:
+        val = self._x_to_value(ev.position().x())
+        if val != self.value():
+            self.setValue(val)
+        QToolTip.showText(ev.globalPosition().toPoint(), f"{val}%", self)
+        self.update()
+
+    def enterEvent(self, ev) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(ev)
+
+    def leaveEvent(self, ev) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(ev)
+
+    def mousePressEvent(self, ev: QMouseEvent) -> None:
+        if ev.button() == Qt.MouseButton.LeftButton:
+            self._dragging = True
+            self.setSliderDown(True)
+            self._apply_pos(ev)
+            ev.accept()
+            return
+        super().mousePressEvent(ev)
+
+    def mouseMoveEvent(self, ev: QMouseEvent) -> None:
+        if self._dragging:
+            if not (ev.buttons() & Qt.MouseButton.LeftButton):
+                self._dragging = False
+                self.setSliderDown(False)
+                self.update()
+                return
+            self._apply_pos(ev)
+            ev.accept()
+            return
+        if self._hovered:
+            QToolTip.showText(ev.globalPosition().toPoint(), f"{self.value()}%", self)
+        super().mouseMoveEvent(ev)
+
+    def mouseReleaseEvent(self, ev: QMouseEvent) -> None:
+        if self._dragging and ev.button() == Qt.MouseButton.LeftButton:
+            self._apply_pos(ev)
+            self._dragging = False
+            self.setSliderDown(False)
+            self.update()
+            ev.accept()
+            return
+        super().mouseReleaseEvent(ev)
+
+    def paintEvent(self, ev: QPaintEvent) -> None:
+        dark = self._dark_override if self._dark_override is not None else is_dark_theme()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        w = float(self.width())
+        h = float(self.height())
+        track_left = self._PAD_X
+        track_w = max(1.0, w - 2.0 * self._PAD_X)
+        active = self._hovered or self._dragging
+        track_h = 5.5 if active else 4.5
+        track_y = (h - track_h) / 2.0
+        radius = track_h / 2.0
+
+        # Track groove
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#2c3547") if dark else QColor("#cbd5e1"))
+        p.drawRoundedRect(QRectF(track_left, track_y, track_w, track_h), radius, radius)
+
+        # Active fill
+        span = max(1, self.maximum() - self.minimum())
+        frac = max(0.0, min(1.0, float(self.value() - self.minimum()) / float(span)))
+        fill_w = frac * track_w
+        if fill_w > 0.5:
+            grad = QLinearGradient(track_left, 0.0, track_left + fill_w, 0.0)
+            grad.setColorAt(0.0, QColor("#ea580c"))
+            grad.setColorAt(1.0, QColor("#fb923c") if dark else QColor("#f97316"))
+            p.setBrush(grad)
+            p.drawRoundedRect(QRectF(track_left, track_y, fill_w, track_h), radius, radius)
+
+        # Circular knob
+        knob_x = track_left + fill_w
+        knob_y = h / 2.0
+        knob_r = 6.8 if active else 5.6
+        if active:
+            p.setBrush(QColor(249, 115, 22, 65))
+            halo_r = knob_r + 3.2
+            p.drawEllipse(QRectF(knob_x - halo_r, knob_y - halo_r, halo_r * 2.0, halo_r * 2.0))
+
+        p.setPen(QPen(QColor("#f97316") if dark else QColor("#ea580c"), 2.0))
+        p.setBrush(QColor("#ffffff"))
+        p.drawEllipse(QRectF(knob_x - knob_r, knob_y - knob_r, knob_r * 2.0, knob_r * 2.0))
+        p.end()
 
 
 def _make_divider(parent: QWidget) -> QFrame:
@@ -137,13 +260,8 @@ class ControlBar(QWidget):
         self.btn_mute = self._make_icon_btn("TransportBtn", 34, 32, 18, "Mute (M)")
         self.btn_mute.clicked.connect(self.mute_toggled.emit)
 
-        self.vol_slider = QSlider(Qt.Orientation.Horizontal)
+        self.vol_slider = VolumeSlider(self)
         self.vol_slider.installEventFilter(self._wheel_filter)
-        self.vol_slider.setRange(0, 130)
-        self.vol_slider.setValue(80)
-        self.vol_slider.setFixedSize(96, 24)
-        self.vol_slider.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.vol_slider.setToolTip("Volume")
         self.vol_slider.valueChanged.connect(self._on_vol_slider_changed)
 
         self.btn_subs = self._make_icon_btn("UtilToggleBtn", 34, 32, 19, "Subtitles (V)", checkable=True)
@@ -216,6 +334,7 @@ class ControlBar(QWidget):
         dis = self._disabled_color()
 
         self.seek_bar.set_dark_mode(self._is_dark)
+        self.vol_slider.set_dark_mode(self._is_dark)
         self.dub_chip.set_dark_mode(self._is_dark)
 
         self.btn_prev.setIcon(make_icon("prev", fg, 17, dis))
@@ -337,9 +456,10 @@ class ControlBar(QWidget):
 
     def set_volume(self, vol: int) -> None:
         self._volume = max(0, min(130, vol))
-        self.vol_slider.blockSignals(True)
-        self.vol_slider.setValue(self._volume)
-        self.vol_slider.blockSignals(False)
+        if self.vol_slider.value() != self._volume:
+            self.vol_slider.blockSignals(True)
+            self.vol_slider.setValue(self._volume)
+            self.vol_slider.blockSignals(False)
         self._refresh_volume_icon()
 
     def set_muted(self, muted: bool) -> None:

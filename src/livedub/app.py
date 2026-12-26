@@ -17,10 +17,8 @@ from .config import load_config
 from .constants import APP_ID, APP_NAME
 from .logging_setup import setup_logging
 from .paths import AppPaths, migrate_legacy_appdata
-from .ui.dialogs import show_missing_libmpv_dialog
 from .ui.icons import load_app_icon
 from .ui.theme import apply_theme
-from .utils.net import apply_ssl_env_for_windows
 from .utils.single_instance import (
     SingleInstanceManager,
     default_server_name,
@@ -46,28 +44,21 @@ class _KovenceApplication(QApplication):
 
 
 def _configure_bundled_runtime_env() -> None:
-    """Ensure SSL certificates and bundled tools (deno, yt-dlp, ffmpeg) are on PATH."""
-    apply_ssl_env_for_windows()
+    """Ensure bundled runtime binaries (adjacent to sys.executable) are on PATH without heavy imports."""
     candidates: list[Path] = []
     try:
         candidates.append(Path(sys.executable).resolve().parent)
     except Exception:
         pass
-    try:
-        import deno
-
-        deno_bin = Path(deno.find_deno_bin())
-        if deno_bin.exists():
-            candidates.append(deno_bin.parent)
-    except Exception:
-        pass
     cur_path = os.environ.get("PATH", "")
     parts = cur_path.split(os.pathsep) if cur_path else []
+    changed = False
     for c in reversed(candidates):
         s = str(c)
         if s and s not in parts:
             parts.insert(0, s)
-    if parts:
+            changed = True
+    if changed:
         os.environ["PATH"] = os.pathsep.join(parts)
 
 
@@ -202,6 +193,8 @@ def run_app(
         logger.critical("Failed to import python-mpv / libmpv: %s", exc)
         if instance_mgr is not None:
             instance_mgr.stop()
+        from .ui.dialogs import show_missing_libmpv_dialog
+
         show_missing_libmpv_dialog(str(exc))
         return 1
 
@@ -214,6 +207,7 @@ def run_app(
             instance_mgr.stop()
         raise
     if instance_mgr is not None:
+        win.set_single_instance_manager(instance_mgr)
         instance_mgr.message_received.connect(win.open_external_sources)
         app.aboutToQuit.connect(instance_mgr.stop)
     app.file_open_requested.connect(

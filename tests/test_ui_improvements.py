@@ -2334,6 +2334,441 @@ def test_mainwindow_invalidates_corrupt_pregenerated_opus_for_healing(qapp, tmp_
         win.close()
 
 
+def test_settings_dialog_live_api_test_buttons(qapp, tmp_path: Path, monkeypatch):
+    """Settings -> Translation live Test buttons run real provider checks without silent Google fallback."""
+    import time
+    from livedub.dub.translate import AITranslatorProvider, LibreTranslateProvider
+
+    cfg = AppConfig()
+    paths = AppPaths(config_override=tmp_path / "cfg_api_test.json")
+    cache = MagicMock(spec=CacheManager)
+    cache.get_cache_size_bytes.return_value = 0
+    cache.cache_dir = tmp_path / "cache"
+    model_mgr = MagicMock(spec=ModelManager)
+    model_mgr.is_installed.return_value = False
+    tts = MagicMock(spec=EdgeTTSProvider)
+    dub_player = MagicMock(spec=DubAudioPlayer)
+
+    dlg = SettingsDialog(
+        cfg=cfg,
+        paths=paths,
+        cache=cache,
+        model_manager=model_mgr,
+        tts=tts,
+        dub_player=dub_player,
+        audio_devices=[],
+        initial_tab=6,
+    )
+    try:
+        dlg.show()
+        qapp.processEvents()
+
+        # Without credentials, primary AI test button stays disabled
+        dlg.ed_ai_key.setText("")
+        assert dlg.btn_test_ai.isEnabled() is False
+
+        # Fill custom endpoint credentials -> primary AI test button enables
+        custom_idx = dlg.cmb_ai_preset.findData("custom")
+        if custom_idx >= 0:
+            dlg.cmb_ai_preset.setCurrentIndex(custom_idx)
+        dlg.ed_ai_base_url.setText("https://litellm.example.com/v1")
+        dlg.ed_ai_model.setText("deepseek-v4-flash:free")
+        dlg.ed_ai_key.setText("sk-live-test")
+        assert dlg.btn_test_ai.isEnabled() is True
+
+        # 1. Primary AI live test succeeds -> displays sample output
+        monkeypatch.setattr(
+            AITranslatorProvider,
+            "_try_endpoint",
+            lambda *_a, **_kw: (["হ্যালো, পাঠে স্বাগতম।"], None, False),
+        )
+        dlg.btn_test_ai.click()
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and not dlg.lbl_test_ai_status.text().startswith("Connected"):
+            qapp.processEvents()
+            time.sleep(0.01)
+        assert dlg.lbl_test_ai_status.text().startswith("Connected")
+        assert "হ্যালো, পাঠে স্বাগতম।" in dlg.lbl_test_ai_status.text()
+        assert dlg.btn_test_ai.isEnabled() is True
+
+        # 2. Fallback AI live test fails -> surfaces real error instead of hiding behind Google Translate
+        dlg.chk_ai_fallback_enabled.setChecked(True)
+        fb_custom = dlg.cmb_ai_fallback_preset.findData("custom")
+        if fb_custom >= 0:
+            dlg.cmb_ai_fallback_preset.setCurrentIndex(fb_custom)
+        dlg.ed_ai_fallback_base_url.setText("https://litellm.example.com/v1")
+        dlg.ed_ai_fallback_model.setText("mimo-v2.6-flash:free")
+        dlg.ed_ai_fallback_api_key.setText("sk-bad-key")
+        assert dlg.btn_test_ai_fallback.isEnabled() is True
+
+        monkeypatch.setattr(
+            AITranslatorProvider,
+            "_try_endpoint",
+            lambda *_a, **_kw: ([], RuntimeError("HTTP 401: Unauthorized key"), False),
+        )
+        dlg.btn_test_ai_fallback.click()
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and not dlg.lbl_test_ai_fallback_status.text().startswith("Failed"):
+            qapp.processEvents()
+            time.sleep(0.01)
+        assert dlg.lbl_test_ai_fallback_status.text().startswith("Failed")
+        assert "401" in dlg.lbl_test_ai_fallback_status.text()
+
+        # 3. LibreTranslate live test succeeds
+        dlg.ed_lt_url.setText("https://lt.example.com")
+        dlg.ed_lt_key.setText("lt-key")
+        monkeypatch.setattr(
+            LibreTranslateProvider,
+            "translate",
+            lambda *_a, **_kw: ["স্বাগতম।"],
+        )
+        dlg.btn_test_lt.click()
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and not dlg.lbl_test_lt_status.text().startswith("Connected"):
+            qapp.processEvents()
+            time.sleep(0.01)
+        assert dlg.lbl_test_lt_status.text().startswith("Connected")
+    finally:
+        dlg.close()
+
+
+def test_play_pause_button_stays_synced_when_dubbing_off(qapp, tmp_path: Path, monkeypatch):
+    """When dubbing is OFF, control bar play/pause icon stays in pause (playing) state matching mpv."""
+    from livedub.ui.main_window import MainWindow
+
+    video = tmp_path / "lecture_nodub.mp4"
+    video.write_bytes(b"video")
+
+    paths = AppPaths(config_override=tmp_path / "cfg_playpause.json")
+    cfg = AppConfig()
+    cfg.dub.enabled = False
+    win = MainWindow(cfg=cfg, paths=paths, no_dub_cli=True)
+    try:
+        win.cfg.dub.enabled = False
+        win._current_source = str(video)
+        win._current_duration = 60.0
+        win.control_bar.set_media_loaded(True)
+
+        # 1. Pending-load play() updates mpv.is_paused and emits pause_changed(False)
+        emitted: list[bool] = []
+        win.mpv.pause_changed.connect(emitted.append)
+        win.mpv._pending_load = (str(video), True, 0.0)
+        win.mpv.play()
+        qapp.processEvents()
+        assert win.mpv.is_paused is False
+        assert False in emitted
+        assert win.control_bar._paused is False
+
+        # 2. _on_file_loaded with dubbing OFF preserves unpaused play/pause button state
+        win.mpv._pending_load = None
+        win.mpv._paused = False
+        win._dub_starting_for_file = False
+        monkeypatch.setattr(win.mpv, "get_audio_tracks", lambda: [{"id": 1, "external": False}])
+        monkeypatch.setattr(win.mpv, "get_current_audio_track_index", lambda: 0)
+        win._on_file_loaded()
+        assert win.control_bar._paused is False
+
+        # 3. _on_time_pos self-heals stale paused button icon when video is actually playing
+        win.control_bar.set_paused(True)
+        assert win.control_bar._paused is True
+        win._on_time_pos(2.5)
+        assert win.control_bar._paused is False
+
+        # 4. Disabling dubbing mid-playback keeps control_bar._paused == False
+        win.cfg.dub.enabled = True
+        win.control_bar.set_paused(True)
+        win.mpv._paused = False
+        win.action_toggle_dub()
+        assert win.control_bar._paused is False
+    finally:
+        win.close()
+
+
+def test_seekbar_three_stage_colors_asr_offwhite_translated_offgreen_ready_green(qapp, tmp_path: Path):
+    """SeekBar renders Whisper ASR as off-white, translated as off-green, and audio-ready as full green."""
+    from livedub.dub.timeline import DubSegment
+    from livedub.ui.main_window import MainWindow
+
+    paths = AppPaths(config_override=tmp_path / "cfg_3stage.json")
+    cfg = AppConfig()
+    cfg.ui.theme = "dark"
+    win = MainWindow(cfg=cfg, paths=paths, no_dub_cli=True)
+    try:
+        sb = win.control_bar.seek_bar
+        sb.set_dark_mode(True)
+        sb.resize(500, 22)
+        sb.set_duration(120.0)
+        sb.set_position(0.0)
+        win._current_duration = 120.0
+        win.sync._active = True
+
+        clip = tmp_path / "ready_clip.mp3"
+        clip.write_bytes(b"mp3")
+        s_ready = DubSegment(
+            id=1, src_start=5.0, src_end=30.0, src_text="r", dst_text="রেডি",
+            clip_path=clip, clip_duration=2.0, status="ready",
+        )
+        s_trans = DubSegment(
+            id=2, src_start=32.0, src_end=60.0, src_text="t", dst_text="ট্রান্সলেটেড",
+            status="translated",
+        )
+        s_asr = DubSegment(
+            id=3, src_start=62.0, src_end=95.0, src_text="Whisper pending text.",
+            dst_text=None, status="pending",
+        )
+        win.pipeline._coverage.add_interval(5.0, 30.0)
+        win.pipeline._translated_coverage.add_interval(5.0, 60.0)
+        win.pipeline._asr_coverage.add_interval(5.0, 95.0)
+        win.timeline.add_segments([s_ready, s_trans, s_asr])
+        win._refresh_dub_coverage_bar()
+
+        assert sb._dub_active is True
+        assert sb._dub_ready_ranges == [(5.0, 30.0)]
+        assert sb._dub_translated_ranges == [(30.0, 60.0)]
+        assert sb._dub_asr_ranges == [(60.0, 95.0)]
+
+        img = sb.grab().toImage()
+        cy = img.height() // 2
+        c_ready = img.pixelColor(int(img.width() * 0.16), cy)   # ~19s inside ready [5..30]
+        c_trans = img.pixelColor(int(img.width() * 0.38), cy)   # ~46s inside translated [32..60]
+        c_asr = img.pixelColor(int(img.width() * 0.65), cy)     # ~78s inside ASR [62..95]
+        c_empty = img.pixelColor(int(img.width() * 0.90), cy)   # ~108s unprocessed groove
+
+        # Full green (ready): strong green dominance, brighter emerald than off-green
+        assert c_ready.green() > c_ready.red() + 80
+        assert c_ready.green() > c_trans.green() + 15
+        # Off-green (translated): muted green, greener than off-white & groove
+        assert c_trans.green() > c_trans.red() + 20
+        assert c_trans.green() > c_empty.green() + 40
+        # Off-white (Whisper ASR): neutral bright tone cleanly above dark groove
+        assert c_asr.red() > c_empty.red() + 60
+        assert c_asr.green() > c_empty.green() + 60
+        assert c_asr.blue() > c_empty.blue() + 60
+        assert abs(c_asr.red() - c_asr.green()) < 25
+        assert abs(c_asr.green() - c_asr.blue()) < 25
+    finally:
+        win.close()
+
+
+def test_settings_dialog_custom_thinking_off_json_presets_validation_and_live_test(
+    qapp, tmp_path: Path, monkeypatch
+):
+    """Settings -> Translation provides thinking-off JSON presets + custom editor, validates JSON, and passes it to Test API."""
+    from unittest.mock import patch
+    from PySide6.QtWidgets import QMessageBox
+    from livedub.dub.cache import CacheManager
+    from livedub.dub.model_manager import ModelManager
+    from livedub.dub.tts import EdgeTTSProvider
+    from livedub.player.dub_audio_player import DubAudioPlayer
+    from livedub.ui.settings_dialog import SettingsDialog
+
+    paths = AppPaths(config_override=tmp_path / "config.json")
+    cfg = AppConfig()
+    cfg.translate.ai_base_url = "https://litellm.example.com/v1"
+    cfg.translate.ai_model = "qwen3-32b"
+    cfg.translate.ai_api_key = "sk-test"
+    cache = CacheManager(paths.cache_dir)
+    mm = ModelManager(paths.models_dir)
+    tts = EdgeTTSProvider(concurrency=1)
+    dub_player = DubAudioPlayer()
+    dlg = SettingsDialog(cfg, paths, cache, mm, tts, dub_player, [], initial_tab=6)
+    try:
+        # 1. Selecting a preset populates the JSON editor and enables Apply
+        assert dlg.cmb_ai_thinking_preset.currentData() == "auto"
+        assert dlg.ed_ai_extra_body.toPlainText().strip() == ""
+        idx_qwen = dlg.cmb_ai_thinking_preset.findData("enable_thinking_false")
+        assert idx_qwen >= 0
+        dlg.cmb_ai_thinking_preset.setCurrentIndex(idx_qwen)
+        assert dlg.ed_ai_extra_body.toPlainText().strip() == '{"enable_thinking": false}'
+        assert dlg._btn_apply.isEnabled() is True
+
+        # 2. Typing custom JSON auto-switches preset combo to "custom"
+        custom_json = '{"reasoning_effort": "minimal", "enable_thinking": false}'
+        dlg.ed_ai_extra_body.setPlainText(custom_json)
+        assert dlg.cmb_ai_thinking_preset.currentData() == "custom"
+        assert "Invalid JSON" not in dlg.lbl_ai_extra_status.text()
+
+        # 3. Invalid JSON shows inline error, blocks live Test API without sending request, and blocks Apply
+        dlg.ed_ai_extra_body.setPlainText("{invalid json")
+        assert "Invalid JSON" in dlg.lbl_ai_extra_status.text()
+        with patch("livedub.ui.settings_dialog.run_in_thread") as mock_bg:
+            dlg.btn_test_ai.click()
+            mock_bg.assert_not_called()
+        assert "Extra JSON error" in dlg.lbl_test_ai_status.text()
+
+        warn_calls: list[str] = []
+        monkeypatch.setattr(QMessageBox, "warning", staticmethod(lambda _p, title, text: warn_calls.append(f"{title}: {text}")))
+        assert dlg._collect_ui_to_cfg() is False
+        assert warn_calls and "Invalid Custom JSON" in warn_calls[0]
+
+        # 4. Valid custom JSON passes straight into AITranslatorProvider during live Test API and saves to cfg
+        dlg.ed_ai_extra_body.setPlainText(custom_json)
+        dlg.chk_ai_fallback_enabled.setChecked(True)
+        dlg.ed_ai_fallback_base_url.setText("https://fb.example.com/v1")
+        dlg.ed_ai_fallback_model.setText("ollama-model")
+        dlg.ed_ai_fallback_api_key.setText("sk-fb")
+        dlg.ed_ai_fallback_extra_body.setPlainText('{"think": false}')
+
+        captured_extra: list[str] = []
+
+        def _fake_run_in_thread(fn, *args, on_finished=None, on_error=None, **kwargs):
+            res = fn(*args, **kwargs)
+            if on_finished is not None:
+                on_finished(res)
+
+        monkeypatch.setattr("livedub.ui.settings_dialog.run_in_thread", _fake_run_in_thread)
+
+        class _CaptureAI:
+            def __init__(self, **kw):
+                captured_extra.append(kw.get("extra_body", ""))
+                self._primary = object()
+
+            def _format_system_prompt(self, src, dst):
+                return "sys", "English", "Bengali"
+
+            def _build_user_prompt(self, texts, src_n, dst_n, ctx):
+                return "user"
+
+            def _try_endpoint(self, *a, **kw):
+                return ["হ্যালো"], None, False
+
+            def close(self):
+                pass
+
+        monkeypatch.setattr("livedub.ui.settings_dialog.AITranslatorProvider", _CaptureAI)
+        dlg.btn_test_ai.click()
+        dlg.btn_test_ai_fallback.click()
+        assert captured_extra == [custom_json, '{"think": false}']
+        assert "Connected" in dlg.lbl_test_ai_status.text()
+        assert "Connected" in dlg.lbl_test_ai_fallback_status.text()
+
+        assert dlg._collect_ui_to_cfg() is True
+        assert dlg._cfg.translate.ai_extra_body == custom_json
+        assert dlg._cfg.translate.ai_fallback_extra_body == '{"think": false}'
+    finally:
+        dlg.close()
+        dub_player.shutdown()
+        tts.shutdown()
+        cache.close()
+
+
+def test_volume_slider_drags_from_anywhere_on_track(qapp):
+    from PySide6.QtCore import QEvent, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+
+    from livedub.ui.control_bar import ControlBar, VolumeSlider
+
+    bar = ControlBar()
+    assert isinstance(bar.vol_slider, VolumeSlider)
+    emitted: list[int] = []
+    bar.volume_changed.connect(emitted.append)
+    bar.set_volume(130)  # knob at rightmost / last position
+    sld = bar.vol_slider
+    sld.resize(96, 24)
+
+    def _ev(kind: QEvent.Type, x: float, y: float, buttons: Qt.MouseButton) -> QMouseEvent:
+        pt = QPointF(x, y)
+        return QMouseEvent(kind, pt, pt, Qt.MouseButton.LeftButton, buttons, Qt.KeyboardModifier.NoModifier)
+
+    # Press far behind/left of the round knob (and above the groove) -> jumps & enters drag mode immediately
+    sld.mousePressEvent(_ev(QEvent.Type.MouseButtonPress, 24.0, 2.0, Qt.MouseButton.LeftButton))
+    assert sld._dragging is True
+    assert sld.isSliderDown() is True
+    v_press = sld.value()
+    assert 20 <= v_press <= 35
+
+    # Drag forward smoothly toward middle-right
+    sld.mouseMoveEvent(_ev(QEvent.Type.MouseMove, 58.0, 12.0, Qt.MouseButton.LeftButton))
+    v_mid = sld.value()
+    assert v_mid > v_press
+
+    # Drag past right edge -> clamps cleanly to 130
+    sld.mouseMoveEvent(_ev(QEvent.Type.MouseMove, 140.0, 12.0, Qt.MouseButton.LeftButton))
+    assert sld.value() == 130
+
+    # Drag past left edge -> clamps cleanly to 0
+    sld.mouseMoveEvent(_ev(QEvent.Type.MouseMove, -20.0, 12.0, Qt.MouseButton.LeftButton))
+    assert sld.value() == 0
+
+    # Release at ~50%
+    sld.mouseReleaseEvent(_ev(QEvent.Type.MouseButtonRelease, 48.0, 12.0, Qt.MouseButton.NoButton))
+    assert sld._dragging is False
+    assert sld.isSliderDown() is False
+    assert 60 <= sld.value() <= 70
+    assert emitted[-1] == sld.value()
+
+    # Verify custom paint runs cleanly in both dark and light modes
+    bar.refresh_theme(True)
+    assert not sld.grab().isNull()
+    bar.refresh_theme(False)
+    assert not sld.grab().isNull()
+    bar.close()
+
+
+def test_long_subtitle_paginates_to_max_two_lines_and_advances(qapp):
+    from livedub.ui.video_widget import VideoWidget
+
+    vw = VideoWidget(prefer_render_context=False)
+    try:
+        vw.resize(960, 540)
+        vw.show()
+        qapp.processEvents()
+        long_bn = (
+            "আপনারা যারা নিজের উইন্ডোজ মেশিনে ব্যবহার করবেন, এই ভার্চুয়ালবক্সের ভেতরে আরেকটা উইন্ডোজ মেশিন চালাতে পারবেন। "
+            "যেমন, দেখুন, এটা আমার উইন্ডোজ ইলেভেন। "
+            "এই উইন্ডোজ ইলেভেনে আমি ভার্চুয়ালবক্স ব্যবহার করছি, আর ভার্চুয়ালবক্সের ভেতরে কালি আর আরও অনেক অপারেটিং সিস্টেম ভার্চুয়াল মেশিন হিসেবে চালাচ্ছি। "
+            "তাহলে কীভাবে ডাউনলোড করবেন? খুবই সহজ। "
+            "এই ডাউনলোডস বারে গিয়ে ক্লিক করুন। তারপর আমরা দেখবো কোন অপারেটিং সিস্টেমটা দরকার। "
+            "উইন্ডোজ হোস্ট চাইলে এখানে ক্লিক করুন। দেখতেই পাচ্ছেন, এটা ডাউনলোড হবে। "
+            "আমি আগেই ডাউনলোড আর ইনস্টল করে রেখেছি। লিনাক্স আর এগুলোর জন্যও ব্যবহার করতে পারবেন। "
+            "আর ডাউনলোডটা খুবই ছোট, সম্ভবত একশো এমবি।"
+        )
+        vw.set_caption(long_bn)
+        layout_w = vw._caption_layout_width()
+        assert len(vw._caption_dst_cues) >= 3
+        for cue in vw._caption_dst_cues:
+            assert vw._text_fits_lines(cue, layout_w, 2) is True
+        first_txt = vw.caption_label.text()
+        assert "আপনারা যারা" in first_txt
+        assert "একশো এমবি" not in first_txt
+
+        # Reconstructing joined cues preserves the full sentence content
+        assert "একশো এমবি।" in " ".join(vw._caption_dst_cues)
+
+        # Progress steps smoothly to the end cue
+        vw.set_caption_progress(0.5)
+        mid_txt = vw.caption_label.text()
+        assert mid_txt != first_txt
+        vw.set_caption_progress(1.0)
+        end_txt = vw.caption_label.text()
+        assert "একশো এমবি" in end_txt
+
+        # Narrow resize automatically re-paginates within 2 lines
+        vw.resize(480, 270)
+        qapp.processEvents()
+        narrow_w = vw._caption_layout_width()
+        assert vw._text_fits_lines(vw.caption_label.text(), narrow_w, 2) is True
+
+        # Dual captions keep total <= 2 lines (1 line dst + 1 line src)
+        vw.resize(960, 540)
+        qapp.processEvents()
+        vw.set_caption(
+            long_bn,
+            "You can run another Windows machine inside VirtualBox and install Kali Linux or Ubuntu easily for testing.",
+            progress=0.0,
+        )
+        dual_lines = vw.caption_label.text().split("\n")
+        assert len(dual_lines) == 2
+        w_dual = vw._caption_layout_width()
+        assert vw._text_fits_lines(dual_lines[0], w_dual, 1) is True
+        assert vw._text_fits_lines(dual_lines[1], w_dual, 1) is True
+    finally:
+        vw.shutdown()
+        vw.close()
+
+
+
+
 
 
 

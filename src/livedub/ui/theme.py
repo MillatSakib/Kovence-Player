@@ -346,7 +346,7 @@ QSplitter::handle {
 }
 
 QSlider::groove:horizontal {
-    height: 5px;
+    height: 4px;
     background: #2b3344;
     border-radius: 2px;
 }
@@ -359,8 +359,8 @@ QSlider::handle:horizontal {
     border: 2px solid #f97316;
     width: 12px;
     height: 12px;
-    margin: -5px 0;
-    border-radius: 7px;
+    margin: -6px 0;
+    border-radius: 8px;
 }
 QSlider::handle:horizontal:hover {
     background: #ffffff;
@@ -695,7 +695,7 @@ QSplitter::handle {
 }
 
 QSlider::groove:horizontal {
-    height: 5px;
+    height: 4px;
     background: #cbd5e1;
     border-radius: 2px;
 }
@@ -708,8 +708,8 @@ QSlider::handle:horizontal {
     border: 2px solid #ea580c;
     width: 12px;
     height: 12px;
-    margin: -5px 0;
-    border-radius: 7px;
+    margin: -6px 0;
+    border-radius: 8px;
 }
 QSlider::handle:horizontal:hover {
     border-color: #c2410c;

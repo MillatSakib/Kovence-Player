@@ -75,7 +75,7 @@ def test_preserved_middle_blocks_distant_tail_asr_and_tts(tmp_path: Path, monkey
     tts_times: list[tuple[str, float]] = []
     asr_times: list[float] = []
     ev_lock = threading.Lock()
-    middle_max_done_before_tail_asr = 0.0
+    middle_max_done_before_tail_translate = 0.0
 
     def _on_synth(txt: str) -> None:
         if txt.startswith("MID_"):
@@ -90,12 +90,8 @@ def test_preserved_middle_blocks_distant_tail_asr_and_tts(tmp_path: Path, monkey
             pass
 
         def transcribe(self, _pcm, time_offset=0.0, **_kw):
-            nonlocal middle_max_done_before_tail_asr
             with ev_lock:
                 asr_times.append(time_offset)
-                ready_mids = [s.src_start for s in tl.get_all() if (s.dst_text or "").startswith("MID_") and s.status == "ready"]
-                if ready_mids:
-                    middle_max_done_before_tail_asr = max(middle_max_done_before_tail_asr, max(ready_mids))
             w_end = min(1800.0, time_offset + 15.0)
             return ASRResult(
                 words=[Word(f"TAIL_{int(time_offset)}.", time_offset + 1.0, w_end)],
@@ -104,9 +100,25 @@ def test_preserved_middle_blocks_distant_tail_asr_and_tts(tmp_path: Path, monkey
                 raw_segments=[],
             )
 
+    class _TrackTailTranslator(_StubTranslator):
+        def translate(self, texts, _src, _dst, **_kw):
+            nonlocal middle_max_done_before_tail_translate
+            if any("TAIL_" in t for t in texts):
+                with ev_lock:
+                    ready_mids = [
+                        s.src_start
+                        for s in tl.get_all()
+                        if (s.dst_text or "").startswith("MID_") and s.status == "ready"
+                    ]
+                    if ready_mids:
+                        middle_max_done_before_tail_translate = max(
+                            middle_max_done_before_tail_translate, max(ready_mids)
+                        )
+            return super().translate(texts, _src, _dst, **_kw)
+
     monkeypatch.setattr(pipe_mod, "extract_audio_slice", _extract_stub)
     monkeypatch.setattr(ASREngine, "instance", classmethod(lambda cls: _TailASR()))
-    monkeypatch.setattr(pipe_mod, "build_translator", lambda *_a, **_kw: _StubTranslator())
+    monkeypatch.setattr(pipe_mod, "build_translator", lambda *_a, **_kw: _TrackTailTranslator())
 
     auto_tts = _StubAutoTTS(tmp_path, on_synth=_on_synth)
     pipe = pipe_mod.DubPipeline(cfg, cache, auto_tts.edge, tl, tmp_path / "models")
@@ -153,9 +165,11 @@ def test_preserved_middle_blocks_distant_tail_asr_and_tts(tmp_path: Path, monkey
         pipe._asr_thread.join(timeout=15.0)  # type: ignore[union-attr]
 
         assert not pipe._asr_thread.is_alive()  # type: ignore[union-attr]
-        assert asr_times, "Expected tail ASR to run once TTS approached 1500s"
-        # Lookahead budget=60s: tail ASR at 1500s could not run until middle TTS reached >= 1380s!
-        assert middle_max_done_before_tail_asr >= 1380.0
+        assert asr_times, "Expected tail Whisper ASR to run continuously through [1500..1800s]"
+        assert max(asr_times) >= 1760.0
+        # Lookahead budget=60s: tail Translation waits until middle TTS approaches 1500s (>= 1380s)
+        # while Whisper ASR runs continuously without stalling!
+        assert middle_max_done_before_tail_translate >= 1380.0
 
         # Every MID_* TTS must start/commit strictly before any TR[TAIL_*] tail TTS
         mid_indices = [i for i, c in enumerate(auto_tts.calls) if c.startswith("MID_")]
@@ -291,7 +305,7 @@ def test_forward_zone_completes_before_prefix_backfill(tmp_path: Path, monkeypat
 
 
 def test_continuous_fresh_run_keeps_asr_within_lookahead_budget(tmp_path: Path, monkeypatch):
-    """During continuous processing, fast ASR must stay bounded ahead of slow TTS instead of reaching EOF."""
+    """Continuous mode lets local Whisper run to EOF without stalling while keeping Translation bounded ahead of TTS."""
     _ = QCoreApplication.instance() or QCoreApplication([])
     cfg = _make_cfg(buffer_seconds=45, startup_window_seconds=20)
     vid = tmp_path / "bounded_lookahead.mp4"
@@ -299,7 +313,7 @@ def test_continuous_fresh_run_keeps_asr_within_lookahead_budget(tmp_path: Path, 
     cache = CacheManager(tmp_path / "cache")
     tl = DubTimeline()
 
-    max_lead_observed = 0.0
+    max_tr_lead_observed = 0.0
     asr_seen: list[float] = []
 
     def _on_synth(_txt: str) -> None:
@@ -312,11 +326,7 @@ def test_continuous_fresh_run_keeps_asr_within_lookahead_budget(tmp_path: Path, 
             pass
 
         def transcribe(self, _pcm, time_offset=0.0, **_kw):
-            nonlocal max_lead_observed
             asr_seen.append(time_offset)
-            incomplete = [s.src_start for s in tl.get_all() if s.status in ("pending", "translated")]
-            if incomplete:
-                max_lead_observed = max(max_lead_observed, time_offset - min(incomplete))
             w_end = min(300.0, time_offset + 18.0)
             return ASRResult(
                 words=[Word(f"S{int(time_offset)}.", time_offset + 1.0, w_end)],
@@ -325,9 +335,20 @@ def test_continuous_fresh_run_keeps_asr_within_lookahead_budget(tmp_path: Path, 
                 raw_segments=[],
             )
 
+    class _LeadCheckTranslator(_StubTranslator):
+        def translate(self, texts, _src, _dst, **_kw):
+            nonlocal max_tr_lead_observed
+            tr_incomplete = [s.src_start for s in tl.get_all() if s.status == "translated"]
+            if tr_incomplete and texts:
+                # Extract window start from "S<offset>."
+                tok = texts[0].lstrip("S").rstrip(".")
+                if tok.isdigit():
+                    max_tr_lead_observed = max(max_tr_lead_observed, float(tok) - min(tr_incomplete))
+            return super().translate(texts, _src, _dst, **_kw)
+
     monkeypatch.setattr(pipe_mod, "extract_audio_slice", _extract_stub)
     monkeypatch.setattr(ASREngine, "instance", classmethod(lambda cls: _FastASR()))
-    monkeypatch.setattr(pipe_mod, "build_translator", lambda *_a, **_kw: _StubTranslator())
+    monkeypatch.setattr(pipe_mod, "build_translator", lambda *_a, **_kw: _LeadCheckTranslator())
 
     auto_tts = _StubAutoTTS(tmp_path, on_synth=_on_synth)
     pipe = pipe_mod.DubPipeline(cfg, cache, auto_tts.edge, tl, tmp_path / "models")
@@ -337,8 +358,9 @@ def test_continuous_fresh_run_keeps_asr_within_lookahead_budget(tmp_path: Path, 
         pipe._asr_thread.join(timeout=15.0)  # type: ignore[union-attr]
 
         assert len(asr_seen) >= 10
-        # budget is 45s (+ <=22s one-window advance = 67s), nowhere near full 300s runaway!
-        assert max_lead_observed <= 70.0
+        assert max(asr_seen) >= 270.0
+        # Translation stays bounded ahead of slow TTS (~45s budget + in-flight sub-batches), never 300s runaway!
+        assert max_tr_lead_observed <= 115.0
     finally:
         pipe.shutdown()
         auto_tts.edge.shutdown()
@@ -419,12 +441,17 @@ def test_get_dub_progress_intervals_never_paints_incomplete_segments_ready(tmp_p
         s2 = DubSegment(id=tl.allocate_id(), src_start=10.0, src_end=25.0, src_text="B", dst_text="বি", status="translated")
         s3 = DubSegment(id=tl.allocate_id(), src_start=25.0, src_end=40.0, src_text="C", dst_text=None, status="pending")
         tl.add_segments([s1, s2, s3])
+        pipe._asr_coverage.add_interval(0.0, 40.0)
         pipe._coverage.add_interval(0.0, 40.0)  # Even if coverage span overlapped, status filters it!
         pipe._translated_coverage.add_interval(10.0, 25.0)
 
         ready, trans = pipe.get_dub_progress_intervals()
         assert ready == [(0.0, 10.0)]
         assert trans == [(10.0, 25.0)]
+        ready3, trans3, asr3 = pipe.get_dub_stage_intervals()
+        assert ready3 == [(0.0, 10.0)]
+        assert trans3 == [(10.0, 25.0)]
+        assert asr3 == [(25.0, 40.0)]
     finally:
         pipe.shutdown()
         edge.shutdown()

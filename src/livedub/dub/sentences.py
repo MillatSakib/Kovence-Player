@@ -23,7 +23,56 @@ _NON_SPEECH_RE = re.compile(
     re.IGNORECASE,
 )
 _HAS_LETTER_OR_DIGIT_RE = re.compile(r"[^\W_]", re.UNICODE)
+_MODIFIER_NOISE_RE = re.compile(r"[\u02B9-\u02DFˋˇˆ˘˜˚˛˝˙]")
+_FOREIGN_NON_BN_INDIC_RE = re.compile(
+    r"[\u0A00-\u0A7F\u0A80-\u0AFF\u0B00-\u0B7F\u0B80-\u0BFF\u0C00-\u0C7F\u0C80-\u0CFF\u0D00-\u0D7F]+"
+)
+_CJK_HANGUL_RE = re.compile(r"[\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF]+")
+_BENGALI_OR_AS_RE = re.compile(r"[\u0980-\u09FF]")
 _TRAILING_CLOSERS = "\"')]}»”’"
+
+
+def is_gibberish_text(text: str | None, *, expected_lang: str | None = None) -> bool:
+    """Detect corrupted Whisper/LLM text (replacement chars, diacritic loops, alien scripts).
+
+    Conservative by design: legitimate English, Bengali, Hindi, Arabic, CJK, etc. pass untouched.
+    """
+    txt = (text or "").strip()
+    if not txt:
+        return False
+    non_space = re.sub(r"\s+", "", txt)
+    if not non_space:
+        return False
+
+    # 1. Unicode replacement characters emitted by broken byte-fallback token sequences
+    repl_cnt = non_space.count("\ufffd")
+    if repl_cnt >= 2 or (repl_cnt >= 1 and len(non_space) <= 24):
+        return True
+
+    # 2. Spacing-modifier diacritic spam (e.g. 'ˋ ˋ ˋ ˋ ˇ ˋ ˋ') from wrong-language decoding
+    mod_cnt = len(_MODIFIER_NOISE_RE.findall(non_space))
+    if mod_cnt >= 3 or (mod_cnt >= 2 and (mod_cnt / len(non_space)) >= 0.08):
+        return True
+
+    # 3. Alien-script salad: Telugu/Kannada/Malayalam/Tamil/Hangul/CJK mixed with unrelated text
+    base_lang = (expected_lang or "").split("-")[0].strip().lower()
+    foreign_indic_cnt = sum(len(m.group(0)) for m in _FOREIGN_NON_BN_INDIC_RE.finditer(non_space))
+    cjk_hangul_cnt = sum(len(m.group(0)) for m in _CJK_HANGUL_RE.finditer(non_space))
+    bn_cnt = len(_BENGALI_OR_AS_RE.findall(non_space))
+    latin_cnt = sum(1 for ch in non_space if "a" <= ch.lower() <= "z")
+
+    if base_lang in ("en", "bn", "as", "hi", "ur", "es", "fr", "de", "pt", "it", "nl", "ru"):
+        if foreign_indic_cnt >= 3 and (bn_cnt >= 2 or latin_cnt >= 3):
+            return True
+        if base_lang in ("en", "bn", "as") and foreign_indic_cnt >= 6 and (foreign_indic_cnt / len(non_space)) >= 0.25:
+            return True
+        if cjk_hangul_cnt >= 2 and (bn_cnt >= 2 or latin_cnt >= 4 or foreign_indic_cnt >= 2):
+            return True
+    elif foreign_indic_cnt >= 3 and cjk_hangul_cnt >= 1:
+        return True
+    elif foreign_indic_cnt >= 4 and latin_cnt >= 4 and (latin_cnt / len(non_space)) >= 0.15:
+        return True
+    return False
 
 _DANGLING_TAIL_WORDS = frozenset({
     "a", "an", "the", "as", "of", "to", "for", "with", "and", "or", "but",
@@ -194,8 +243,12 @@ def is_sentence_terminator(word_text: str, next_word_text: str | None = None) ->
     return True
 
 
-def filter_hallucinations(segments: list[RawSegment]) -> list[RawSegment]:
-    """Apply Whisper hallucination guards from §7.3."""
+def filter_hallucinations(
+    segments: list[RawSegment],
+    *,
+    expected_lang: str | None = None,
+) -> list[RawSegment]:
+    """Apply Whisper hallucination guards from §7.3 plus gibberish/logprob protection."""
     kept: list[RawSegment] = []
     last_norm = ""
     repeat_count = 0
@@ -218,8 +271,12 @@ def filter_hallucinations(segments: list[RawSegment]) -> list[RawSegment]:
             continue
         if _NON_SPEECH_RE.match(txt) and len(txt) <= 20:
             continue
+        if is_gibberish_text(txt, expected_lang=expected_lang):
+            continue
 
         if seg.avg_logprob < -1.0 and word_count <= 3:
+            continue
+        if seg.avg_logprob < -1.35:
             continue
 
         norm = re.sub(r"\s+", " ", txt.lower()).strip()
@@ -525,7 +582,19 @@ def group_into_sentences(
         )
 
     co_cont = _coalesce_continuation_splits(raw_sentences, max_sentence_seconds)
-    return _coalesce_short_fragments(co_cont, max_sentence_seconds)
+    coalesced = _coalesce_short_fragments(co_cont, max_sentence_seconds)
+    # Only split extreme unpunctuated run-on monsters (>28s or >75 words) so normal
+    # 12-20s sentences stay intact while preventing 55s/600-char TTS stalls.
+    extreme_dur_s = max(28.0, float(max_sentence_seconds) * 2.2)
+    split_target_s = max(22.0, float(max_sentence_seconds) * 1.8)
+    final_out: list[Sentence] = []
+    for sent in coalesced:
+        n_words = len(sent.words) if sent.words else len(sent.text.split())
+        if len(sent.words) >= 8 and (sent.duration > extreme_dur_s or n_words > 75):
+            final_out.extend(_split_long_sentence(sent, split_target_s))
+        else:
+            final_out.append(sent)
+    return final_out
 
 
 def compute_window_commit(

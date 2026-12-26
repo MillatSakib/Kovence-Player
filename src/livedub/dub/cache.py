@@ -30,8 +30,8 @@ def make_asr_key(
     startup_window_seconds: int,
     window_start: float,
 ) -> str:
-    # v4: invalidates pre-fix boundary-cut ASR windows so cross-window continuity applies cleanly
-    raw = f"v4|{file_fingerprint}|{model_id}|{src_lang}|{buffer_seconds}|{startup_window_seconds}|{window_start:.3f}"
+    # v5: invalidates pre-fix low-confidence wrong-language ('as' gibberish) & runaway ASR windows
+    raw = f"v5|{file_fingerprint}|{model_id}|{src_lang}|{buffer_seconds}|{startup_window_seconds}|{window_start:.3f}"
     return _sha1_hex(raw)
 
 
@@ -345,7 +345,7 @@ class CacheManager:
                 conn.commit()
                 return None
 
-    def put_dub_state(self, state_key: str, payload: dict[str, Any]) -> None:
+    def put_dub_state(self, state_key: str, payload: dict[str, Any], *, skip_evict: bool = False) -> None:
         raw = json.dumps(payload, ensure_ascii=False)
         now = time.time()
         size = len(raw.encode("utf-8"))
@@ -358,7 +358,8 @@ class CacheManager:
                 (state_key, raw, size, now),
             )
             conn.commit()
-        self._maybe_evict_throttled(weight=4)
+        if not skip_evict:
+            self._maybe_evict_throttled(weight=4)
 
     def delete_dub_state(self, state_key: str) -> None:
         with self._lock, self._connect() as conn:

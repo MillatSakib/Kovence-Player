@@ -27,6 +27,7 @@ class SyncController(QObject):
 
     state_changed = Signal(str)          # DubState
     caption_changed = Signal(str, str)   # dst_text, src_text
+    caption_progress_changed = Signal(float)  # normalized [0.0..1.0] progress within active caption
     status_detail = Signal(float, float, float)  # ahead_s, tempo, lag_s
     toast_requested = Signal(str)
     buffering_changed = Signal(bool)
@@ -72,6 +73,7 @@ class SyncController(QObject):
         self._pending_seek_ts: float = 0.0
         self._last_pipeline_pos: float = -10.0
         self._last_detail_key: tuple[int, float, float] | None = None
+        self._last_caption_progress: float = -1.0
 
         self._tick_timer = QTimer(self)
         self._tick_timer.setInterval(40)  # 40 ms runtime tick (§8.5)
@@ -199,13 +201,13 @@ class SyncController(QObject):
         if not self._tick_timer.isActive():
             self._tick_timer.start()
 
-    def stop(self) -> None:
+    def stop(self, *, save_state: bool = True) -> None:
         self._active = False
         self._tick_timer.stop()
         self._retry_timer.stop()
         self._caption_hide_timer.stop()
         self._dub_player.stop()
-        self._pipeline.stop()
+        self._pipeline.stop(save_state=save_state)
         self._queue.clear()
         self._played_ids.clear()
         self._active_seg = None
@@ -224,6 +226,7 @@ class SyncController(QObject):
         self._eof_pending = False
         self._duck.reset()
         self._sync_original_mute()
+        self._last_caption_progress = -1.0
         self.caption_changed.emit("", "")
         self.buffering_changed.emit(False)
         self._set_state("off")
@@ -280,6 +283,7 @@ class SyncController(QObject):
         if self._in_slow_zone:
             self._in_slow_zone = False
             self._mpv.set_speed(self._user_speed)
+        self._last_caption_progress = -1.0
         self.caption_changed.emit("", "")
 
         # Guard async mpv.time_pos against stale pre-seek values (e.g. 180s after seeking to 0s)
@@ -642,6 +646,7 @@ class SyncController(QObject):
 
     def _on_caption_hide_timeout(self) -> None:
         if self._active_seg is None:
+            self._last_caption_progress = -1.0
             self.caption_changed.emit("", "")
 
     def _on_dub_clip_finished(self, seg_id: int) -> None:
@@ -703,7 +708,9 @@ class SyncController(QObject):
 
         dst = seg.dst_text if self._cfg.dub.show_dub_captions else ""
         src = seg.src_text if self._cfg.dub.show_source_captions else ""
+        self._last_caption_progress = 0.0
         self.caption_changed.emit(dst or "", src or "")
+        self.caption_progress_changed.emit(0.0)
 
     def _on_tick(self) -> None:
         if not self._active or self._waiting_for_startup or self._speed_suspended:
@@ -905,6 +912,16 @@ class SyncController(QObject):
         self._duck.set_ducked(should_duck)
 
         # 5. Status detail for chip tooltip (throttle to avoid 25Hz no-op signal churn)
+        if self._active_seg is not None:
+            prog_fn = getattr(self._dub_player, "playback_progress", None)
+            prog = prog_fn() if callable(prog_fn) else None
+            if prog is None:
+                span_s = max(0.2, self._active_seg.src_end - self._active_seg.src_start)
+                prog = max(0.0, min(1.0, (media_pos - self._active_seg.src_start) / span_s))
+            if abs(prog - self._last_caption_progress) >= 0.015:
+                self._last_caption_progress = prog
+                self.caption_progress_changed.emit(prog)
+
         cur_tempo = self._active_seg.plan.tempo if (self._active_seg and self._active_seg.plan) else 1.0
         cur_lag = max(0.0, media_pos - (self._active_seg.src_start if self._active_seg else media_pos))
         detail_key = (int(ahead) if math.isfinite(ahead) else -1, round(cur_tempo, 2), round(cur_lag, 1))

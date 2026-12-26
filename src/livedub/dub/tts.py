@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import gc
 import inspect
 import json
@@ -24,6 +25,7 @@ from pathlib import Path
 from ..constants import FALLBACK_VOICES, MITHI_SUPPORTED_LANGUAGES, SUPPORTED_LANGUAGES
 from ..utils.cancel import CancellationToken, CancelledError
 from ..utils.net import apply_ssl_env_for_windows
+from ..utils.threads import DaemonThreadPool
 from .audio_extract import find_ffmpeg
 from .cache import CacheManager, make_tts_key, measure_mp3_bytes_duration, measure_mp3_duration
 from .sentences import is_sentence_terminator
@@ -176,6 +178,12 @@ _EMOJI_RE = re.compile(
 
 _MARKDOWN_NOISE_RE = re.compile(r"[*_`~]+")
 _PAUSE_PUNCT_RE = re.compile(r"\s*[—–;]\s*")
+_CONTROL_AND_REPL_RE = re.compile(r"[\ufffd\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+")
+_MODIFIER_TICK_RE = re.compile(r"[\u02B9-\u02DFˋˇˆ˘˜˚˛˝˙]+")
+_NON_BN_INDIC_RE = re.compile(
+    r"[\u0A00-\u0A7F\u0A80-\u0AFF\u0B00-\u0B7F\u0B80-\u0BFF\u0C00-\u0C7F\u0C80-\u0CFF\u0D00-\u0D7F]+"
+)
+_CJK_HANGUL_TTS_RE = re.compile(r"[\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF]+")
 
 
 def _looks_like_real_mp3_bytes(data: bytes | None) -> bool:
@@ -251,8 +259,10 @@ def infer_cached_tts_rate(
 
 
 def normalize_tts_text(text: str) -> str:
-    """Strip emoji/music/markdown noise, turn dashes into spoken pauses, and collapse whitespace."""
-    cleaned = _MUSIC_AND_SYMBOL_RE.sub(" ", text)
+    """Strip emoji/music/markdown/control/modifier noise, turn dashes into spoken pauses, and collapse whitespace."""
+    cleaned = _CONTROL_AND_REPL_RE.sub(" ", text)
+    cleaned = _MODIFIER_TICK_RE.sub(" ", cleaned)
+    cleaned = _MUSIC_AND_SYMBOL_RE.sub(" ", cleaned)
     cleaned = _EMOJI_RE.sub(" ", cleaned)
     cleaned = _MARKDOWN_NOISE_RE.sub("", cleaned)
     cleaned = _PAUSE_PUNCT_RE.sub(", ", cleaned)
@@ -261,6 +271,34 @@ def normalize_tts_text(text: str) -> str:
     if not any(ch.isalnum() for ch in cleaned):
         return ""
     return cleaned
+
+
+def sanitize_tts_text_for_lang(text: str, lang_code: str | None) -> str:
+    """Normalize text and strip incompatible foreign scripts that break neural voices (e.g. Telugu in bn)."""
+    cleaned = normalize_tts_text(text)
+    if not cleaned:
+        return ""
+    base = (lang_code or "").split("-")[0].strip().lower()
+    if base == "bn":
+        cleaned = _NON_BN_INDIC_RE.sub(" ", cleaned)
+        cleaned = _CJK_HANGUL_TTS_RE.sub(" ", cleaned)
+        cleaned = re.sub(r"\s+([,?!।.])", r"\1", cleaned)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        if not any(ch.isalnum() for ch in cleaned):
+            return ""
+    return cleaned
+
+
+def _cap_edge_split_parts(parts: list[str], max_parts: int = 12) -> list[str]:
+    """Merge consecutive parts so split synthesis stays bounded without dropping text."""
+    if len(parts) <= max_parts or max_parts < 1:
+        return parts
+    group_size = (len(parts) + max_parts - 1) // max_parts
+    return [
+        " ".join(parts[i : i + group_size]).strip()
+        for i in range(0, len(parts), group_size)
+        if any(p.strip() for p in parts[i : i + group_size])
+    ]
 
 
 @dataclass
@@ -630,9 +668,9 @@ class EdgeTTSProvider(TTSProvider):
     _MIN_CONNECT_GAP_S = 0.09
 
     def __init__(self, concurrency: int = 3) -> None:
-        apply_ssl_env_for_windows()
         self._concurrency = max(1, int(concurrency))
         self._loop = asyncio.new_event_loop()
+        self._io_executor = DaemonThreadPool(max_workers=4, thread_name_prefix="EdgeTTSExec")
         self._loop_ready = threading.Event()
         self._loop_stopped = threading.Event()
         self._closed = False
@@ -645,6 +683,8 @@ class EdgeTTSProvider(TTSProvider):
         self._thread.start()
 
     def _run_loop(self) -> None:
+        # Resolve certifi / SSL_CERT_FILE off the GUI thread so startup stays instant on Windows/Linux.
+        apply_ssl_env_for_windows()
         asyncio.set_event_loop(self._loop)
         self._sem = asyncio.Semaphore(self._concurrency)
         self._pace_lock = asyncio.Lock()
@@ -665,12 +705,17 @@ class EdgeTTSProvider(TTSProvider):
                 self._loop.run_until_complete(self._loop.shutdown_asyncgens())
             except Exception:
                 pass
-            shutdown_exec = getattr(self._loop, "shutdown_default_executor", None)
-            if callable(shutdown_exec):
-                try:
-                    self._loop.run_until_complete(shutdown_exec())
-                except Exception:
-                    pass
+            try:
+                self._io_executor.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
+            if getattr(self._loop, "_default_executor", None) is not None:
+                shutdown_exec = getattr(self._loop, "shutdown_default_executor", None)
+                if callable(shutdown_exec):
+                    try:
+                        self._loop.run_until_complete(asyncio.wait_for(shutdown_exec(), timeout=0.5))
+                    except Exception:
+                        pass
             try:
                 if not self._loop.is_closed():
                     self._loop.close()
@@ -829,10 +874,11 @@ class EdgeTTSProvider(TTSProvider):
         volume: str,
         part_timeout_s: float,
         cancel_token: CancellationToken | None,
+        max_tries: int = 2,
     ) -> bytes:
-        """Synthesize one Edge TTS piece directly to MP3 bytes with WordBoundary and 1 quick local retry."""
+        """Synthesize one Edge TTS piece directly to MP3 bytes with WordBoundary and bounded local retry."""
         last_exc: Exception | None = None
-        for sub_try in range(2):
+        for sub_try in range(max(1, int(max_tries))):
             if self._closed or (cancel_token is not None and cancel_token.is_cancelled):
                 raise CancelledError("EdgeTTS synthesis cancelled")
             try:
@@ -928,6 +974,7 @@ class EdgeTTSProvider(TTSProvider):
                         tried_sentence_split = True
                     else:
                         tried_clause_split = True
+                    split_parts = _cap_edge_split_parts(split_parts, max_parts=12)
                     part_chunks: list[bytes] = []
                     async with self._sem:
                         for seg_part in split_parts:
@@ -942,10 +989,15 @@ class EdgeTTSProvider(TTSProvider):
                                     volume=safe_vol,
                                     part_timeout_s=part_to,
                                     cancel_token=cancel_token,
+                                    max_tries=1,
                                 )
                                 part_chunks.append(b_part)
                             except Exception as part_exc:
-                                sub_clauses = _split_tts_clauses(seg_part) if is_sentence_mode else []
+                                sub_clauses = (
+                                    _cap_edge_split_parts(_split_tts_clauses(seg_part), max_parts=6)
+                                    if is_sentence_mode
+                                    else []
+                                )
                                 if sub_clauses:
                                     logger.debug(
                                         "EdgeTTS single sentence failed (%s); breaking into %d clauses.",
@@ -965,13 +1017,17 @@ class EdgeTTSProvider(TTSProvider):
                                                     sub_c, attempt_timeout_s
                                                 ),
                                                 cancel_token=cancel_token,
+                                                max_tries=1,
                                             )
                                         )
                                 else:
                                     raise
                     pause_gap = 0.10 if is_sentence_mode else 0.0
-                    raw_mp3 = await asyncio.to_thread(
-                        _concat_mp3_bytes_parts, ffmpeg, part_chunks, inter_pause_s=pause_gap
+                    raw_mp3 = await self._loop.run_in_executor(
+                        self._io_executor,
+                        functools.partial(
+                            _concat_mp3_bytes_parts, ffmpeg, part_chunks, inter_pause_s=pause_gap
+                        ),
                     )
                     self._validate_mp3_bytes_complete(raw_mp3, text, safe_rate)
                 else:
@@ -996,7 +1052,9 @@ class EdgeTTSProvider(TTSProvider):
 
                 if self._closed or (cancel_token is not None and cancel_token.is_cancelled):
                     raise CancelledError("EdgeTTS synthesis cancelled")
-                raw_mp3 = await asyncio.to_thread(_trim_mp3_bytes_silence, raw_mp3)
+                raw_mp3 = await self._loop.run_in_executor(
+                    self._io_executor, _trim_mp3_bytes_silence, raw_mp3
+                )
                 if self._closed or (cancel_token is not None and cancel_token.is_cancelled):
                     raise CancelledError("EdgeTTS synthesis cancelled")
                 dur = measure_mp3_bytes_duration(raw_mp3)
@@ -1140,7 +1198,7 @@ class EdgeTTSProvider(TTSProvider):
     ) -> tuple[str, bytes, float]:
         if cancel_token is not None:
             cancel_token.raise_if_cancelled()
-        cleaned = normalize_tts_text(text)
+        cleaned = sanitize_tts_text_for_lang(text, "bn" if voice.lower().startswith("bn-") else None)
         if not cleaned:
             raise ValueError("Empty text after normalization")
         safe_rate = self._sanitize_rate_vol(rate)
@@ -1345,12 +1403,15 @@ class EdgeTTSProvider(TTSProvider):
                                     else:
                                         raise
                         pause_gap = 0.10 if is_sentence_mode else 0.0
-                        await asyncio.to_thread(
-                            _invoke_concat_mp3_parts,
-                            ffmpeg,
-                            part_paths,
-                            tmp_path,
-                            inter_pause_s=pause_gap,
+                        await self._loop.run_in_executor(
+                            self._io_executor,
+                            functools.partial(
+                                _invoke_concat_mp3_parts,
+                                ffmpeg,
+                                part_paths,
+                                tmp_path,
+                                inter_pause_s=pause_gap,
+                            ),
                         )
                     finally:
                         for p in part_paths:
@@ -1373,7 +1434,7 @@ class EdgeTTSProvider(TTSProvider):
 
                 if self._closed or (cancel_token is not None and cancel_token.is_cancelled):
                     raise CancelledError("EdgeTTS synthesis cancelled")
-                await asyncio.to_thread(_trim_mp3_silence, tmp_path)
+                await self._loop.run_in_executor(self._io_executor, _trim_mp3_silence, tmp_path)
                 if self._closed or (cancel_token is not None and cancel_token.is_cancelled):
                     raise CancelledError("EdgeTTS synthesis cancelled")
                 dur = measure_mp3_duration(tmp_path)
@@ -1461,7 +1522,7 @@ class EdgeTTSProvider(TTSProvider):
     ) -> tuple[Path, float]:
         if cancel_token is not None:
             cancel_token.raise_if_cancelled()
-        cleaned = normalize_tts_text(text)
+        cleaned = sanitize_tts_text_for_lang(text, "bn" if voice.lower().startswith("bn-") else None)
         if not cleaned:
             raise ValueError("Empty text after normalization")
         safe_rate = self._sanitize_rate_vol(rate)
@@ -1529,11 +1590,9 @@ class MithiProvider:
     def get_optimal_threads() -> int:
         """Return optimal PyTorch CPU thread count.
         On hybrid P-core/E-core CPUs (e.g. Intel 12th-14th Gen) and high-core CPUs,
-        oversubscribing threads across E-cores causes OpenMP barrier latency.
-        The empirical sweet spot for PyTorch audio/transformer CPU inference is 4 to 6 threads."""
+        oversubscribing threads causes OpenMP barrier latency and starves Whisper/UI/video.
+        Cap at 4 threads when running alongside the dubbing pipeline."""
         count = os.cpu_count() or 4
-        if count >= 8:
-            return 6
         return max(1, min(count, 4))
 
     def _ensure_loaded(self):
@@ -1560,12 +1619,22 @@ class MithiProvider:
             return model
 
     @classmethod
-    def unload(cls) -> None:
+    def unload(cls, *, non_blocking: bool = False) -> bool:
         """Release cached in-process PyTorch Mithi weights from RAM."""
-        with cls._lock:
-            had_model = cls._model is not None
-            cls._model = None
-            cls._loaded_dir = ""
+        if non_blocking:
+            if not cls._lock.acquire(blocking=False):
+                return False
+            try:
+                had_model = cls._model is not None
+                cls._model = None
+                cls._loaded_dir = ""
+            finally:
+                cls._lock.release()
+        else:
+            with cls._lock:
+                had_model = cls._model is not None
+                cls._model = None
+                cls._loaded_dir = ""
         if had_model:
             gc.collect()
             try:
@@ -1575,6 +1644,7 @@ class MithiProvider:
                     torch.cuda.empty_cache()
             except Exception:
                 pass
+        return had_model
 
     @classmethod
     def patch_model_dir(cls, model_dir: Path) -> None:
@@ -2110,7 +2180,7 @@ class AutoTTSProvider:
         """Synthesize and store audio directly inside the single DB container (0 external files)."""
         if cancel_token is not None:
             cancel_token.raise_if_cancelled()
-        cleaned = normalize_tts_text(text)
+        cleaned = sanitize_tts_text_for_lang(text, lang_code)
         if not cleaned:
             raise ValueError("Empty text after normalization")
 
@@ -2212,7 +2282,7 @@ class AutoTTSProvider:
     ) -> tuple[Path, float]:
         if cancel_token is not None:
             cancel_token.raise_if_cancelled()
-        cleaned = normalize_tts_text(text)
+        cleaned = sanitize_tts_text_for_lang(text, lang_code)
         if not cleaned:
             raise ValueError("Empty text after normalization")
 

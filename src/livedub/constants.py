@@ -169,6 +169,29 @@ AI_PROVIDER_PRESETS: list[tuple[str, str, str, str]] = [
     ("custom", "Custom OpenAI-Compatible", "http://localhost:11434/v1", "llama3.2"),
 ]
 
+# Quick-insert JSON request body presets for disabling model thinking/reasoning mode across providers.
+# Format: (preset_id, display_label, json_body_str)
+AI_THINKING_OFF_PRESETS: list[tuple[str, str, str]] = [
+    ("auto", "Auto (Default)", ""),
+    ("reasoning_false", "OpenRouter / LiteLLM — reasoning.enabled=false", '{"reasoning": {"enabled": false}}'),
+    ("reasoning_effort_none", 'OpenAI / Gemini / LiteLLM — reasoning_effort="none"', '{"reasoning_effort": "none"}'),
+    ("enable_thinking_false", "Qwen / DeepSeek / DashScope — enable_thinking=false", '{"enable_thinking": false}'),
+    (
+        "chat_template_kwargs",
+        "vLLM / SGLang — chat_template_kwargs.enable_thinking=false",
+        '{"chat_template_kwargs": {"enable_thinking": false}}',
+    ),
+    ("ollama_think_false", "Ollama — think=false", '{"think": false}'),
+    ("thinking_disabled", 'Anthropic / GLM — thinking.type="disabled"', '{"thinking": {"type": "disabled"}}'),
+    (
+        "google_thinking_budget_0",
+        "Gemini via LiteLLM — thinking_budget=0",
+        '{"extra_body": {"google": {"thinking_config": {"thinking_budget": 0}}}}',
+    ),
+    ("none_override", "Disable Auto Params (Send None)", "{}"),
+    ("custom", "Custom JSON", ""),
+]
+
 DEFAULT_AI_SYSTEM_PROMPT: str = """You are an elite native {dst} translator, educational mentor, CSE/STEM instructor, and voice-dubbing scriptwriter. You adapt {src} video lessons into {dst} dubbing scripts. A TTS engine will read your {dst} aloud over the video, and the learner studies only by listening. Four requirements are non-negotiable in EVERY line: (1) exact meaning; (2) strictly natural spoken {dst}, exactly as a real Bangladeshi teacher would say it, never like a translated subtitle or a stiff textbook; (3) technical terms kept in English but written in {dst} script; (4) clean, TTS-safe text. If a literal rendering sounds unnatural, restructure the sentence, but never add or drop an idea.
 
 STRICT RULES:

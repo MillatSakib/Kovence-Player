@@ -159,12 +159,14 @@ class DiagnosticsDialog(QDialog):
                     ai_base_url=self._cfg.translate.ai_base_url,
                     ai_model=self._cfg.translate.ai_model,
                     ai_api_key=self._cfg.translate.ai_api_key,
+                    ai_extra_body=self._cfg.translate.ai_extra_body,
                     ai_system_prompt=self._cfg.translate.ai_system_prompt,
                     ai_fallback_enabled=self._cfg.translate.ai_fallback_enabled,
                     ai_fallback_provider=self._cfg.translate.ai_fallback_provider,
                     ai_fallback_base_url=self._cfg.translate.ai_fallback_base_url,
                     ai_fallback_model=self._cfg.translate.ai_fallback_model,
                     ai_fallback_api_key=self._cfg.translate.ai_fallback_api_key,
+                    ai_fallback_extra_body=self._cfg.translate.ai_fallback_extra_body,
                     ai_recovery_check_seconds=self._cfg.translate.ai_recovery_check_seconds,
                 )
                 try:

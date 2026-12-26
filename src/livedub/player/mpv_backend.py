@@ -485,6 +485,9 @@ class MpvBackend(QObject):
                 mt = getattr(b._mpv, "media_title", None)
                 if mt:
                     b._media_title = str(mt)
+                ap = getattr(b._mpv, "pause", None)
+                if ap is not None and (time.monotonic() - b._pause_write_ts) >= 0.25:
+                    b._paused = bool(ap)
             except Exception:
                 pass
             b.file_loaded.emit()
@@ -614,6 +617,7 @@ class MpvBackend(QObject):
             self._pending_load = (src, False, spos)
             self._paused = False
             self._eof_reached = False
+            self.pause_changed.emit(False)
             return
         try:
             self._ensure_alive()
@@ -631,6 +635,7 @@ class MpvBackend(QObject):
             src, _spaused, spos = self._pending_load
             self._pending_load = (src, True, spos)
             self._paused = True
+            self.pause_changed.emit(True)
             return
         try:
             self._paused = True
@@ -643,8 +648,10 @@ class MpvBackend(QObject):
         self._pause_write_ts = time.monotonic()
         if self._pending_load is not None:
             src, spaused, spos = self._pending_load
-            self._pending_load = (src, not spaused, spos)
-            self._paused = not spaused
+            new_paused = not spaused
+            self._pending_load = (src, new_paused, spos)
+            self._paused = new_paused
+            self.pause_changed.emit(new_paused)
             return
         try:
             self._ensure_alive()

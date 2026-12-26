@@ -2465,7 +2465,7 @@ def test_fit_mp3_to_target_duration_and_errpool_fallback_order(tmp_path, monkeyp
     assert cache.get_tts_clip("k_fit")[1] == 10.2
 
     cfg = AppConfig()
-    cfg.tts.engine = "edge"
+    cfg.tts.engine = "auto"
     cfg.tts.voice = "bn-BD-PradeepNeural"
     timeline = DubTimeline()
     pipe = DubPipeline(cfg, cache, EdgeTTSProvider(concurrency=1), timeline, tmp_path / "models")
@@ -2480,6 +2480,12 @@ def test_fit_mp3_to_target_duration_and_errpool_fallback_order(tmp_path, monkeyp
         assert s0.get("override_rate") == "+0%"
         assert s1.get("override_voice") == "bn-IN-BashkarNeural"
         assert s2.get("override_engine") == "mithi"
+        # Explicit edge mode must never silently spin up offline Mithi PyTorch model
+        cfg.tts.engine = "edge"
+        assert pool._strategy_for_attempt(seg, 1).get("override_engine") != "mithi"
+        assert pool._strategy_for_attempt(seg, 2).get("override_engine") != "mithi"
+        assert pool._strategy_for_attempt(seg, 3).get("override_engine") != "mithi"
+        cfg.tts.engine = "auto"
 
         def _spy_synth_cached(_c, _txt, *_a, **kw):
             seen_synth_kwargs.append(dict(kw))
@@ -3249,6 +3255,978 @@ def test_auto_tts_thread_local_effective_rate_tracks_fit(tmp_path, monkeypatch):
     finally:
         edge.shutdown()
         cache.close()
+
+
+def test_mymemory_normalizes_iso_codes_and_splits_long_queries(monkeypatch):
+    import deep_translator
+    from livedub.dub.translate import MyMemoryTranslatorProvider
+
+    calls: list[tuple[str, str, str]] = []
+
+    class _FakeMM:
+        def __init__(self, source, target):
+            self.source = source
+            self.target = target
+
+        def translate(self, text):
+            calls.append((self.source, self.target, text))
+            return f"bn:{len(text)}"
+
+    monkeypatch.setattr(deep_translator, "MyMemoryTranslator", _FakeMM)
+    prov = MyMemoryTranslatorProvider()
+
+    res_short = prov.translate(["Hello world"], "en", "bn")
+    assert len(res_short) == 1
+    assert calls[0][0] == "en-GB" and calls[0][1] == "bn-IN"
+
+    calls.clear()
+    long_txt = ("Docker builds containers reliably. " * 22).strip()
+    assert len(long_txt) > 500
+    res_long = prov.translate([long_txt], "auto", "bn")
+    assert len(res_long) == 1
+    assert len(calls) >= 2
+    assert all(c[0] == "en-GB" and c[1] == "bn-IN" and len(c[2]) <= 450 for c in calls)
+
+
+def test_ai_probe_timeout_single_shot_free_reasoning_off_and_single_sentence_split(monkeypatch):
+    import requests
+    from livedub.dub import translate as tr_mod
+
+    fake_now = [100.0]
+    monkeypatch.setattr(tr_mod.time, "monotonic", lambda: fake_now[0])
+
+    prov = AITranslatorProvider(
+        ai_provider="custom",
+        base_url="https://litellm.example.com",
+        model="mimo-v2.6-flash:free",
+        api_key="k",
+        timeout_s=20,
+        fallback_enabled=True,
+        fallback_ai_provider="custom",
+        fallback_base_url="https://litellm.example.com",
+        fallback_model="groq/openai/gpt-oss-120b",
+        fallback_api_key="k",
+        recovery_check_s=30,
+        min_request_gap_s=0.0,
+    )
+
+    # Single-line response split into 2 Bangla sentences must join cleanly instead of raising ValueError
+    assert prov._parse_json_translations('{"translations": ["প্রথম অংশ।", "দ্বিতীয় অংশ।"]}', 1) == [
+        "প্রথম অংশ। দ্বিতীয় অংশ।"
+    ]
+
+    seen: list[tuple[str, int, dict]] = []
+    mode = {"primary": "timeout"}
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        seen.append((json["model"], int(timeout), dict(json)))
+        if json["model"] == "mimo-v2.6-flash:free":
+            if mode["primary"] == "timeout":
+                raise requests.exceptions.ReadTimeout("timed out")
+            return _make_openai_resp(["প্রাইমারি সুস্থ!"])
+        return _make_openai_resp(["ফলব্যাক উত্তর।"])
+
+    with (
+        patch.object(prov._session, "post", side_effect=fake_post),
+        patch("livedub.dub.translate._sleep_or_cancel", lambda *_a, **_kw: None),
+    ):
+        # First call hits normal timeout twice -> enters 30s cooldown, fallback serves
+        assert prov.translate(["First"], "en", "bn") == ["ফলব্যাক উত্তর।"]
+        assert any(p.get("reasoning") == {"enabled": False} for m, _to, p in seen if m == "mimo-v2.6-flash:free")
+
+        # Advance past cooldown; probe must use >= 30s timeout and only 1 attempt on timeout (not 10s or double retry)
+        seen.clear()
+        fake_now[0] = 135.0
+        assert prov.translate(["Probe down"], "en", "bn") == ["ফলব্যাক উত্তর।"]
+        primary_probes = [(to, p) for m, to, p in seen if m == "mimo-v2.6-flash:free"]
+        assert len(primary_probes) == 1
+        assert primary_probes[0][0] >= 30
+
+        # Advance past 60s backoff; healthy primary recovers smoothly on first probe
+        seen.clear()
+        mode["primary"] = "ok"
+        fake_now[0] = 200.0
+        assert prov.translate(["Probe ok"], "en", "bn") == ["প্রাইমারি সুস্থ!"]
+        assert prov._primary_failures == 0
+
+
+def test_untranslated_fallback_never_poisons_dub_state_sidecar_or_in_mem_resume(tmp_path: Path):
+    import json
+    from livedub.dub import pipeline as pipe_mod
+
+    vid = tmp_path / "lecture.mp4"
+    vid.write_bytes(b"0" * 4096)
+    cfg = AppConfig()
+    cfg.dub.source_language = "en"
+    cfg.dub.target_language = "bn"
+    cfg.translate.provider = "ai"
+    cfg.translate.ai_api_key = "test-key"
+
+    cache = CacheManager(tmp_path / "cache")
+    tl = DubTimeline()
+    tts = MagicMock(spec=EdgeTTSProvider)
+    pipe = DubPipeline(cfg, cache, tts, tl, tmp_path / "models")
+    try:
+        fp = pipe_mod.compute_file_fingerprint(str(vid))
+        owner = pipe._compute_owner_key(fp, 0)
+        pipe._state_owner_key = owner
+        pipe._file_fingerprint = fp
+        pipe._file_path = str(vid)
+        pipe._duration = 30.0
+        pipe._detected_src_lang = "en"
+
+        seg = DubSegment(
+            id=tl.allocate_id(),
+            src_start=1.0,
+            src_end=6.0,
+            src_text="Typically DevOps engineers prepare the Docker file for deployment.",
+        )
+        tl.add_segments([seg])
+        pipe._asr_coverage.add_interval(0.0, 30.0)
+
+        # Simulate total translation outage -> fallback returns English source text and marks untranslated_fallback
+        with patch("livedub.dub.pipeline.CachedTranslator.translate_batch", side_effect=RuntimeError("all down")):
+            res = pipe._translate_batch_only(pipe._active_range_ctxs[0] if pipe._active_range_ctxs else _RangeTranslateContext(), [seg], "en", 0, CancellationToken(0))
+        assert res == [seg.src_text]
+        assert seg.untranslated_fallback is True
+
+        # Even if TTS succeeded in-session, _finalize_sidecar_and_export must NOT mark complete or export .dub.opus
+        seg.dst_text = res[0]
+        seg.status = "ready"
+        seg.clip_key = "fake_clip_key"
+        cache.put_tts_bytes("fake_clip_key", b"ID3" + (b"\x00" * 1024), 4.0)
+        pipe._coverage.add_interval(0.0, 30.0)
+        pipe._translated_coverage.add_interval(0.0, 30.0)
+
+        sidecar = pipe._dub_sidecar_path(str(vid))
+        opus = pipe_mod.dub_audio_sidecar_path(str(vid))
+        with patch.object(pipe, "_maybe_export_dub_audio") as mock_export:
+            pipe._finalize_sidecar_and_export(0, CancellationToken(0), sidecar)
+            mock_export.assert_not_called()
+        assert opus is None or not opus.exists()
+        assert sidecar is not None and sidecar.exists()
+        assert pipe._load_dub_sidecar(sidecar, "bn", duration=30.0, require_complete=True) is None
+
+        # Pre-generated opus self-heal guard must flag poisoned dub_state as needing regeneration
+        assert pipe.has_corrupt_saved_clips(str(vid), 30.0, 0) is True
+
+        # Re-open in fresh pipeline -> poisoned segment resets to pending and strips ready/translated coverage
+        tl2 = DubTimeline()
+        pipe2 = DubPipeline(cfg, cache, tts, tl2, tmp_path / "models")
+        try:
+            saved = cache.get_dub_state(pipe_mod.make_dub_state_key(*owner))
+            assert saved is not None and saved["complete"] is False
+            pipe2._state_owner_key = owner
+            assert pipe2._restore_state_from_dict_locked(saved, 0.0) is True
+            restored = tl2.get_all()[0]
+            assert restored.status == "pending"
+            assert restored.dst_text is None
+            assert restored.untranslated_fallback is False
+            # Silent lead-in [0.0, 1.0) before the segment may stay covered,
+            # but the poisoned segment span [1.0, 6.0) MUST be uncovered for healing.
+            assert not pipe2._coverage.is_covered(1.0, 6.0)
+            assert not pipe2._translated_coverage.is_covered(1.0, 6.0)
+        finally:
+            pipe2._post_executor.shutdown(wait=False)
+            pipe2._tts_executor.shutdown(wait=False)
+
+        # Also test legacy poisoned dub_state (without explicit untranslated_fallback flag) & .dub sidecar
+        legacy_key = pipe_mod.make_dub_state_key(*owner)
+        legacy_payload = {
+            "version": 1,
+            "complete": True,
+            "duration": 30.0,
+            "target_language": "bn",
+            "detected_src_lang": "en",
+            "covered_intervals": [[0.0, 30.0]],
+            "translated_intervals": [[0.0, 30.0]],
+            "asr_covered_intervals": [[0.0, 30.0]],
+            "segments": [
+                {
+                    "src_start": 1.0,
+                    "src_end": 6.0,
+                    "src_text": "Typically DevOps engineers prepare the Docker file for deployment.",
+                    "dst_text": "Typically DevOps engineers prepare the Docker file for deployment.",
+                    "status": "ready",
+                    "clip_key": "fake_clip_key",
+                }
+            ],
+        }
+        cache.put_dub_state(legacy_key, legacy_payload)
+        sidecar.write_text(
+            json.dumps(
+                {
+                    "version": 3,
+                    "complete": True,
+                    "target_language": "bn",
+                    "source_language": "en",
+                    "duration": 30.0,
+                    "segments": legacy_payload["segments"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert pipe._load_dub_sidecar(sidecar, "bn", duration=30.0, require_complete=True) is None
+        assert pipe.has_corrupt_saved_clips(str(vid), 30.0, 0) is True
+    finally:
+        pipe._post_executor.shutdown(wait=False)
+        pipe._tts_executor.shutdown(wait=False)
+        cache.close()
+
+
+def test_progressive_translation_span_schedule():
+    from livedub.dub.pipeline import compute_progressive_translation_span
+
+    spans = [compute_progressive_translation_span(i) for i in range(6)]
+    assert spans == [20.0, 40.0, 80.0, 160.0, 160.0, 160.0]
+
+    custom = [compute_progressive_translation_span(i, first_window_s=15.0, max_span_s=120.0) for i in range(5)]
+    assert custom == [15.0, 30.0, 60.0, 120.0, 120.0]
+
+
+def test_ai_binary_split_alignment_preserves_exact_1_to_1_mapping():
+    import json as _json
+
+    prov = AITranslatorProvider(
+        ai_provider="custom",
+        base_url="https://litellm.example.com/v1",
+        model="deepseek-v4-flash:free",
+        api_key="test-key",
+        min_request_gap_s=0.0,
+    )
+    texts = [f"Sentence number {i}." for i in range(10)]
+    seen_counts: list[int] = []
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        user_msg = json["messages"][1]["content"]
+        # Count numbered input lines inside "---\n...\n---"
+        lines = [ln for ln in user_msg.splitlines() if ln.strip().startswith(tuple(f"{n}." for n in range(1, 20)))]
+        n = len(lines)
+        seen_counts.append(n)
+        resp = MagicMock()
+        resp.raise_for_status.return_value = None
+        if n == 10:
+            # Simulate an LLM accidentally merging two lines in a big batch (9 instead of 10)
+            payload = {"translations": [f"BN_BAD_{i}" for i in range(9)]}
+        else:
+            payload = {"translations": [f"BN_{ln}" for ln in lines]}
+        resp.json.return_value = {"choices": [{"message": {"content": _json.dumps(payload)}}]}
+        return resp
+
+    with (
+        patch.object(prov._session, "post", side_effect=fake_post),
+        patch("livedub.dub.translate._sleep_or_cancel", lambda *_a, **_kw: None),
+    ):
+        out = prov.translate(texts, "en", "bn", max_batch_size=10)
+
+    assert len(out) == 10
+    for i, item in enumerate(out):
+        assert f"Sentence number {i}." in item
+    # 1 oversized batch (+ 1 strict-format retry) that mismatched count -> bisected cleanly into 5 + 5
+    assert seen_counts == [10, 10, 5, 5]
+
+
+def test_ai_pipeline_progressive_batching_20_40_80_160_preserves_timestamps_and_order(tmp_path: Path, monkeypatch):
+    """AI mode escalates translation batches 20s -> 40s -> 80s -> 160s without dropping or shifting sentences."""
+    import numpy as np
+    from PySide6.QtCore import QCoreApplication
+    from livedub.dub import pipeline as pipe_mod
+    from livedub.dub.asr import ASRResult, ASREngine
+    from livedub.dub.sentences import Word
+
+    _ = QCoreApplication.instance() or QCoreApplication([])
+    cfg = AppConfig()
+    cfg.dub.source_language = "en"
+    cfg.dub.target_language = "bn"
+    cfg.dub.startup_window_seconds = 20
+    cfg.dub.buffer_seconds = 90
+    cfg.dub.continuous_processing = True
+    cfg.translate.provider = "ai"
+    cfg.translate.ai_api_key = "test-ai-key"
+
+    vid = tmp_path / "progressive_lecture.mp4"
+    vid.write_bytes(b"0" * 4096)
+    cache = CacheManager(tmp_path / "cache")
+    tl = DubTimeline()
+
+    # 36 distinct sentences spaced cleanly across 360.0s (one every 10.0s: [10k+0.5 .. 10k+8.0])
+    expected_catalog = [
+        (10.0 * k + 0.5, 10.0 * k + 8.0, f"Clause item{k:02d}.")
+        for k in range(36)
+    ]
+
+    class _CatalogASR:
+        is_loaded = True
+
+        def ensure_loaded(self, *_a, **_kw):
+            pass
+
+        def transcribe(self, pcm, time_offset=0.0, **_kw):
+            win_end = time_offset + len(pcm) / 16000.0
+            words: list[Word] = []
+            for idx, (s_t, e_t, _txt) in enumerate(expected_catalog):
+                if s_t >= (time_offset - 0.1) and e_t <= (win_end + 0.1):
+                    mid = 0.5 * (s_t + e_t)
+                    words.append(Word("Clause", s_t, mid - 0.1))
+                    words.append(Word(f"item{idx:02d}.", mid + 0.1, e_t))
+            return ASRResult(
+                words=words,
+                language="en",
+                language_probability=0.99,
+                raw_segments=[],
+            )
+
+    ai_batches: list[tuple[list[str], int | None]] = []
+
+    class _RecordingAITranslator(AITranslatorProvider):
+        def __init__(self):
+            super().__init__(
+                ai_provider="custom",
+                base_url="https://litellm.example.com/v1",
+                model="deepseek-v4-flash:free",
+                api_key="test-ai-key",
+                min_request_gap_s=0.0,
+            )
+
+        def translate(self, texts, src, dst, **kw):
+            ai_batches.append((list(texts), kw.get("max_batch_size")))
+            return [f"BN:{t}" for t in texts]
+
+    tts_lock = threading.Lock()
+    tts_texts: list[str] = []
+
+    class _RecordingAutoTTS:
+        def __init__(self):
+            self.edge = EdgeTTSProvider(concurrency=1)
+            self._mithi = type("M", (), {"is_available": staticmethod(lambda _l: False)})()
+            self.last_engine_used = "edge"
+
+        def synthesize_cached(self, _c, txt, *_a, **_kw):
+            with tts_lock:
+                tts_texts.append(txt)
+            p = tmp_path / f"tts_{abs(hash(txt))}_{threading.get_ident()}.mp3"
+            p.write_bytes(b"ID3" + (b"\x00" * 512))
+            return p, 1.5
+
+    monkeypatch.setattr(
+        pipe_mod,
+        "extract_audio_slice",
+        lambda _p, _s, dur, **_kw: np.full(max(1600, int(round(dur * 16000))), 0.05, dtype=np.float32),
+    )
+    monkeypatch.setattr(ASREngine, "instance", classmethod(lambda cls: _CatalogASR()))
+    monkeypatch.setattr(pipe_mod, "build_translator", lambda *_a, **_kw: _RecordingAITranslator())
+
+    auto_tts = _RecordingAutoTTS()
+    pipe = DubPipeline(cfg, cache, auto_tts.edge, tl, tmp_path / "models")
+    pipe._auto_tts = auto_tts  # type: ignore[assignment]
+    try:
+        pipe.start(str(vid), 360.0, start_pos=0.0, audio_track=0)
+        assert pipe._asr_thread is not None
+        pipe._asr_thread.join(timeout=20.0)
+        assert not pipe._asr_thread.is_alive()
+
+        real_segs = [s for s in tl.get_all() if s.src_text != "[Music]"]
+        assert len(real_segs) == len(expected_catalog)
+        for idx, seg in enumerate(real_segs):
+            exp_s, exp_e, exp_txt = expected_catalog[idx]
+            assert abs(seg.src_start - exp_s) < 1e-6
+            assert abs(seg.src_end - exp_e) < 1e-6
+            assert seg.src_text == exp_txt
+            assert seg.dst_text == f"BN:{exp_txt}"
+            assert seg.status == "ready"
+            if idx > 0:
+                assert real_segs[idx - 1].src_end <= seg.src_start
+
+        # Verify progressive batch consolidation: far fewer AI calls than 20s-per-call (36 segs in <= 7 calls),
+        # growing beyond startup (<= 3 segs) to ~160s chunks (>= 12 segs in one batch).
+        batch_sizes = [len(b) for b, _m in ai_batches]
+        assert len(ai_batches) <= 7
+        assert batch_sizes[0] <= 3
+        assert max(batch_sizes) >= 12
+        assert all(mb is not None and mb >= len(b) for b, mb in ai_batches)
+        assert len(tts_texts) == len(expected_catalog)
+    finally:
+        pipe.shutdown()
+        auto_tts.edge.shutdown()
+        cache.close()
+
+
+def test_ai_large_batch_scales_timeout_and_bisects_on_timeout():
+    import json as _json
+    import requests
+
+    prov = AITranslatorProvider(
+        ai_provider="custom",
+        base_url="https://litellm.example.com/v1",
+        model="deepseek-v4-flash:free",
+        api_key="test-key",
+        timeout_s=20,
+        fallback_enabled=True,
+        fallback_ai_provider="custom",
+        fallback_base_url="https://fallback.example.com/v1",
+        fallback_model="@cf/openai/gpt-oss-120b",
+        fallback_api_key="fb-key",
+        min_request_gap_s=0.0,
+    )
+    texts = [f"Sentence {i}." for i in range(12)]
+    seen: list[tuple[int, int]] = []
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        user_msg = json["messages"][1]["content"]
+        lines = [ln for ln in user_msg.splitlines() if ln.strip().startswith(tuple(f"{n}." for n in range(1, 20)))]
+        n = len(lines)
+        seen.append((n, int(timeout)))
+        if n == 12:
+            raise requests.exceptions.ReadTimeout("timed out after scaled timeout")
+        resp = MagicMock()
+        resp.raise_for_status.return_value = None
+        resp.json.return_value = {"choices": [{"message": {"content": _json.dumps({"translations": [f"BN_{ln}" for ln in lines]})}}]}
+        return resp
+
+    with (
+        patch.object(prov._session, "post", side_effect=fake_post),
+        patch.object(prov._fallback, "translate", side_effect=AssertionError("Google fallback should not run")),
+        patch("livedub.dub.translate._sleep_or_cancel", lambda *_a, **_kw: None),
+    ):
+        out = prov.translate(texts, "en", "bn", max_batch_size=18)
+
+    assert len(out) == 12
+    for i, item in enumerate(out):
+        assert f"Sentence {i}." in item
+    # 12-item call uses scaled timeout (35 + (12-6)*3 = 53s) and single-shot without double wait,
+    # then bisects into 6 + 6 cleanly with ZERO primary cooldown!
+    assert seen == [(12, 53), (6, 35), (6, 35)]
+    assert prov._primary_failures == 0
+    assert prov._cooldown_until == 0.0
+
+
+def test_ai_pipeline_limits_concurrent_ai_requests_to_one(tmp_path: Path, monkeypatch):
+    """In AI mode, DubPipeline must run 1 translation batch at a time so LiteLLM/Cloudflare are never 429-flooded."""
+    import numpy as np
+    from PySide6.QtCore import QCoreApplication
+    from livedub.dub import pipeline as pipe_mod
+    from livedub.dub.asr import ASRResult, ASREngine
+    from livedub.dub.sentences import Word
+
+    _ = QCoreApplication.instance() or QCoreApplication([])
+    cfg = AppConfig()
+    cfg.dub.source_language = "en"
+    cfg.dub.target_language = "bn"
+    cfg.dub.startup_window_seconds = 10
+    cfg.dub.buffer_seconds = 90
+    cfg.dub.continuous_processing = True
+    cfg.translate.provider = "ai"
+    cfg.translate.ai_api_key = "test-ai-key"
+
+    vid = tmp_path / "seq_ai.mp4"
+    vid.write_bytes(b"0" * 4096)
+    cache = CacheManager(tmp_path / "cache")
+    tl = DubTimeline()
+
+    catalog = [(8.0 * k + 0.4, 8.0 * k + 6.4, f"Point {k:02d}.") for k in range(10)]
+
+    class _SeqASR:
+        is_loaded = True
+
+        def ensure_loaded(self, *_a, **_kw):
+            pass
+
+        def transcribe(self, pcm, time_offset=0.0, **_kw):
+            win_end = time_offset + len(pcm) / 16000.0
+            words: list[Word] = []
+            for idx, (s_t, e_t, _txt) in enumerate(catalog):
+                if s_t >= (time_offset - 0.1) and e_t <= (win_end + 0.1):
+                    mid = 0.5 * (s_t + e_t)
+                    words.append(Word("Point", s_t, mid - 0.1))
+                    words.append(Word(f"{idx:02d}.", mid + 0.1, e_t))
+            return ASRResult(words=words, language="en", language_probability=0.99, raw_segments=[])
+
+    active_lock = threading.Lock()
+    active_tr = 0
+    max_active_tr = 0
+
+    class _ConcCheckAI(AITranslatorProvider):
+        def __init__(self):
+            super().__init__(
+                ai_provider="custom",
+                base_url="https://litellm.example.com/v1",
+                model="deepseek-v4-flash:free",
+                api_key="test-ai-key",
+                min_request_gap_s=0.0,
+            )
+
+        def translate(self, texts, src, dst, **kw):
+            nonlocal active_tr, max_active_tr
+            with active_lock:
+                active_tr += 1
+                max_active_tr = max(max_active_tr, active_tr)
+            try:
+                time.sleep(0.03)
+                return [f"BN:{t}" for t in texts]
+            finally:
+                with active_lock:
+                    active_tr -= 1
+
+    class _FastTTS:
+        def __init__(self):
+            self.edge = EdgeTTSProvider(concurrency=1)
+            self._mithi = type("M", (), {"is_available": staticmethod(lambda _l: False)})()
+            self.last_engine_used = "edge"
+
+        def synthesize_cached(self, _c, txt, *_a, **_kw):
+            p = tmp_path / f"f_{abs(hash(txt))}.mp3"
+            p.write_bytes(b"ID3" + (b"\x00" * 512))
+            return p, 1.0
+
+    monkeypatch.setattr(
+        pipe_mod,
+        "extract_audio_slice",
+        lambda _p, _s, dur, **_kw: np.full(max(1600, int(round(dur * 16000))), 0.05, dtype=np.float32),
+    )
+    monkeypatch.setattr(ASREngine, "instance", classmethod(lambda cls: _SeqASR()))
+    monkeypatch.setattr(pipe_mod, "build_translator", lambda *_a, **_kw: _ConcCheckAI())
+
+    tts = _FastTTS()
+    pipe = DubPipeline(cfg, cache, tts.edge, tl, tmp_path / "models")
+    pipe._auto_tts = tts  # type: ignore[assignment]
+    try:
+        pipe.start(str(vid), 80.0, start_pos=0.0, audio_track=0)
+        assert pipe._asr_thread is not None
+        pipe._asr_thread.join(timeout=15.0)
+        assert not pipe._asr_thread.is_alive()
+        assert max_active_tr == 1
+    finally:
+        pipe.shutdown()
+        tts.edge.shutdown()
+        cache.close()
+
+
+def test_ai_reasoning_budget_exhaustion_splits_without_retry():
+    import json as _json
+
+    prov = AITranslatorProvider(
+        ai_provider="custom",
+        base_url="https://litellm.example.com/v1",
+        model="deepseek-v4-flash:free",
+        api_key="test-key",
+        timeout_s=20,
+        min_request_gap_s=0.0,
+    )
+    texts = [f"Line {i}." for i in range(10)]
+    calls: list[int] = []
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        user_msg = json["messages"][1]["content"]
+        lines = [ln for ln in user_msg.splitlines() if ln.strip().startswith(tuple(f"{n}." for n in range(1, 20)))]
+        calls.append(len(lines))
+        resp = MagicMock()
+        resp.raise_for_status.return_value = None
+        if len(lines) == 10:
+            resp.json.return_value = {
+                "choices": [{
+                    "message": {
+                        "content": "The model used its entire max_tokens budget on reasoning and returned no answer."
+                    }
+                }]
+            }
+        else:
+            resp.json.return_value = {
+                "choices": [{"message": {"content": _json.dumps({"translations": [f"BN_{ln}" for ln in lines]})}}]
+            }
+        return resp
+
+    with patch.object(prov._session, "post", side_effect=fake_post):
+        out = prov.translate(texts, "en", "bn", max_batch_size=14)
+
+    assert len(out) == 10
+    for i, item in enumerate(out):
+        assert f"Line {i}." in item
+    # Must NOT retry the maxed-out 10-item call twice; bisects immediately into 5 + 5
+    assert calls == [10, 5, 5]
+
+
+def test_parse_ai_extra_body_and_custom_payload_merging(tmp_path: Path):
+    """Custom thinking-off JSON params parse flexibly, merge into OpenAI/Ollama/Anthropic payloads, and persist."""
+    import json as _json
+    from livedub.config import AppConfig, load_config, save_config
+    from livedub.dub.cache import CacheManager
+    from livedub.dub.pipeline import DubPipeline
+    from livedub.dub.timeline import DubTimeline
+    from livedub.dub.translate import parse_ai_extra_body
+    from livedub.dub.tts import EdgeTTSProvider
+
+    # 1. Parser accepts empty, full JSON object, brace-less snippet, empty {}, and rejects invalid/non-object
+    assert parse_ai_extra_body("") == (None, None)
+    assert parse_ai_extra_body("   ") == (None, None)
+    assert parse_ai_extra_body('{"enable_thinking": false}') == ({"enable_thinking": False}, None)
+    assert parse_ai_extra_body('"reasoning_effort": "none"') == ({"reasoning_effort": "none"}, None)
+    assert parse_ai_extra_body('{"chat_template_kwargs": {"enable_thinking": false}}') == (
+        {"chat_template_kwargs": {"enable_thinking": False}},
+        None,
+    )
+    assert parse_ai_extra_body("{}") == ({}, None)
+    parsed_bad, err_bad = parse_ai_extra_body("{bad json")
+    assert parsed_bad is None and err_bad is not None
+    parsed_arr, err_arr = parse_ai_extra_body("[1, 2, 3]")
+    assert parsed_arr is None and err_arr is not None
+
+    # 2. OpenAI-compat custom JSON overrides auto reasoning injection & protects messages
+    seen_payloads: list[tuple[str, dict]] = []
+
+    def _ok_openai(url, headers=None, json=None, timeout=None):
+        seen_payloads.append((url, dict(json)))
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.raise_for_status.return_value = None
+        resp.json.return_value = {
+            "choices": [{"message": {"content": _json.dumps({"translations": ["হ্যালো"]})}}]
+        }
+        return resp
+
+    prov_custom = AITranslatorProvider(
+        ai_provider="custom",
+        base_url="https://litellm.example.com/v1",
+        model="qwen3:free",
+        api_key="k",
+        min_request_gap_s=0.0,
+        extra_body='{"enable_thinking": false, "chat_template_kwargs": {"enable_thinking": false}, "messages": "ignored"}',
+    )
+    try:
+        with patch.object(prov_custom._session, "post", side_effect=_ok_openai):
+            assert prov_custom.translate(["Hello"], "en", "bn") == ["হ্যালো"]
+    finally:
+        prov_custom.close()
+    assert len(seen_payloads) == 1
+    p_custom = seen_payloads[0][1]
+    assert p_custom["enable_thinking"] is False
+    assert p_custom["chat_template_kwargs"] == {"enable_thinking": False}
+    assert "reasoning" not in p_custom  # explicit custom JSON disables auto reasoning injection
+    assert isinstance(p_custom["messages"], list)  # messages protected from overwrite
+
+    # 3. Explicit `{}` suppresses auto `reasoning` even on `:free` / OpenRouter endpoints
+    seen_payloads.clear()
+    prov_empty_obj = AITranslatorProvider(
+        ai_provider="openrouter",
+        base_url="https://openrouter.ai/api/v1",
+        model="deepseek/deepseek-r1:free",
+        api_key="k",
+        min_request_gap_s=0.0,
+        extra_body="{}",
+    )
+    try:
+        with patch.object(prov_empty_obj._session, "post", side_effect=_ok_openai):
+            assert prov_empty_obj.translate(["Hello"], "en", "bn") == ["হ্যালো"]
+    finally:
+        prov_empty_obj.close()
+    assert "reasoning" not in seen_payloads[0][1]
+
+    # 4. Local Ollama /api/chat deep-merges `options` without losing `num_ctx` and accepts `think: false`
+    seen_payloads.clear()
+
+    def _ok_ollama(url, headers=None, json=None, timeout=None):
+        seen_payloads.append((url, dict(json)))
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.raise_for_status.return_value = None
+        resp.json.return_value = {"message": {"content": _json.dumps({"translations": ["হ্যালো"]})}}
+        return resp
+
+    prov_ollama = AITranslatorProvider(
+        ai_provider="custom",
+        base_url="http://localhost:11434/v1",
+        model="qwen3:8b",
+        api_key="",
+        min_request_gap_s=0.0,
+        extra_body='{"think": false, "options": {"num_predict": 1024}}',
+    )
+    try:
+        with patch.object(prov_ollama._session, "post", side_effect=_ok_ollama):
+            assert prov_ollama.translate(["Hello"], "en", "bn") == ["হ্যালো"]
+    finally:
+        prov_ollama.close()
+    assert seen_payloads[0][0].endswith("/api/chat")
+    assert seen_payloads[0][1]["think"] is False
+    assert seen_payloads[0][1]["options"]["num_predict"] == 1024
+    assert seen_payloads[0][1]["options"]["num_ctx"] >= 8192
+
+    # 5. Anthropic /messages merges custom thinking-off JSON
+    seen_payloads.clear()
+
+    def _ok_anthropic(url, headers=None, json=None, timeout=None):
+        seen_payloads.append((url, dict(json)))
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.raise_for_status.return_value = None
+        resp.json.return_value = {
+            "content": [{"type": "text", "text": _json.dumps({"translations": ["হ্যালো"]})}]
+        }
+        return resp
+
+    prov_anth = AITranslatorProvider(
+        ai_provider="anthropic",
+        base_url="https://api.anthropic.com/v1",
+        model="claude-3-7-sonnet",
+        api_key="k",
+        min_request_gap_s=0.0,
+        extra_body='{"thinking": {"type": "disabled"}}',
+    )
+    try:
+        with patch.object(prov_anth._session, "post", side_effect=_ok_anthropic):
+            assert prov_anth.translate(["Hello"], "en", "bn") == ["হ্যালো"]
+    finally:
+        prov_anth.close()
+    assert seen_payloads[0][1]["thinking"] == {"type": "disabled"}
+
+    # 6. Fallback AI endpoint uses its own independent fallback_extra_body
+    seen_payloads.clear()
+
+    def _fail_primary_ok_fallback(url, headers=None, json=None, timeout=None):
+        seen_payloads.append((url, dict(json)))
+        resp = MagicMock()
+        if "primary.example" in url:
+            resp.status_code = 500
+            resp.raise_for_status.side_effect = RuntimeError("primary down")
+            return resp
+        resp.status_code = 200
+        resp.raise_for_status.return_value = None
+        resp.json.return_value = {
+            "choices": [{"message": {"content": _json.dumps({"translations": ["হ্যালো"]})}}]
+        }
+        return resp
+
+    prov_fb = AITranslatorProvider(
+        ai_provider="custom",
+        base_url="https://primary.example/v1",
+        model="m-primary",
+        api_key="k1",
+        extra_body='{"reasoning_effort": "none"}',
+        fallback_enabled=True,
+        fallback_ai_provider="custom",
+        fallback_base_url="https://fallback.example/v1",
+        fallback_model="m-fallback",
+        fallback_api_key="k2",
+        fallback_extra_body='{"think": false}',
+        min_request_gap_s=0.0,
+    )
+    try:
+        with patch.object(prov_fb._session, "post", side_effect=_fail_primary_ok_fallback):
+            assert prov_fb.translate(["Hello"], "en", "bn") == ["হ্যালো"]
+    finally:
+        prov_fb.close()
+    fb_reqs = [p for u, p in seen_payloads if "fallback.example" in u]
+    assert fb_reqs and fb_reqs[0].get("think") is False and "reasoning_effort" not in fb_reqs[0]
+
+    # 7. Config save/load persistence + pipeline config signature invalidation
+    cfg = AppConfig()
+    cfg.translate.ai_extra_body = '{"enable_thinking": false}'
+    cfg.translate.ai_fallback_extra_body = '{"think": false}'
+    cfg_file = tmp_path / "cfg.json"
+    save_config(cfg, cfg_file)
+    reloaded = load_config(cfg_file)
+    assert reloaded.translate.ai_extra_body == '{"enable_thinking": false}'
+    assert reloaded.translate.ai_fallback_extra_body == '{"think": false}'
+
+    cache = CacheManager(tmp_path / "cache")
+    tts = EdgeTTSProvider(concurrency=1)
+    pipe = DubPipeline(reloaded, cache, tts, DubTimeline(), tmp_path / "models")
+    try:
+        sig1 = pipe._translator_config_sig()
+        reloaded.translate.ai_extra_body = '{"reasoning_effort": "none"}'
+        sig2 = pipe._translator_config_sig()
+        assert sig1 != sig2
+    finally:
+        pipe.shutdown()
+        tts.shutdown()
+        cache.close()
+
+
+def test_asr_anti_stall_kwargs_and_niche_rescue():
+    import numpy as np
+
+    from livedub.dub.asr import ASREngine
+
+    calls: list[dict[str, object]] = []
+
+    class _FakeWord:
+        def __init__(self, w, s, e):
+            self.word, self.start, self.end, self.probability = w, s, e, 0.9
+
+    class _FakeSeg:
+        def __init__(self, text, s, e, avg_lp, cr=1.2):
+            self.text, self.start, self.end = text, s, e
+            self.no_speech_prob, self.avg_logprob, self.compression_ratio = 0.05, avg_lp, cr
+            self.words = [_FakeWord(tok, s + i * 0.3, s + i * 0.3 + 0.25) for i, tok in enumerate(text.split())]
+
+    class _FakeInfo:
+        def __init__(self, lang, prob, probs):
+            self.language, self.language_probability, self.all_language_probs = lang, prob, probs
+
+    class _FakeModel:
+        def transcribe(self, _pcm, **kw):
+            calls.append(dict(kw))
+            if kw.get("language") is None:
+                return (
+                    iter([_FakeSeg("ˋ ˋ ˋ ˋ ˇ broken", 0.0, 4.0, -1.2, cr=3.0)]),
+                    _FakeInfo("as", 0.48, [("as", 0.48), ("en", 0.34), ("bn", 0.11)]),
+                )
+            assert kw["language"] == "en"
+            return (
+                iter([_FakeSeg("Welcome to the hacking lab.", 0.0, 3.0, -0.25, cr=1.1)]),
+                _FakeInfo("en", 0.99, [("en", 0.99)]),
+            )
+
+    eng = ASREngine()
+    eng._model = _FakeModel()
+    streamed: list[str] = []
+    res = eng.transcribe(
+        np.ones(16000, dtype=np.float32) * 0.1,
+        language=None,
+        on_first_sentences=lambda sents: streamed.extend(s.text for s in sents),
+    )
+    assert len(calls) == 2
+    assert calls[0]["best_of"] == 1
+    assert calls[0]["temperature"] == (0.0, 0.2)
+    assert calls[0]["no_repeat_ngram_size"] == 5
+    assert res.language == "en"
+    assert res.language_probability >= 0.75
+    assert any("Welcome to the hacking lab." in w.text for w in res.words) or (
+        "Welcome" in " ".join(w.text for w in res.words)
+    )
+    assert streamed == ["Welcome to the hacking lab."]
+
+
+def test_pipeline_does_not_lock_shaky_niche_and_heals_poisoned_dub_state(tmp_path):
+    from livedub.dub.audio_extract import compute_file_fingerprint
+    from livedub.dub.cache import make_dub_state_key
+
+    video = tmp_path / "lab.mp4"
+    video.write_bytes(b"fake-video-content-1234")
+    cache = CacheManager(tmp_path / "cache")
+    tts = EdgeTTSProvider(concurrency=1)
+    cfg = AppConfig()
+    cfg.dub.source_language = "auto"
+    cfg.dub.target_language = "bn"
+    pipe = DubPipeline(cfg, cache, tts, DubTimeline(), tmp_path / "models")
+    try:
+        fp = compute_file_fingerprint(str(video))
+        owner = pipe._compute_owner_key(fp, 0)
+        poisoned_state = {
+            "version": 1,
+            "complete": False,
+            "duration": 413.0,
+            "target_language": "bn",
+            "audio_track": 0,
+            "source_language_cfg": "auto",
+            "detected_src_lang": "as",
+            "lang_votes": {"as": 4},
+            "asr_covered_intervals": [[0.0, 150.0]],
+            "covered_intervals": [[0.0, 120.0]],
+            "translated_intervals": [[0.0, 120.0]],
+            "segments": [
+                {
+                    "src_start": 0.0,
+                    "src_end": 12.0,
+                    "src_text": "ˋ ˋ ˋ ˋ ˇ 100 mb .",
+                    "dst_text": "ఈ లైన్ స్పష్టంగా లేదు",
+                    "status": "ready",
+                }
+            ],
+        }
+        cache.put_dub_state(make_dub_state_key(*owner), poisoned_state)
+        assert pipe.has_corrupt_saved_clips(str(video), 413.0, 0) is True
+        pipe._state_owner_key = owner
+        restored = pipe._restore_state_from_dict_locked(poisoned_state, 0.0)
+        assert restored is False
+        assert pipe._detected_src_lang is None
+        assert pipe._lang_votes == {}
+        assert pipe._asr_coverage.get_covered_intervals() == []
+        assert pipe._translated_coverage.get_covered_intervals() == []
+        assert pipe._coverage.get_covered_intervals() == []
+    finally:
+        pipe.shutdown()
+        tts.shutdown()
+        cache.close()
+
+
+def test_tts_sanitizes_foreign_script_and_caps_edge_split_and_mithi_threads():
+    from livedub.dub.tts import (
+        MithiProvider,
+        _cap_edge_split_parts,
+        normalize_tts_text,
+        sanitize_tts_text_for_lang,
+    )
+
+    assert normalize_tts_text("hello \ufffd ˋ ˇ world") == "hello world"
+    assert sanitize_tts_text_for_lang("তুষার মাটিতে পড়ে జర్ప్స్।", "bn") == "তুষার মাটিতে পড়ে।"
+    assert sanitize_tts_text_for_lang("ఈ లైన్ స్పష్టంగా లేదు", "bn") == ""
+    parts = [f"part{i}" for i in range(25)]
+    capped = _cap_edge_split_parts(parts, max_parts=12)
+    assert len(capped) <= 12
+    assert "part0" in " ".join(capped) and "part24" in " ".join(capped)
+    assert MithiProvider.get_optimal_threads() <= 4
+
+
+def test_ai_translator_rejects_foreign_script_error_and_heals_cache(tmp_path):
+    import json as _json
+    from unittest.mock import MagicMock, patch
+
+    from livedub.dub.translate import AITranslatorProvider, CachedTranslator
+
+    cache = CacheManager(tmp_path / "cache")
+
+    class _FakeGoogle:
+        name = "google"
+
+        def translate(self, texts, _s, _d, **_kw):
+            return ["ঠিক করা বাংলা অনুবাদ।"] * len(texts)
+
+    fb_mock = _FakeGoogle()
+
+    prov = AITranslatorProvider(
+        ai_provider="custom",
+        base_url="https://primary.example/v1",
+        model="m-primary",
+        api_key="k1",
+        min_request_gap_s=0.0,
+    )
+    prov._fallback = fb_mock
+    try:
+        # 1. Pure Telugu error reply must be rejected and fall back to Google, never poisoning context
+        bad_resp = MagicMock()
+        bad_resp.status_code = 200
+        bad_resp.raise_for_status.return_value = None
+        bad_resp.json.return_value = {
+            "choices": [{"message": {"content": _json.dumps({"translations": ["ఈ లైన్ స్పష్టంగా లేదు"]})}}]
+        }
+        with patch.object(prov._session, "post", return_value=bad_resp):
+            out = prov.translate(["Hello world."], "en", "bn")
+        assert out == ["ঠিক করা বাংলা অনুবাদ।"]
+        assert not any("ఈ" in c for c in prov.get_context_window())
+
+        # 2. Mixed Bengali + leaked Telugu token strips Telugu cleanly
+        mixed_resp = MagicMock()
+        mixed_resp.status_code = 200
+        mixed_resp.raise_for_status.return_value = None
+        mixed_resp.json.return_value = {
+            "choices": [{"message": {"content": _json.dumps({"translations": ["তুষার মাটিতে পড়ে జర్ప్స్।"]})}}]
+        }
+        with patch.object(prov._session, "post", return_value=mixed_resp):
+            mixed_out = prov.translate(["Snow falls to the ground."], "en", "bn")
+        assert mixed_out == ["তুষার মাটিতে পড়ে।"]
+
+        # 3. CachedTranslator bypasses poisoned Telugu cache entry and overwrites cleanly
+        ct = CachedTranslator(fb_mock, cache)
+        cache.put_translation("Stale line.", "en", "bn", "google", "ఈ లైన్ స్పష్టంగా లేదు")
+        repaired = ct.translate_batch(["Stale line."], "en", "bn")
+        assert repaired == ["ঠিক করা বাংলা অনুবাদ।"]
+        assert cache.get_translation("Stale line.", "en", "bn", "google") == "ঠিক করা বাংলা অনুবাদ।"
+    finally:
+        prov.close()
+        cache.close()
+
+
+
+
 
 
 

@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QByteArray, QCoreApplication, QEvent, QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QCloseEvent, QGuiApplication, QKeyEvent, QKeySequence, QShortcut, QShowEvent
@@ -46,22 +47,20 @@ from ..constants import (
     SUBTITLE_EXTENSIONS,
     SUPPORTED_LANGUAGES,
 )
-from ..dub.asr import ASREngine
 from ..dub.audio_export import dub_audio_sidecar_path
 from ..dub.cache import CacheManager
 from ..dub.controller import SyncController
 from ..dub.model_manager import ModelManager
 from ..dub.pipeline import DubPipeline
-from ..dub.stream import PlaybackStream, StreamManager
 from ..dub.timeline import DubTimeline
-from ..dub.tts import EdgeTTSProvider, MithiProvider, list_voices_cached, pick_default_voice
+from ..dub.tts import EdgeTTSProvider, list_voices_cached, pick_default_voice
 from ..i18n import set_language, tr
 from ..logging_setup import set_log_level
 from ..paths import AppPaths
 from ..player.dub_audio_player import DubAudioPlayer
 from ..player.ducking import DuckController
 from ..player.mpv_backend import MpvBackend
-from ..utils.threads import run_in_thread
+from ..utils.threads import clear_active_workers, run_in_thread
 from ..utils.window_placement import (
     capture_window_placement,
     compute_restored_rect,
@@ -75,19 +74,15 @@ from ..utils.win_shell import (
 )
 from .control_bar import ControlBar
 from .icons import clear_icon_caches, load_app_icon
-from .dialogs import (
-    DiagnosticsDialog,
-    MediaInfoDialog,
-    OpenUrlDialog,
-    show_about_dialog,
-    show_privacy_note_if_needed,
-)
-from .model_manager_dialog import ModelManagerDialog, _open_folder_in_os
 from .playlist_panel import PlaylistPanel
 from .seek_bar import format_time
-from .settings_dialog import SettingsDialog
 from .theme import apply_theme, is_dark_theme
 from .video_widget import VideoWidget
+
+if TYPE_CHECKING:
+    from ..dub.stream import PlaybackStream
+    from ..utils.single_instance import SingleInstanceManager
+    from .settings_dialog import SettingsDialog
 
 logger = logging.getLogger(__name__)
 
@@ -224,6 +219,7 @@ class MainWindow(QMainWindow):
         self._using_pregenerated_opus: bool = False
         self._shortcuts_list: list[QShortcut] = []
         self._settings_dlg: SettingsDialog | None = None
+        self._instance_mgr: SingleInstanceManager | None = None
         self._last_title: str = APP_NAME
         self._last_tracks_sig: tuple | None = None
         self._closing: bool = False
@@ -265,25 +261,47 @@ class MainWindow(QMainWindow):
         self._ml_idle_timer.setInterval(45_000)
         self._ml_idle_timer.timeout.connect(self._unload_idle_ml_weights)
 
+        # Defer Whisper model background preload until after first window paint so startup is instant
+        self._preload_whisper_timer = QTimer(self)
+        self._preload_whisper_timer.setSingleShot(True)
+        self._preload_whisper_timer.setInterval(600)
+        self._preload_whisper_timer.timeout.connect(self._preload_whisper_async)
+
         self._build_menus()
         self._connect_signals()
         self._bind_shortcuts()
         self._restore_geometry()
         self._refresh_theme_widgets()
 
-        # Pre-load Whisper model in background at app start if dubbing is enabled (§6.2.3)
+        # Pre-load Whisper model in background shortly after window paint if dubbing is enabled (§6.2.3)
         if self.cfg.dub.enabled and self.model_manager.is_installed(self.cfg.model.id, self.cfg.model.dir):
-            mdir = self.model_manager.get_model_dir(self.cfg.model.id, self.cfg.model.dir)
-            run_in_thread(
-                ASREngine.instance().ensure_loaded,
-                mdir,
-                self.cfg.asr.device,
-                self.cfg.asr.compute_type,
-                self.cfg.asr.cpu_threads,
-            )
+            self._preload_whisper_timer.start()
 
         if initial_files:
             self.open_sources(initial_files)
+
+    def set_single_instance_manager(self, mgr: SingleInstanceManager | None) -> None:
+        """Register the IPC server so closeEvent releases it immediately upon closing."""
+        self._instance_mgr = mgr
+
+    def _preload_whisper_async(self) -> None:
+        if self._closing or not self.cfg.dub.enabled:
+            return
+        if not self.model_manager.is_installed(self.cfg.model.id, self.cfg.model.dir):
+            return
+        mdir = self.model_manager.get_model_dir(self.cfg.model.id, self.cfg.model.dir)
+        dev = self.cfg.asr.device
+        ct = self.cfg.asr.compute_type
+        threads = self.cfg.asr.cpu_threads
+
+        def _load_if_open() -> None:
+            if self._closing or not self.cfg.dub.enabled:
+                return
+            from ..dub.asr import ASREngine
+
+            ASREngine.instance().ensure_loaded(mdir, dev, ct, threads)
+
+        run_in_thread(_load_if_open)
 
     # ------------------------------------------------------------------ Menus
     def _build_menus(self) -> None:
@@ -385,8 +403,18 @@ class MainWindow(QMainWindow):
 
         # Help
         m_help = mb.addMenu(tr("menu.help"))
-        m_help.addAction(tr("menu.open_logs"), lambda: _open_folder_in_os(self.paths.logs_dir))
-        m_help.addAction(tr("menu.about"), lambda: show_about_dialog(self))
+        m_help.addAction(tr("menu.open_logs"), self._action_open_logs)
+        m_help.addAction(tr("menu.about"), self._action_about)
+
+    def _action_open_logs(self) -> None:
+        from .model_manager_dialog import _open_folder_in_os
+
+        _open_folder_in_os(self.paths.logs_dir)
+
+    def _action_about(self) -> None:
+        from .dialogs import show_about_dialog
+
+        show_about_dialog(self)
 
     def _rebuild_recent_menu(self) -> None:
         self.m_recent.clear()
@@ -456,6 +484,7 @@ class MainWindow(QMainWindow):
         # Sync & pipeline
         self.sync.state_changed.connect(self._on_dub_state_changed)
         self.sync.caption_changed.connect(self.video_widget.set_caption)
+        self.sync.caption_progress_changed.connect(self.video_widget.set_caption_progress)
         self.sync.status_detail.connect(self.control_bar.dub_chip.update_detail)
         self.sync.toast_requested.connect(lambda key: self.video_widget.show_toast(tr(key)))
         self.sync.buffering_changed.connect(self._on_buffering_changed)
@@ -656,7 +685,13 @@ class MainWindow(QMainWindow):
         self.recent_store.add(source)
         self._rebuild_recent_menu()
 
-        if StreamManager.needs_extraction(source):
+        needs_extract = False
+        if "://" in source:
+            from ..dub.stream import StreamManager
+
+            needs_extract = StreamManager.needs_extraction(source)
+
+        if needs_extract:
             self._resolving_stream = True
             self._dub_starting_for_file = False
             self.mpv.stop()
@@ -669,13 +704,12 @@ class MainWindow(QMainWindow):
             run_in_thread(self._resolve_stream_worker, token, source)
             return
 
-        self._begin_mpv_load(
-            source,
-            PlaybackStream(source_url=source, video_url=source, is_resolved=False),
-        )
+        self._begin_mpv_load(source, None)
 
     def _resolve_stream_worker(self, token: int, source: str) -> None:
         try:
+            from ..dub.stream import StreamManager
+
             resolved = StreamManager.resolve_playback_source(source)
             payload: object = resolved
         except Exception as exc:
@@ -702,11 +736,17 @@ class MainWindow(QMainWindow):
             self.status_bar.showMessage(f"Stream error: {payload}", 10000)
             self.video_widget.show_toast(f"Failed to open stream: {payload}", 6000)
             return
+        from ..dub.stream import PlaybackStream
+
         if isinstance(payload, PlaybackStream):
             self._begin_mpv_load(source, payload)
 
-    def _begin_mpv_load(self, source: str, stream: PlaybackStream) -> None:
-        self._current_duration = float(stream.duration or 0.0)
+    def _begin_mpv_load(self, source: str, stream: PlaybackStream | None = None) -> None:
+        video_url = stream.video_url if stream is not None else source
+        audio_url = stream.audio_url if stream is not None else None
+        stream_title = stream.title if stream is not None else ""
+        http_headers = stream.http_headers if stream is not None else None
+        self._current_duration = float((stream.duration if stream is not None else 0.0) or 0.0)
         self.control_bar.set_media_loaded(True)
         if self._current_duration > 0:
             self.control_bar.set_duration(self._current_duration)
@@ -716,28 +756,30 @@ class MainWindow(QMainWindow):
 
         if dub_on:
             self.video_widget.loading_overlay.show_stage("dub.stage.model")
+            self.control_bar.set_paused(True)
             self.mpv.set_mute(True)
             self.mpv.set_volume(0.0)
             self.mpv.load(
-                stream.video_url,
+                video_url,
                 start_paused=True,
                 start_pos=start_pos,
-                audio_url=stream.audio_url,
-                title=stream.title or None,
-                http_headers=stream.http_headers or None,
+                audio_url=audio_url,
+                title=stream_title or None,
+                http_headers=http_headers or None,
             )
         else:
             self.video_widget.loading_overlay.hide_overlay()
+            self.control_bar.set_paused(False)
             self.mpv.load(
-                stream.video_url,
+                video_url,
                 start_paused=False,
                 start_pos=start_pos,
-                audio_url=stream.audio_url,
-                title=stream.title or None,
-                http_headers=stream.http_headers or None,
+                audio_url=audio_url,
+                title=stream_title or None,
+                http_headers=http_headers or None,
             )
 
-        title = stream.title or (Path(source).name if "://" not in source else source)
+        title = stream_title or (Path(source).name if "://" not in source else source)
         self._set_title_if_changed(f"{title} — {APP_NAME}")
 
     def _on_mpv_error(self, message: str) -> None:
@@ -776,6 +818,7 @@ class MainWindow(QMainWindow):
                 self._update_preserved_caption(self.mpv.time_pos)
 
         if not self._dub_starting_for_file:
+            self.control_bar.set_paused(self.mpv.is_paused)
             return
         self._dub_starting_for_file = False
 
@@ -790,6 +833,7 @@ class MainWindow(QMainWindow):
             self.video_widget.loading_overlay.hide_overlay()
             self.video_widget.show_toast(tr("dub.no_audio_track"))
             self.mpv.play()
+            self.control_bar.set_paused(False)
             return
         self._stream_probe_retries = 0
 
@@ -871,6 +915,7 @@ class MainWindow(QMainWindow):
             self._refresh_dub_coverage_bar()
             self.status_bar.showMessage(f"Playing saved dub audio: {opus_path.name}")
             self.mpv.play()
+            self.control_bar.set_paused(False)
             return
 
         self._ml_idle_timer.stop()
@@ -909,20 +954,31 @@ class MainWindow(QMainWindow):
         if folder:
             self.open_sources([folder])
 
-    def _unload_idle_ml_weights(self) -> None:
+    def _unload_idle_ml_weights(self, *, non_blocking: bool = False) -> None:
         """Unload Whisper/Mithi weights when dubbing is idle, disabled, or using `.dub.opus`."""
         if self.sync.is_active:
             return
-        try:
-            ASREngine.instance().unload()
-        except Exception:
-            pass
-        try:
-            MithiProvider.unload()
-        except Exception:
-            pass
+        asr_mod = sys.modules.get("livedub.dub.asr")
+        if asr_mod is not None:
+            asr_cls = getattr(asr_mod, "ASREngine", None)
+            inst = getattr(asr_cls, "_instance", None) if asr_cls is not None else None
+            if inst is not None:
+                try:
+                    inst.unload(non_blocking=non_blocking)
+                except Exception:
+                    pass
+        tts_mod = sys.modules.get("livedub.dub.tts")
+        if tts_mod is not None:
+            mithi_cls = getattr(tts_mod, "MithiProvider", None)
+            if mithi_cls is not None and getattr(mithi_cls, "_model", None) is not None:
+                try:
+                    mithi_cls.unload(non_blocking=non_blocking)
+                except Exception:
+                    pass
 
     def action_open_url(self) -> None:
+        from .dialogs import OpenUrlDialog
+
         dlg = OpenUrlDialog(self)
         try:
             if dlg.exec() and dlg.url():
@@ -1231,6 +1287,8 @@ class MainWindow(QMainWindow):
                 self.act_dub_toggle.setChecked(False)
                 self.control_bar.set_dub_enabled(False)
                 return
+            from .dialogs import show_privacy_note_if_needed
+
             if not show_privacy_note_if_needed(self.cfg, self):
                 self.act_dub_toggle.setChecked(False)
                 self.control_bar.set_dub_enabled(False)
@@ -1301,6 +1359,7 @@ class MainWindow(QMainWindow):
             self.mpv.set_volume(self.cfg.player.volume)
             if was_internal_pause:
                 self.mpv.play()
+            self.control_bar.set_paused(self.mpv.is_paused)
             self._ml_idle_timer.start()
             self.video_widget.show_toast("Dubbing disabled — state & subtitles preserved", 1800)
             self.status_bar.showMessage("Dubbing disabled — playing original audio (state preserved)", 3000)
@@ -1316,6 +1375,7 @@ class MainWindow(QMainWindow):
         self._pre_dub_seek_pos = None
         self._refresh_dub_coverage_bar()
         self.video_widget.loading_overlay.hide_overlay()
+        self.control_bar.set_paused(self.mpv.is_paused)
         atracks = self.mpv.get_audio_tracks()
         orig_track = next((t for t in atracks if not t.get("external")), None)
         if orig_track is not None:
@@ -1660,6 +1720,8 @@ class MainWindow(QMainWindow):
             self._fullscreen_transitioning = False
 
     def open_model_manager(self, banner_msg: str = "") -> None:
+        from .model_manager_dialog import ModelManagerDialog
+
         dlg = ModelManagerDialog(self.model_manager, self.cfg, banner_msg=banner_msg, parent=self)
         dlg.enable_dub_requested.connect(self.action_toggle_dub)
         try:
@@ -1668,6 +1730,8 @@ class MainWindow(QMainWindow):
             dlg.deleteLater()
 
     def open_settings(self, tab: int = 0) -> None:
+        from .settings_dialog import SettingsDialog
+
         dlg = self._settings_dlg
         devices = self.mpv.cached_audio_devices()
         need_probe = not self.mpv.has_cached_audio_devices
@@ -1745,12 +1809,17 @@ class MainWindow(QMainWindow):
                 self.mpv.get_current_audio_track_index(),
             )
         if self.cfg.tts.engine == "edge":
-            try:
-                MithiProvider.unload()
-            except Exception:
-                pass
+            tts_mod = sys.modules.get("livedub.dub.tts")
+            mithi_cls = getattr(tts_mod, "MithiProvider", None) if tts_mod is not None else None
+            if mithi_cls is not None and getattr(mithi_cls, "_model", None) is not None:
+                try:
+                    mithi_cls.unload()
+                except Exception:
+                    pass
 
     def action_media_info(self) -> None:
+        from .dialogs import MediaInfoDialog
+
         dlg = MediaInfoDialog(self.mpv.get_media_info(), self)
         try:
             dlg.exec()
@@ -1758,6 +1827,8 @@ class MainWindow(QMainWindow):
             dlg.deleteLater()
 
     def action_diagnostics(self) -> None:
+        from .dialogs import DiagnosticsDialog
+
         dlg = DiagnosticsDialog(self.mpv.mpv_version, self.cfg, self.model_manager, self.tts, self)
         try:
             dlg.exec()
@@ -1770,7 +1841,7 @@ class MainWindow(QMainWindow):
         if self.sync.is_active:
             return
         if self._pregenerated_captions:
-            dst, src = "", ""
+            dst, src, frac = "", "", 0.0
             hi = bisect.bisect_right(self._pregen_starts, pos)
             for idx in range(hi - 1, max(-1, hi - 4), -1):
                 s_t, e_t, d_txt, s_txt = self._pregenerated_captions[idx]
@@ -1779,8 +1850,9 @@ class MainWindow(QMainWindow):
                     src = s_txt if self.cfg.dub.show_source_captions else ""
                     if not dst and not src and self.cfg.dub.show_dub_captions and s_txt:
                         src = s_txt
+                    frac = max(0.0, min(1.0, (pos - s_t) / max(0.2, e_t - s_t)))
                     break
-            self.video_widget.set_caption(dst, src)
+            self.video_widget.set_caption(dst, src, progress=frac)
             return
         if self._current_source and self.pipeline.has_preserved_state_for(self._current_source):
             seg = self.timeline.registry.get_segment_at(pos, pad=0.25)
@@ -1789,13 +1861,17 @@ class MainWindow(QMainWindow):
                 src = (seg.src_text or "") if self.cfg.dub.show_source_captions else ""
                 if not dst and not src and self.cfg.dub.show_dub_captions and seg.src_text:
                     src = seg.src_text
-                self.video_widget.set_caption(dst, src)
+                frac = max(0.0, min(1.0, (pos - seg.src_start) / max(0.2, seg.src_end - seg.src_start)))
+                self.video_widget.set_caption(dst, src, progress=frac)
             else:
                 self.video_widget.set_caption("", "")
 
     def _on_time_pos(self, pos: float) -> None:
         if self._seek_scrubbing or self._seek_settle_timer.isActive():
             return
+        if self._current_source and not (self.sync.is_active and self.sync.is_internal_pause()):
+            if bool(self.control_bar._paused) != bool(self.mpv.is_paused):
+                self.control_bar.set_paused(self.mpv.is_paused)
         self.control_bar.set_position(pos)
         self._update_preserved_caption(pos)
 
@@ -1878,6 +1954,7 @@ class MainWindow(QMainWindow):
         self.mpv.set_mute(self.control_bar._muted)
         self.mpv.set_volume(self.cfg.player.volume)
         self.mpv.play()
+        self.control_bar.set_paused(False)
         msg = tr("dub.same_language", lang=lang)
         self.video_widget.show_toast(msg, 4500)
         self.status_bar.showMessage(msg, 6000)
@@ -1985,19 +2062,19 @@ class MainWindow(QMainWindow):
         if self._using_pregenerated_opus:
             dur = float(self._current_duration or self.mpv.duration or 0.0)
             self.control_bar.seek_bar.set_dub_coverage(
-                dur > 0.0, [(0.0, dur)] if dur > 0.0 else [], []
+                dur > 0.0, [(0.0, dur)] if dur > 0.0 else [], [], []
             )
             return
         if self.sync.is_active or (
             self._current_source and self.pipeline.has_preserved_state_for(self._current_source)
         ):
-            ready_ranges, trans_ranges = self.pipeline.get_dub_progress_intervals()
-            has_any = bool(ready_ranges or trans_ranges)
+            ready_ranges, trans_ranges, asr_ranges = self.pipeline.get_dub_stage_intervals()
+            has_any = bool(ready_ranges or trans_ranges or asr_ranges)
             self.control_bar.seek_bar.set_dub_coverage(
-                self.sync.is_active or has_any, ready_ranges, trans_ranges
+                self.sync.is_active or has_any, ready_ranges, trans_ranges, asr_ranges
             )
             return
-        self.control_bar.seek_bar.set_dub_coverage(False, [], [])
+        self.control_bar.seek_bar.set_dub_coverage(False, [], [], [])
 
     def _on_ready_until_changed(self, _ready_until: float) -> None:
         self._refresh_dub_coverage_bar()
@@ -2189,9 +2266,20 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event: QCloseEvent) -> None:
         self._closing = True
         self._reset_seek_state()
+        self._preload_whisper_timer.stop()
         self._autohide_timer.stop()
         self._ml_idle_timer.stop()
         self._dub_coverage_timer.stop()
+
+        # Release single-instance IPC socket/pipe immediately so a quick relaunch never blocks
+        if self._instance_mgr is not None:
+            mgr = self._instance_mgr
+            self._instance_mgr = None
+            try:
+                mgr.stop()
+            except Exception:
+                pass
+
         self._pregenerated_captions.clear()
         self._pregen_starts.clear()
         if self._settings_dlg is not None:
@@ -2217,17 +2305,27 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             logger.debug("Window placement capture skipped on close: %s", exc)
 
-        # Silence audio & detach OpenGL render context while valid, then hide immediately
-        self.sync.stop()
-        self.pipeline.shutdown()
+        # Cancel background work non-blockingly, silence audio, detach OpenGL context while valid,
+        # and hide the window immediately so visual close feels instantaneous.
+        self.sync.stop(save_state=False)
+        self.pipeline.shutdown(save_state=False)
         self.mpv.set_mute(True)
         self.mpv.pause()
+        uses_render_ctx = self.video_widget.uses_render_context
         self.video_widget.shutdown()
         if self.isVisible():
             self.hide()
+            try:
+                QGuiApplication.sync()
+            except Exception:
+                pass
 
-        # Run non-GUI persistence & worker shutdowns concurrently for ultra-fast close
+        # Run state persistence, SQLite flush, mpv, dub player, and TTS teardown concurrently
         def _persist_state() -> None:
+            try:
+                self.pipeline.save_state_snapshot()
+            except Exception as exc:
+                logger.debug("Failed to persist dub state on close: %s", exc)
             try:
                 self.resume_store.flush()
                 self.recent_store.flush()
@@ -2238,18 +2336,31 @@ class MainWindow(QMainWindow):
         from PySide6.QtCore import QThreadPool
 
         QThreadPool.globalInstance().clear()
-        workers = [
-            threading.Thread(target=_persist_state, name="CloseSave", daemon=True),
+
+        teardown_start = time.monotonic()
+        save_worker = threading.Thread(target=_persist_state, name="CloseSave", daemon=True)
+        teardown_workers = [
+            threading.Thread(target=self.mpv.shutdown, name="CloseMpv", daemon=True),
             threading.Thread(target=self.tts.shutdown, name="CloseTTS", daemon=True),
             threading.Thread(target=self.dub_player.shutdown, name="CloseDub", daemon=True),
         ]
-        for w in workers:
+        save_worker.start()
+        for w in teardown_workers:
             w.start()
-        for w in workers:
-            w.join(timeout=0.35)
 
-        self.mpv.shutdown()
+        # Finish disk/SQLite flush cleanly before closing CacheManager so nothing is lost or locked on Windows.
+        save_worker.join(timeout=0.60)
         self.cache.close()
-        self._unload_idle_ml_weights()
+
+        # Wait on mpv / TTS / dub player with ONE shared deadline instead of sequential per-thread timeouts.
+        deadline = teardown_start + (0.35 if uses_render_ctx else 0.50)
+        for w in teardown_workers:
+            rem = deadline - time.monotonic()
+            if rem > 0.0 and w.is_alive():
+                w.join(timeout=rem)
+
+        # Non-blocking ML unload avoids freezing close if Whisper/Mithi inference is mid-flight on a daemon thread.
+        self._unload_idle_ml_weights(non_blocking=True)
         clear_icon_caches()
+        clear_active_workers()
         super().closeEvent(event)
