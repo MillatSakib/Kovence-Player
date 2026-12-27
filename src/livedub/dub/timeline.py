@@ -92,6 +92,16 @@ class DubTimeline(QObject):
             return self._window_start
 
     @property
+    def asr_until(self) -> float:
+        with self._lock:
+            return self._asr_until
+
+    @property
+    def segment_count(self) -> int:
+        with self._lock:
+            return len(self._segments)
+
+    @property
     def is_finished(self) -> bool:
         with self._lock:
             return self._finished

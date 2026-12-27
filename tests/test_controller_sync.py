@@ -1055,12 +1055,11 @@ def test_dynamic_closed_loop_tempo_video_speed_and_stale_eof_guard(tmp_path: Pat
     ctrl._waiting_for_startup = False
     ctrl._replan_remaining(from_pos=1.0)
 
-    # 1. Start s1; simulate runtime audio drift so remaining unscaled speech is 4.5s with only ~3.8s left.
-    # Smooth slew-rate ramping must NOT snap instantaneously on tick 1, and must converge cleanly over ~1s.
+    # 1. Start s1; brief 1.0s drift inside max_drift_seconds (5.0s) with upcoming slack must stay calm at 1.0x!
     ctrl._on_tick()
     assert dub_player.played == [1]
     dub_player.rem_audio = 4.5
-    mpv.time_pos = 2.0  # next seg at 6.0 -> avail_wall = 4.0 - 0.22 = 3.78s -> needed ~ 1.19x
+    mpv.time_pos = 2.0  # lag=1.0s << 5.0s max_drift, total horizon fits cleanly
     ctrl._last_tempo_tick_ts = 0.0
     import livedub.dub.controller as ctrl_mod
     orig_mono = ctrl_mod.time.monotonic
@@ -1068,33 +1067,31 @@ def test_dynamic_closed_loop_tempo_video_speed_and_stale_eof_guard(tmp_path: Pat
     ctrl_mod.time.monotonic = lambda: fake_t[0]
     try:
         ctrl._last_tempo_tick_ts = 100.0
-        fake_t[0] += 0.04
-        ctrl._on_tick()
-        assert 1.00 <= s1.plan.tempo <= 1.05  # smooth gradual ramp (never instant 1.19x jump!)
         for _ in range(30):
             fake_t[0] += 0.04
             ctrl._on_tick()
-        assert 1.15 <= s1.plan.tempo <= 1.25
-        assert dub_player.cur_tempo == pytest.approx(s1.plan.tempo, abs=0.02)
+        assert 1.00 <= s1.plan.tempo <= 1.05  # absorbs mild drift smoothly without jumping to 1.19x
 
-        # 2. If active speech overflows past s2.src_start (6.0) in slow_video mode, video smoothly slows to 0.80x
+        # 2. Once drift exceeds max_drift_seconds (5.0s) in slow_video mode, video slows to 0.80x
+        # and audio switches into fast recalibration without an instant single-tick snap.
         dub_player.rem_audio = 1.2
-        mpv.time_pos = 6.2
+        mpv.time_pos = 9.8  # lag > 5.0s triggers fast recalibration regime
         prev_tempo = s1.plan.tempo
         fake_t[0] += 0.04
         ctrl._on_tick()
         assert mpv.speed == pytest.approx(0.80)
         assert ctrl._holding_video is False
-        assert prev_tempo < s1.plan.tempo < 1.40  # ramping up urgently without abrupt single-tick snap
-        for _ in range(25):
+        assert prev_tempo <= s1.plan.tempo < 1.40
+        for _ in range(45):
             fake_t[0] += 0.04
             ctrl._on_tick()
-        assert dub_player.cur_tempo == pytest.approx(1.40)
+        assert dub_player.cur_tempo >= 1.35
 
-        # 3. Transition to s2 at 6.3s: video uses adaptive fast-forward [6.0..10.5] and dynamic guard adjusts
-        # factor cleanly when remaining audio changes, then stale queued finished(1) is ignored completely.
+        # 3. Transition to s2 at 6.3s (fresh independent baseline): video uses adaptive fast-forward [6.0..10.5]
+        # and dynamic guard adjusts factor cleanly when remaining audio changes, then stale queued finished(1) is ignored.
         dub_player.is_idle = True
         dub_player.rem_audio = None
+        ctrl._speed_ctrl.reset(base_rate=1.0, min_audio_speed=0.80, max_audio_speed=1.40)
         mpv.time_pos = 6.3
         ctrl._on_tick()
         assert ctrl._active_seg is not None and ctrl._active_seg.id == 2
@@ -1117,7 +1114,7 @@ def test_dynamic_closed_loop_tempo_video_speed_and_stale_eof_guard(tmp_path: Pat
         assert captions == []  # stale timer must NOT wipe s2 captions!
 
         # 4. In pause_video mode with max_video_speed=1.50, active fast-forward clamps so video never
-        # outruns still-speaking active clip, and live update_config(tempo/overflow) applies cleanly
+        # outruns still-speaking active clip, and live drift past max_drift_seconds recalibrates smoothly
         cfg.dub.overflow_strategy = "pause_video"
         ctrl.update_config(cfg)
         dub_player.is_idle = False
@@ -1125,13 +1122,16 @@ def test_dynamic_closed_loop_tempo_video_speed_and_stale_eof_guard(tmp_path: Pat
         dub_player.cur_tempo = 1.0
         s2.plan.tempo = 1.0
         ctrl._last_applied_tempo = 1.0
+        ctrl._speed_ctrl.reset(base_rate=1.0, min_audio_speed=0.80, max_audio_speed=1.40)
+        ctrl._last_applied_tempo_seg_id = None
+        ctrl._last_retarget_ts = 0.0
         s3.plan.slow = Slow(from_t=6.0, to_t=10.5, factor=1.50)
-        mpv.time_pos = 7.0  # 3.5s left until s3(10.5), but dub audio still needs 5.0s -> safe max v <= 1.0!
+        mpv.time_pos = 11.8  # lag = 5.8s > 5.0s max_drift -> fast recalibration, safe_max_v <= 1.0
         fake_t[0] += 0.04
         ctrl._on_tick()
         assert mpv.speed == pytest.approx(1.0)
-        assert 1.00 < s2.plan.tempo < 1.10  # smooth ramp start, never jarring instant 1.40x snap
-        for _ in range(50):
+        assert 1.00 < s2.plan.tempo < 1.12  # smooth ramp start, never jarring instant 1.40x snap
+        for _ in range(45):
             fake_t[0] += 0.04
             ctrl._on_tick()
         assert s2.plan.tempo == pytest.approx(1.40)

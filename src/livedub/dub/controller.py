@@ -18,8 +18,8 @@ from .pipeline import DubPipeline
 from .planner import (
     PlannerConfig,
     PlannerState,
+    SmoothSpeedController,
     compute_mid_clip_seek_offset,
-    compute_smooth_tempo_step,
     plan_active_transition,
     plan_segments,
 )
@@ -41,6 +41,8 @@ class SyncController(QObject):
     buffering_changed = Signal(bool)
     status_message = Signal(str)         # concise reason shown in bottom status bar
     eof_completed = Signal()
+
+    _EOF_STALL_TIMEOUT_S = 25.0
 
     def __init__(
         self,
@@ -71,6 +73,8 @@ class SyncController(QObject):
         self._buffering: bool = False
         self._waiting_for_startup: bool = False
         self._eof_pending: bool = False
+        self._eof_last_progress_ts: float = 0.0
+        self._eof_progress_sig: tuple[float, float, int] | None = None
 
         self._queue: list[DubSegment] = []
         self._played_ids: set[int] = set()
@@ -84,8 +88,10 @@ class SyncController(QObject):
         self._last_caption_progress: float = -1.0
         self._pending_clip_offsets: dict[int, float] = {}
         self._last_tempo_tick_ts: float | None = None
+        self._last_retarget_ts: float = 0.0
         self._last_applied_tempo: float = 1.0
         self._last_applied_tempo_seg_id: int | None = None
+        self._speed_ctrl = SmoothSpeedController()
 
         self._tick_timer = QTimer(self)
         self._tick_timer.setInterval(40)  # 40 ms runtime tick (§8.5)
@@ -180,6 +186,16 @@ class SyncController(QObject):
                 self._mpv.set_speed(self._user_speed)
         self._replan_remaining()
         self._sync_active_clip_tempo(self._effective_media_pos())
+        self.refresh_active_caption()
+
+    def refresh_active_caption(self) -> None:
+        """Immediately re-emit the active clip's caption using current dub/source visibility flags."""
+        if not self._active or self._active_seg is None:
+            return
+        seg = self._active_seg
+        dst = (seg.dst_text or "") if self._cfg.dub.show_dub_captions else ""
+        src = (seg.src_text or "") if self._cfg.dub.show_source_captions else ""
+        self.caption_changed.emit(dst, src)
 
     def start_for_media(self, file_path: str, duration: float, start_pos: float, audio_track: int) -> None:
         self._active = True
@@ -193,12 +209,18 @@ class SyncController(QObject):
         self._last_detail_key = None
         self._pending_clip_offsets.clear()
         self._last_tempo_tick_ts = None
+        self._last_retarget_ts = 0.0
         self._last_applied_tempo = 1.0
         self._last_applied_tempo_seg_id = None
+        self._speed_ctrl.reset(
+            base_rate=1.0,
+            min_audio_speed=self._cfg.dub.min_audio_speed,
+            max_audio_speed=self._cfg.dub.max_audio_speed,
+        )
         self._holding_video = False
         self._in_slow_zone = False
         self._buffering = False
-        self._eof_pending = False
+        self._clear_eof_state()
         self._user_paused = False
         self._waiting_for_startup = True
         self._retry_timer.stop()
@@ -240,23 +262,34 @@ class SyncController(QObject):
         self._last_detail_key = None
         self._pending_clip_offsets.clear()
         self._last_tempo_tick_ts = None
+        self._last_retarget_ts = 0.0
         self._last_applied_tempo = 1.0
         self._last_applied_tempo_seg_id = None
+        self._speed_ctrl.reset(
+            base_rate=1.0,
+            min_audio_speed=self._cfg.dub.min_audio_speed,
+            max_audio_speed=self._cfg.dub.max_audio_speed,
+        )
         self._holding_video = False
-        self._eof_pending = False
+        self._clear_eof_state()
         if self._in_slow_zone:
             self._in_slow_zone = False
             self._mpv.set_speed(self._user_speed)
         self._buffering = False
         self._waiting_for_startup = False
-        self._eof_pending = False
         self._duck.reset()
         self._sync_original_mute()
         self._last_caption_progress = -1.0
         self._pending_clip_offsets.clear()
         self._last_tempo_tick_ts = None
+        self._last_retarget_ts = 0.0
         self._last_applied_tempo = 1.0
         self._last_applied_tempo_seg_id = None
+        self._speed_ctrl.reset(
+            base_rate=1.0,
+            min_audio_speed=self._cfg.dub.min_audio_speed,
+            max_audio_speed=self._cfg.dub.max_audio_speed,
+        )
         self.caption_changed.emit("", "")
         self.buffering_changed.emit(False)
         self._set_state("off")
@@ -309,15 +342,21 @@ class SyncController(QObject):
         self._pending_clip = None
         self._pending_wait_since = None
         self._holding_video = False
-        self._eof_pending = False
+        self._clear_eof_state()
         if self._in_slow_zone:
             self._in_slow_zone = False
             self._mpv.set_speed(self._user_speed)
         self._last_caption_progress = -1.0
         self._pending_clip_offsets.clear()
         self._last_tempo_tick_ts = None
+        self._last_retarget_ts = 0.0
         self._last_applied_tempo = 1.0
         self._last_applied_tempo_seg_id = None
+        self._speed_ctrl.reset(
+            base_rate=1.0,
+            min_audio_speed=self._cfg.dub.min_audio_speed,
+            max_audio_speed=self._cfg.dub.max_audio_speed,
+        )
         self.caption_changed.emit("", "")
 
         # Guard async mpv.time_pos against stale pre-seek values (e.g. 180s after seeking to 0s)
@@ -430,11 +469,42 @@ class SyncController(QObject):
             self._sync_active_clip_tempo(self._effective_media_pos())
             self.toast_requested.emit("dub.speed_resumed")
         elif not self._speed_suspended:
+            eff_floor, eff_max, base_pace = SmoothSpeedController._effective_bounds(
+                self._user_speed,
+                self._cfg.dub.min_audio_speed,
+                self._cfg.dub.max_audio_speed,
+            )
+            self._speed_ctrl.reset(
+                base_rate=base_pace,
+                min_audio_speed=eff_floor,
+                max_audio_speed=eff_max,
+            )
             self._replan_remaining()
             self._sync_active_clip_tempo(self._effective_media_pos())
             if self._in_slow_zone and self._active_seg is None and not self._queue:
                 self._in_slow_zone = False
                 self._mpv.set_speed(self._user_speed)
+
+    def _clear_eof_state(self) -> None:
+        self._eof_pending = False
+        self._eof_last_progress_ts = 0.0
+        self._eof_progress_sig = None
+
+    def _current_eof_progress_sig(self) -> tuple[float, float, int]:
+        return (
+            round(float(getattr(self._timeline, "ready_until", 0.0) or 0.0), 2),
+            round(float(getattr(self._timeline, "asr_until", 0.0) or 0.0), 2),
+            int(getattr(self._timeline, "segment_count", 0) or 0),
+        )
+
+    def _arm_eof_pending(self) -> None:
+        self._eof_pending = True
+        self._eof_last_progress_ts = time.monotonic()
+        self._eof_progress_sig = self._current_eof_progress_sig()
+
+    def _finish_eof_pending(self) -> None:
+        self._clear_eof_state()
+        self.eof_completed.emit()
 
     def handle_eof(self) -> bool:
         """Return True if dubbing still has a clip playing or queued and EOF should wait."""
@@ -447,7 +517,10 @@ class SyncController(QObject):
             or not self._timeline.is_forward_finished
         )
         if has_remaining:
-            self._eof_pending = True
+            if self._buffering:
+                self._buffering = False
+                self.buffering_changed.emit(False)
+            self._arm_eof_pending()
             # If idle and there are clips ready in queue, start next clip immediately
             if self._dub_player.is_idle and self._queue:
                 nxt = self._queue[0]
@@ -457,14 +530,24 @@ class SyncController(QObject):
             return True
         return False
 
+    def _effective_hold_threshold(self) -> float:
+        base_tol = float(self._cfg.dub.sync_tolerance_seconds)
+        if self._cfg.dub.overflow_strategy in ("pause_video", "slow_video"):
+            return max(base_tol, float(getattr(self._cfg.dub, "max_drift_seconds", 5.0)) + 2.5)
+        return base_tol
+
     def _planner_cfg(self) -> PlannerConfig:
+        # Unify planner hold/slow threshold with SmoothSpeedController's max_drift window
+        # so plan_segments() never triggers premature hard pauses at sync_tolerance (2.0s)
+        # before the user's max_drift_seconds (5.0s) smooth window finishes recalibrating.
         return PlannerConfig(
             max_audio_speed=self._cfg.dub.max_audio_speed,
             min_audio_speed=self._cfg.dub.min_audio_speed,
             inter_sentence_gap=self._cfg.dub.inter_sentence_gap_seconds,
             max_bridge_gap=self._cfg.dub.max_bridge_gap_seconds,
             overflow_strategy=self._cfg.dub.overflow_strategy,
-            sync_tolerance=self._cfg.dub.sync_tolerance_seconds,
+            sync_tolerance=self._effective_hold_threshold(),
+            max_drift=self._cfg.dub.max_drift_seconds,
             min_video_speed=self._cfg.dub.min_video_speed,
             max_video_speed=self._cfg.dub.max_video_speed,
         )
@@ -518,10 +601,11 @@ class SyncController(QObject):
         self._queue = all_ready
 
     def _sync_active_clip_tempo(self, media_pos: float) -> None:
-        """Smoothly adapt the active clip's tempo within [min_audio_speed, max_audio_speed].
+        """Drive the active clip's tempo via dual-regime SmoothSpeedController.
 
-        Uses adaptive slew-rate limiting so audio neither snaps abruptly to high speed
-        nor detaches from the video timeline when drifting behind or ahead.
+        Within `max_drift_seconds` (default 5.0s), glides gently (<= 0.08x/s up,
+        <= 0.07x/s down) with tail freeze and anti-drift integration. Beyond it,
+        accelerates smoothly (0.25x/s..0.60x/s) to recalibrate back into sync.
         """
         seg = self._active_seg
         if seg is None or seg.plan is None or self._dub_player.is_idle:
@@ -538,40 +622,71 @@ class SyncController(QObject):
         if self._last_tempo_tick_ts is None:
             dt = 0.04
         else:
-            dt = max(0.02, min(0.25, now - self._last_tempo_tick_ts))
+            dt = max(0.0, min(0.25, now - self._last_tempo_tick_ts))
         self._last_tempo_tick_ts = now
 
         min_a = max(0.50, min(1.00, float(self._cfg.dub.min_audio_speed)))
         max_a = max(1.00, float(self._cfg.dub.max_audio_speed))
         max_v = max(1.00, float(self._cfg.dub.max_video_speed))
+        max_drift = max(1.0, float(getattr(self._cfg.dub, "max_drift_seconds", 5.0)))
         spd = max(0.1, float(self._user_speed))
         gap = max(0.02, float(self._cfg.dub.inter_sentence_gap_seconds))
         offset_s = self._cfg.dub.audio_offset_ms / 1000.0
         zone_pos = media_pos - offset_s
 
-        nxt_pos = self._queue[0].src_start if self._queue else max(zone_pos, seg.src_end)
-        span_to_next = max(0.0, (nxt_pos - zone_pos) / spd)
-        avail_wall = span_to_next - gap
-        cur_tempo = max(min_a, min(max_a, float(seg.plan.tempo)))
         if self._last_applied_tempo_seg_id != seg.id:
             self._last_applied_tempo_seg_id = seg.id
-            self._last_applied_tempo = cur_tempo
+            raw_plan_tempo = float(seg.plan.tempo) if math.isfinite(float(seg.plan.tempo)) else spd
+            self._last_applied_tempo = self._speed_ctrl.seed_pace(
+                raw_plan_tempo,
+                user_speed=spd,
+                min_audio_speed=min_a,
+                max_audio_speed=max_a,
+            )
 
-        nxt_tempo, desired = compute_smooth_tempo_step(
-            cur_tempo,
-            rem_audio,
-            avail_wall,
-            dt_s=dt,
+        # Refresh target every ~160ms (or immediately on first tick) while ramping smoothly every 40ms.
+        target_dt = max(dt, now - self._last_retarget_ts) if self._last_retarget_ts > 0.0 else dt
+        if self._last_retarget_ts <= 0.0 or (now - self._last_retarget_ts) >= 0.16:
+            self._last_retarget_ts = now
+            tgt, lag_s = self._speed_ctrl.update_mid_chunk_target(
+                seg,
+                self._queue[:8],
+                zone_pos,
+                rem_audio,
+                dt_s=min(0.5, target_dt),
+                user_speed=spd,
+                min_audio_speed=min_a,
+                max_audio_speed=max_a,
+                max_video_speed=max_v,
+                max_drift_s=max_drift,
+                gap_s=gap,
+            )
+        else:
+            _, lag_s, _, _ = self._speed_ctrl.compute_horizon_rate(
+                seg,
+                self._queue[:8],
+                zone_pos,
+                rem_audio,
+                user_speed=spd,
+                min_audio_speed=min_a,
+                max_audio_speed=max_a,
+                max_video_speed=max_v,
+                max_drift_s=max_drift,
+                gap_s=gap,
+            )
+            tgt = self._speed_ctrl.target_rate
+
+        nxt_tempo = self._speed_ctrl.step_ramp(
+            dt,
+            user_speed=spd,
             min_audio_speed=min_a,
             max_audio_speed=max_a,
-            max_video_speed=max_v,
-            user_speed=spd,
-            gap_s=gap,
-            span_to_next_s=span_to_next,
+            lag_s=lag_s,
+            max_drift_s=max_drift,
         )
         seg.plan.tempo = round(nxt_tempo, 4)
         should_send = abs(nxt_tempo - self._last_applied_tempo) >= 0.015 or (
-            abs(nxt_tempo - desired) <= 0.005 and abs(nxt_tempo - self._last_applied_tempo) >= 0.010
+            abs(nxt_tempo - tgt) <= 0.005 and abs(nxt_tempo - self._last_applied_tempo) >= 0.010
         )
         if should_send:
             self._last_applied_tempo = round(nxt_tempo, 4)
@@ -586,8 +701,7 @@ class SyncController(QObject):
         ]
         if not newly_ready:
             if self._eof_pending and self._dub_player.is_idle and not self._queue and self._timeline.is_forward_finished:
-                self._eof_pending = False
-                self.eof_completed.emit()
+                self._finish_eof_pending()
             return
 
         eff_pos = self._effective_media_pos()
@@ -712,15 +826,24 @@ class SyncController(QObject):
     def _on_pipeline_error(self, msg: str) -> None:
         if self._active:
             was_paused_for_dub = self.is_internal_pause()
+            was_eof_pending = self._eof_pending
+            has_playing_or_queued = (
+                not self._dub_player.is_idle
+                or bool(self._queue)
+                or self._pending_clip is not None
+            )
             self._waiting_for_startup = False
             self._buffering = False
             self._holding_video = False
-            self._eof_pending = False
+            if not (was_eof_pending and has_playing_or_queued):
+                self._clear_eof_state()
             self.buffering_changed.emit(False)
             self._set_state("error")
             self.status_message.emit(f"Dubbing error: {msg}")
             self.toast_requested.emit(msg)
-            if was_paused_for_dub and not self._user_paused:
+            if was_eof_pending and not has_playing_or_queued:
+                self.eof_completed.emit()
+            if was_paused_for_dub and not self._user_paused and not bool(getattr(self._mpv, "is_eof", False)):
                 self._mpv.play()
 
     def _on_caption_hide_timeout(self) -> None:
@@ -737,6 +860,7 @@ class SyncController(QObject):
         if self._active_seg is not None and self._active_seg.id == seg_id:
             if self._active_seg.clip_key:
                 self._active_seg.clip_bytes = None
+            self._speed_ctrl.note_chunk_finished(self._effective_media_pos())
             self._active_seg = None
         self._pending_wait_since = None
         self._caption_hide_timer.start(300)  # hide +0.3s after clip ends (§8.5.10)
@@ -757,8 +881,7 @@ class SyncController(QObject):
             nxt = self._queue[0]
             self._start_clip(nxt)
         elif self._eof_pending and self._dub_player.is_idle and not self._queue and self._timeline.is_forward_finished:
-            self._eof_pending = False
-            self.eof_completed.emit()
+            self._finish_eof_pending()
 
     def _invoke_dub_play(
         self,
@@ -797,12 +920,36 @@ class SyncController(QObject):
             self._queue.remove(seg)
         self._caption_hide_timer.stop()
         start_offset_s = float(self._pending_clip_offsets.pop(seg.id, 0.0))
-        self._last_tempo_tick_ts = time.monotonic()
-        self._last_applied_tempo = float(seg.plan.tempo)
+        offset_s = self._cfg.dub.audio_offset_ms / 1000.0
+        zone_pos = self._effective_media_pos() - offset_s
+        rem_override: float | None = None
+        if start_offset_s > 0.05:
+            # Mid-clip backward seek: preserve chars/sec EMA and start smoothly near base pace
+            # using only the remaining unscaled slice instead of raw unsmoothed plan_segments tempo.
+            clip_dur_val = float(seg.clip_duration or 0.0)
+            if clip_dur_val > start_offset_s + 0.05:
+                rem_override = max(0.05, clip_dur_val - start_offset_s)
+        chosen_tempo = self._speed_ctrl.decide_chunk_start(
+            seg,
+            self._queue[:8],
+            zone_pos,
+            rem_audio_s=rem_override,
+            user_speed=self._user_speed,
+            min_audio_speed=self._cfg.dub.min_audio_speed,
+            max_audio_speed=self._cfg.dub.max_audio_speed,
+            max_video_speed=self._cfg.dub.max_video_speed,
+            max_drift_s=float(getattr(self._cfg.dub, "max_drift_seconds", 5.0)),
+            gap_s=self._cfg.dub.inter_sentence_gap_seconds,
+        )
+        seg.plan.tempo = chosen_tempo
+        now_ts = time.monotonic()
+        self._last_tempo_tick_ts = now_ts
+        self._last_retarget_ts = 0.0
+        self._last_applied_tempo = chosen_tempo
         self._last_applied_tempo_seg_id = seg.id
         self._invoke_dub_play(
             seg,
-            tempo=seg.plan.tempo,
+            tempo=chosen_tempo,
             volume=self._effective_dub_volume(),
             start_offset_s=start_offset_s,
         )
@@ -853,7 +1000,10 @@ class SyncController(QObject):
         # Exit buffering OUTSIDE `if not forward_done:` so finishing the pipeline never deadlocks `_buffering=True`!
         dur_total = float(getattr(self._pipeline, "_duration", 0.0) or 0.0)
         if self._buffering:
-            if (
+            if self._eof_pending:
+                self._buffering = False
+                self.buffering_changed.emit(False)
+            elif (
                 forward_done
                 or ahead >= float(self._cfg.dub.resume_lookahead_seconds)
                 or has_playable_ahead
@@ -868,7 +1018,7 @@ class SyncController(QObject):
             else:
                 return
 
-        if not forward_done:
+        if not forward_done and not self._eof_pending:
             if (
                 not has_playable_ahead
                 and media_pos >= barrier - 0.20
@@ -885,22 +1035,39 @@ class SyncController(QObject):
         if self._mpv.is_paused and not self._holding_video and not self._eof_pending:
             return
 
-        # EOF playback driver
+        # EOF playback driver (with stall/dead-pipeline watchdog so playlist never hangs)
         if self._eof_pending:
-            if self._dub_player.is_idle:
-                if self._queue:
-                    nxt = self._queue[0]
-                    self._pending_clip = None
-                    self._pending_wait_since = None
-                    self._start_clip(nxt)
-                elif self._pending_clip is not None:
-                    nxt = self._pending_clip
-                    self._pending_clip = None
-                    self._pending_wait_since = None
-                    self._start_clip(nxt)
-                elif forward_done:
-                    self._eof_pending = False
-                    self.eof_completed.emit()
+            now_eof = time.monotonic()
+            if not self._dub_player.is_idle:
+                self._eof_last_progress_ts = now_eof
+            elif self._queue:
+                self._eof_last_progress_ts = now_eof
+                nxt = self._queue[0]
+                self._pending_clip = None
+                self._pending_wait_since = None
+                self._start_clip(nxt)
+            elif self._pending_clip is not None:
+                self._eof_last_progress_ts = now_eof
+                nxt = self._pending_clip
+                self._pending_clip = None
+                self._pending_wait_since = None
+                self._start_clip(nxt)
+            elif forward_done:
+                self._finish_eof_pending()
+                return
+            else:
+                pipeline_running = bool(getattr(self._pipeline, "is_running", True))
+                cur_sig = self._current_eof_progress_sig()
+                if self._eof_last_progress_ts <= 0.0 or cur_sig != self._eof_progress_sig:
+                    self._eof_progress_sig = cur_sig
+                    self._eof_last_progress_ts = now_eof
+                if not pipeline_running or (now_eof - self._eof_last_progress_ts) >= self._EOF_STALL_TIMEOUT_S:
+                    logger.warning(
+                        "EOF watchdog releasing playback (pipeline_running=%s, stalled=%.1fs)",
+                        pipeline_running,
+                        max(0.0, now_eof - self._eof_last_progress_ts),
+                    )
+                    self._finish_eof_pending()
                     return
 
         offset_s = self._cfg.dub.audio_offset_ms / 1000.0
@@ -932,11 +1099,23 @@ class SyncController(QObject):
         ):
             nxt_src = self._queue[0].src_start
             gap = max(0.02, float(self._cfg.dub.inter_sentence_gap_seconds))
-            if nxt_src <= zone_pos:
+            spd_now = max(0.1, self._user_speed)
+            active_lag_s = (
+                max(0.0, (zone_pos - self._active_seg.src_start) / spd_now)
+                if self._active_seg is not None
+                else 0.0
+            )
+            # Suppress video fast-forward while voice is actively sped up or lagging behind,
+            # so video speed never pulls the target away from SmoothSpeedController.
+            if nxt_src <= zone_pos or max(self._last_applied_tempo, self._speed_ctrl.current_rate) > (spd_now + 0.04) or (
+                self._active_seg is not None
+                and active_lag_s > 0.35
+                and zone_pos > self._active_seg.src_end
+            ):
                 slow_active = False
                 eff_factor = 1.0
             else:
-                safe_max_v = ((nxt_src - zone_pos) / max(0.2, active_rem_wall + gap)) / max(0.1, self._user_speed)
+                safe_max_v = ((nxt_src - zone_pos) / max(0.2, active_rem_wall + gap)) / spd_now
                 eff_factor = max(1.0, min(eff_factor, safe_max_v))
                 if eff_factor <= 1.02:
                     slow_active = False
@@ -992,9 +1171,10 @@ class SyncController(QObject):
                                 self._pending_clip = nxt
                                 if self._pending_wait_since is None:
                                     self._pending_wait_since = min(media_pos, trigger_pos)
+                            hold_thresh = self._effective_hold_threshold()
                             if (
                                 self._pending_wait_since is not None
-                                and (media_pos - self._pending_wait_since) > self._cfg.dub.sync_tolerance_seconds
+                                and (media_pos - self._pending_wait_since) > hold_thresh
                                 and self._cfg.dub.overflow_strategy != "none"
                                 and not self._holding_video
                             ):

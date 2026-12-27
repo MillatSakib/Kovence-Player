@@ -867,6 +867,12 @@ class DubPipeline(QObject):
     def is_degraded(self) -> bool:
         return self._degraded
 
+    @property
+    def is_running(self) -> bool:
+        with self._lock:
+            th = self._asr_thread
+        return bool(th is not None and th.is_alive())
+
     def update_playhead(self, pos: float) -> None:
         with self._playhead_cv:
             self._playhead = pos
@@ -1081,7 +1087,7 @@ class DubPipeline(QObject):
                     **({"untranslated_fallback": True} if getattr(s, "untranslated_fallback", False) else {}),
                 }
                 for s in sorted(all_segs, key=lambda x: x.src_start)
-                if (s.src_text or "").strip()
+                if (s.src_text or "").strip() and math.isfinite(s.src_start) and math.isfinite(s.src_end) and s.src_end > s.src_start
             ],
             "updated_at": time.time(),
         }
@@ -1815,9 +1821,10 @@ class DubPipeline(QObject):
         max_attempts: int | None = None,
         attempt_timeout_s: float | None = None,
         adaptive_rate: bool | None = None,
+        fit_to_target: bool | None = None,
         **kwargs,
     ) -> tuple[Path, float]:
-        if max_attempts is not None or adaptive_rate is not None:
+        if max_attempts is not None or adaptive_rate is not None or fit_to_target is not None:
             try:
                 params = inspect.signature(fn).parameters
                 accepts_var_kw = any(
@@ -1830,6 +1837,8 @@ class DubPipeline(QObject):
                         kwargs["attempt_timeout_s"] = attempt_timeout_s
                 if adaptive_rate is not None and (accepts_var_kw or "adaptive_rate" in params):
                     kwargs["adaptive_rate"] = adaptive_rate
+                if fit_to_target is not None and (accepts_var_kw or "fit_to_target" in params):
+                    kwargs["fit_to_target"] = fit_to_target
             except (TypeError, ValueError):
                 pass
         return fn(*args, **kwargs)
@@ -1998,7 +2007,10 @@ class DubPipeline(QObject):
                     max_video_speed=self._cfg.dub.max_video_speed,
                     max_attempts=a_use,
                     attempt_timeout_s=attempt_timeout_s,
-                    adaptive_rate=(override_rate is None),
+                    # Keep TTS at uniform natural base rate (like bangladub-chrome);
+                    # real-time SmoothSpeedController glides playback speed across chunks.
+                    adaptive_rate=False,
+                    fit_to_target=False,
                 )
                 rate_fn = getattr(self._auto_tts, "current_thread_effective_rate", None)
                 used_rate = rate_fn() if callable(rate_fn) else None
@@ -2021,7 +2033,8 @@ class DubPipeline(QObject):
                 max_video_speed=self._cfg.dub.max_video_speed,
                 max_attempts=a_use,
                 attempt_timeout_s=attempt_timeout_s,
-                adaptive_rate=(override_rate is None),
+                adaptive_rate=False,
+                fit_to_target=False,
             )
             return c_path, None, None, c_dur, r_use
 
@@ -2045,16 +2058,8 @@ class DubPipeline(QObject):
                     max_attempts=max_attempts,
                     attempt_timeout_s=attempt_timeout_s,
                 )
-                d_bytes, d_dur = maybe_fit_cached_tts_bytes(
-                    self._cache,
-                    k,
-                    d_bytes,
-                    raw_d_dur,
-                    target_dur_s,
-                    max_audio_speed=self._cfg.dub.max_audio_speed,
-                )
-                used_fb = AutoTTSProvider._effective_rate_after_fit(fb_rate, raw_d_dur, d_dur)
-                return None, k, d_bytes, d_dur, used_fb
+                # Keep fallback clips pure natural rate; SmoothSpeedController owns tempo.
+                return None, k, d_bytes, raw_d_dur, fb_rate
             c_path, c_dur = self._call_synth_cached(
                 self._auto_tts.edge.synthesize_cached,
                 self._cache,
@@ -2067,21 +2072,6 @@ class DubPipeline(QObject):
                 max_attempts=max_attempts,
                 attempt_timeout_s=attempt_timeout_s,
             )
-            cleaned_fb = sanitize_tts_text_for_lang(
-                txt, "bn" if eff_voice.lower().startswith("bn-") else None
-            )
-            if cleaned_fb:
-                sr = EdgeTTSProvider._sanitize_rate_vol(fb_rate)
-                sp = EdgeTTSProvider._sanitize_pitch(self._cfg.tts.pitch)
-                sv = EdgeTTSProvider._sanitize_rate_vol(self._cfg.tts.volume)
-                c_dur = maybe_fit_cached_tts_clip(
-                    self._cache,
-                    make_tts_key(cleaned_fb, eff_voice, sr, sp, sv),
-                    c_path,
-                    c_dur,
-                    target_dur_s,
-                    max_audio_speed=self._cfg.dub.max_audio_speed,
-                )
             return c_path, None, None, c_dur, fb_rate
 
         try:
@@ -2120,7 +2110,7 @@ class DubPipeline(QObject):
             return _TTSSynthOutcome(seg=seg, cancelled_or_stale=True)
         except OfflineTTSUnavailableError as exc:
             try:
-                eff_fb_rate = override_rate if override_rate is not None else self._estimate_edge_rate(txt, eff_target)
+                eff_fb_rate = override_rate if override_rate is not None else self._cfg.tts.rate
                 clip_path, clip_key, clip_bytes, dur, used_rate = _do_edge_fb_synth(eff_fb_rate)
                 if self._is_stale(gen, token):
                     return _TTSSynthOutcome(seg=seg, cancelled_or_stale=True)
@@ -2172,15 +2162,7 @@ class DubPipeline(QObject):
                         sibling,
                     )
                     try:
-                        rescue_rate = (
-                            override_rate
-                            if override_rate is not None
-                            else self._estimate_edge_rate(txt, eff_target)
-                        )
-                        if override_rate is None:
-                            r_pct = AutoTTSProvider._parse_rate_pct(rescue_rate)
-                            if r_pct > 20:
-                                rescue_rate = "+20%"
+                        rescue_rate = override_rate if override_rate is not None else self._cfg.tts.rate
                         clip_path, clip_key, clip_bytes, dur, used_rate = _do_auto_synth(
                             voice_arg=sibling,
                             rate_arg=rescue_rate,
@@ -2223,7 +2205,7 @@ class DubPipeline(QObject):
                 )
             logger.warning("TTS failed for seg %d (%s), retrying with Edge TTS fallback", seg.id, exc)
             try:
-                eff_fb_rate = override_rate if override_rate is not None else self._estimate_edge_rate(txt, eff_target)
+                eff_fb_rate = override_rate if override_rate is not None else self._cfg.tts.rate
                 clip_path, clip_key, clip_bytes, dur, used_rate = _do_edge_fb_synth(eff_fb_rate)
                 if self._is_stale(gen, token):
                     return _TTSSynthOutcome(seg=seg, cancelled_or_stale=True)
@@ -3247,6 +3229,7 @@ class DubPipeline(QObject):
                     win_len = min(40.0, rem_target)
                 else:
                     win_len = min(22.0, float(self._cfg.dub.buffer_seconds))
+                win_len = max(1.0, win_len)
                 end_t = min(cursor + win_len, range_end)
                 if self._coverage.is_covered(cursor, end_t) or self._asr_coverage.is_covered(cursor, end_t):
                     _flush_held_tail(into_ai_buffer=is_ai_mode)
@@ -3281,11 +3264,19 @@ class DubPipeline(QObject):
                 pcm_audible = False
                 locked_window_failed = False
                 attempt_end = end_t
+                forced_advance = False
                 cached = self._cache.get_asr_window(asr_key)
                 if cached is not None:
                     cached_det_lang = cached.get("detected_lang", effective_src)
                     cached_det_prob = float(cached.get("detected_prob", 1.0))
                     cached_base = (cached_det_lang or "").split("-")[0].strip().lower()
+                    try:
+                        cached_ns_chk = float(cached["next_start"])
+                    except (TypeError, ValueError):
+                        cached_ns_chk = float("nan")
+                    cached_is_last_chk = bool(cached.get("is_last", False)) or (
+                        math.isfinite(cached_ns_chk) and cached_ns_chk >= range_end - 0.25
+                    )
                     cached_sents = [
                         Sentence(
                             text=s["text"],
@@ -3296,8 +3287,11 @@ class DubPipeline(QObject):
                         )
                         for s in cached["sentences"]
                     ]
-                    if any(is_gibberish_text(s.text, expected_lang=cached_base) for s in cached_sents) or (
-                        cached_base in _NICHE_CONFUSABLE_LANGS and cached_det_prob < 0.55
+                    if (
+                        not math.isfinite(cached_ns_chk)
+                        or (not cached_is_last_chk and cached_ns_chk <= cursor + 0.05)
+                        or any(is_gibberish_text(s.text, expected_lang=cached_base) for s in cached_sents)
+                        or (cached_base in _NICHE_CONFUSABLE_LANGS and cached_det_prob < 0.55)
                     ):
                         cached = None
                 if cached is not None:
@@ -3322,6 +3316,7 @@ class DubPipeline(QObject):
                     attempt_end = end_t
                     max_extend_s = min(60.0, max(win_len + 20.0, win_len * 1.6))
                     extend_step_s = 15.0
+                    extend_count = 0
                     extract_retries = 0
                     try:
                         while True:
@@ -3496,35 +3491,37 @@ class DubPipeline(QObject):
                                 allow_incomplete=False,
                                 boundary_guard_s=1.6,
                             )
-                            has_unterminated = any(not s.ends_with_terminator for s in raw_sents)
                             det_base_chk = (det_lang or effective_src or "").split("-")[0].strip().lower()
                             has_gibberish_raw = any(
                                 is_gibberish_text(s.text, expected_lang=det_base_chk) for s in raw_sents
                             )
-                            needs_full_stop = (
+                            # Retry on BOTH unterminated sentences AND dangling-ellipsis / zero-commit returns
+                            # (compute_window_commit treats '...' as terminated yet returns [] with next_start==cursor).
+                            needs_commit_retry = (
                                 not is_last
                                 and bool(raw_sents)
-                                and not has_gibberish_raw
-                                and has_unterminated
                                 and (not commit_sents or next_start <= cursor + 1.0)
                             )
                             can_extend = (
-                                attempt_end < range_end - 0.25
+                                extend_count < 4
+                                and not has_gibberish_raw
+                                and attempt_end < range_end - 0.25
                                 and (attempt_end - cursor) < min(50.0, max_extend_s - 0.5)
                             )
-                            if needs_full_stop and can_extend:
+                            if needs_commit_retry and can_extend:
                                 new_end = min(range_end, attempt_end + extend_step_s, cursor + max_extend_s)
                                 if new_end > attempt_end + 0.25:
                                     logger.debug(
-                                        "Window [%.1f..%.1fs] ended before full stop; extending to %.1fs.",
+                                        "Window [%.1f..%.1fs] needs more context (incomplete/dangling); extending to %.1fs.",
                                         cursor,
                                         attempt_end,
                                         new_end,
                                     )
+                                    extend_count += 1
                                     attempt_end = new_end
                                     continue
 
-                            if needs_full_stop:
+                            if needs_commit_retry:
                                 commit_sents, next_start, is_last = compute_window_commit(
                                     raw_sents,
                                     cursor,
@@ -3533,6 +3530,20 @@ class DubPipeline(QObject):
                                     allow_incomplete=True,
                                     boundary_guard_s=1.6,
                                 )
+
+                            # Hard loop-termination invariant: every non-last window must strictly advance cursor.
+                            if not math.isfinite(next_start) or (not is_last and next_start <= cursor + 0.05):
+                                safe_next = min(range_end, max(attempt_end, cursor + 1.0))
+                                logger.warning(
+                                    "ASR window [%.2f..%.2f] returned non-advancing next_start=%r; forcing advance to %.2f.",
+                                    cursor,
+                                    attempt_end,
+                                    next_start,
+                                    safe_next,
+                                )
+                                next_start = safe_next
+                                is_last = next_start >= range_end - 0.25
+                                forced_advance = True
 
                             if (
                                 src_lang_cfg == "auto"
@@ -3556,7 +3567,14 @@ class DubPipeline(QObject):
                             ]
                             shaky_niche = det_base_chk in _NICHE_CONFUSABLE_LANGS and det_prob < 0.55
                             has_gibberish_sents = len(sents) != len(commit_sents)
-                            if (sents or not pcm_audible) and not has_gibberish_sents and not shaky_niche:
+                            if (
+                                not forced_advance
+                                and (sents or not pcm_audible)
+                                and not has_gibberish_sents
+                                and not shaky_niche
+                                and math.isfinite(next_start)
+                                and (is_last or next_start > cursor + 0.05)
+                            ):
                                 self._cache.put_asr_window(
                                     asr_key,
                                     {
@@ -3591,8 +3609,8 @@ class DubPipeline(QObject):
                                     tolerance=0.1,
                                 )
                             sents = []
-                            next_start = attempt_end
-                            is_last = attempt_end >= range_end - 0.25
+                            next_start = min(range_end, max(attempt_end, cursor + 0.5))
+                            is_last = next_start >= range_end - 0.25
                             det_lang = effective_src
                             det_prob = 0.0
                             if is_forward_range:
@@ -3624,7 +3642,7 @@ class DubPipeline(QObject):
                             self._lang_votes[bad_lang] = decayed
                         else:
                             self._lang_votes.pop(bad_lang, None)
-                    elif src_lang_cfg == "auto" and det_lang:
+                    elif src_lang_cfg == "auto" and det_lang and not forced_advance:
                         det_base_raw = det_lang.split("-")[0].strip().lower()
                         all_gib = bool(sents) and all(
                             is_gibberish_text(s.text, expected_lang=det_base_raw) for s in sents
@@ -3665,7 +3683,7 @@ class DubPipeline(QObject):
 
                 eff_lang = det_lang or effective_src
                 if already_streamed:
-                    _flush_held_tail()
+                    _flush_held_tail(into_ai_buffer=is_ai_mode)
                     last_end = already_streamed[-1].end
                     tail_sents = [
                         s
@@ -3692,7 +3710,7 @@ class DubPipeline(QObject):
                             )
                             dispatch_win_start = ht_start
                         else:
-                            _flush_held_tail()
+                            _flush_held_tail(into_ai_buffer=is_ai_mode)
 
                 tail_sents = [s for s in tail_sents if s.text.strip()]
                 should_hold_last = (
@@ -3734,20 +3752,21 @@ class DubPipeline(QObject):
                     self._timeline.add_segments(new_segs)
 
                 if not new_segs and held_tail is None and not already_streamed:
-                    self._asr_coverage.add_interval(cursor, next_start)
-                    if not pcm_audible:
-                        self._coverage.add_interval(cursor, next_start)
-                    else:
-                        ph = DubSegment(
-                            id=self._timeline.allocate_id(),
-                            src_start=cursor,
-                            src_end=next_start,
-                            src_text="[Music]",
-                            dst_text="",
-                            status="failed",
-                        )
-                        self._timeline.add_segments([ph])
-                        self._coverage.add_interval(cursor, next_start)
+                    if next_start > cursor + 0.05:
+                        self._asr_coverage.add_interval(cursor, next_start)
+                        if not pcm_audible:
+                            self._coverage.add_interval(cursor, next_start)
+                        else:
+                            ph = DubSegment(
+                                id=self._timeline.allocate_id(),
+                                src_start=cursor,
+                                src_end=next_start,
+                                src_text="[Music]",
+                                dst_text="",
+                                status="failed",
+                            )
+                            self._timeline.add_segments([ph])
+                            self._coverage.add_interval(cursor, next_start)
                     self._save_partial_sidecar_throttled()
                     if is_forward_range:
                         self._timeline.mark_asr_window_done(next_start, is_last=False)
@@ -3803,6 +3822,9 @@ class DubPipeline(QObject):
 
                 if is_ai_mode and first_window and ai_stage == 0:
                     ai_stage = 1
+                if not math.isfinite(next_start) or (not is_last and next_start <= cursor + 0.05):
+                    next_start = min(range_end, max(attempt_end, cursor + 1.0))
+                    is_last = next_start >= range_end - 0.25
                 cursor = next_start
                 first_window_state[0] = False
                 if is_last:

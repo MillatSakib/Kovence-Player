@@ -95,6 +95,15 @@ def compute_mid_clip_seek_offset(
     return round(chosen, 3)
 
 
+def _clamp_f(val: float, lo: float, hi: float) -> float:
+    return lo if val < lo else (hi if val > hi else val)
+
+
+def _smoothstep(x: float) -> float:
+    t = _clamp_f(x, 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
 def compute_smooth_tempo_step(
     cur_tempo: float,
     rem_audio_s: float,
@@ -107,39 +116,36 @@ def compute_smooth_tempo_step(
     user_speed: float = 1.0,
     gap_s: float = 0.05,
     span_to_next_s: float | None = None,
+    lag_s: float = 0.0,
+    max_drift_s: float = 5.0,
 ) -> tuple[float, float]:
-    """Compute `(next_tempo, desired_tempo)` with adaptive slew-rate limiting.
+    """Compute `(next_tempo, desired_tempo)` with dual-regime smooth slew-rate limiting.
 
-    - Audio behind video (`rem_audio > avail_wall * cur_tempo`): ramps UP gradually
-      (0.28x/s normally, scaling smoothly up to 0.65x/s when urgently behind).
-    - Audio ahead of video: ramps DOWN gently (0.22x/s) toward 1.0x (or `min_audio_speed`
-      when video fast-forward cannot absorb the lead).
-    - Caps single-tick change at 0.06x and keeps a 0.025x deadband to avoid wobble.
+    - Inside `max_drift_s`: gentle glide (0.08x/s up, 0.07x/s down) with deadband so speed
+      changes remain nearly imperceptible.
+    - Beyond `max_drift_s`: accelerates smoothly (0.25x/s..0.60x/s up) to recalibrate
+      back inside the smooth drift window.
     """
     min_a = max(0.50, min(1.00, float(min_audio_speed)))
     max_a = max(1.00, float(max_audio_speed))
     max_v = max(1.00, float(max_video_speed))
-    cur = max(min_a, min(max_a, float(cur_tempo)))
-    dt = max(0.02, min(0.25, float(dt_s)))
+    drift_limit = max(1.0, float(max_drift_s))
+    cur = _clamp_f(float(cur_tempo), min_a, max_a)
+    dt = _clamp_f(float(dt_s), 0.0, 0.25)
     if not (math.isfinite(rem_audio_s) and math.isfinite(avail_wall_s)):
         return cur, cur
 
-    urgent = False
+    eff_lag = max(0.0, float(lag_s)) if math.isfinite(lag_s) else 0.0
     if avail_wall_s <= 0.15:
         desired = max_a
-        urgent = True
+        eff_lag = max(eff_lag, drift_limit + 1.0)
     else:
         needed = rem_audio_s / avail_wall_s
-        if needed >= max_a * 1.12 or avail_wall_s <= 0.45:
-            urgent = True
         if needed > 1.0:
             desired = min(max_a, needed)
-            if desired < (max_a - 1e-4) and abs(desired - cur) <= 0.025:
+            if desired < (max_a - 1e-4) and abs(desired - cur) <= 0.04:
                 desired = cur
         elif max_v > 1.001:
-            # Let video fast-forward keep voice natural near 1.0x when possible;
-            # slow audio gently only if video fast-forward alone cannot absorb the lead
-            # or when recovering down from an elevated tempo.
             raw_span = span_to_next_s if span_to_next_s is not None else (avail_wall_s + gap_s)
             min_video_budget = max(0.15, (raw_span / max_v) - gap_s)
             if cur > 1.02 and rem_audio_s <= avail_wall_s * 0.96:
@@ -152,29 +158,546 @@ def compute_smooth_tempo_step(
                 desired = cur
         else:
             desired = max(min_a, min(1.0, needed))
-            if desired > (min_a + 1e-4) and desired < (1.0 - 1e-4) and abs(desired - cur) <= 0.025:
+            if desired > (min_a + 1e-4) and desired < (1.0 - 1e-4) and abs(desired - cur) <= 0.04:
                 desired = cur
 
-    desired = max(min_a, min(max_a, desired))
+    desired = _clamp_f(desired, min_a, max_a)
     err = desired - cur
     abs_err = abs(err)
     if abs_err <= 0.005:
         return desired, desired
 
     if err > 0.0:
-        if urgent:
-            max_rate = 0.65
+        if eff_lag > drift_limit:
+            w = _clamp_f((eff_lag / drift_limit - 1.0) / 0.50, 0.0, 1.0)
+            max_rate = 0.25 + 0.35 * w
         else:
-            # Smoothly scale between 0.28x/s (calm drift) and 0.55x/s (tight deadline).
-            urgency = max(0.0, min(1.0, (2.2 - avail_wall_s) / 1.8))
-            max_rate = 0.28 + 0.27 * urgency
+            max_rate = 0.08
     else:
-        # Relax slightly more gently so voice deceleration sounds completely natural.
-        max_rate = 0.22
+        max_rate = 0.14 if cur > 1.02 and eff_lag <= 0.25 * drift_limit else 0.07
 
     step = math.copysign(min(abs_err, max_rate * dt, 0.06), err)
-    nxt = max(min_a, min(max_a, cur + step))
+    nxt = _clamp_f(cur + step, min_a, max_a)
     return nxt, desired
+
+
+class SmoothSpeedController:
+    """Dual-regime broadcast smooth adaptive speed controller.
+
+    Combines multi-chunk causal lookahead, bounded drift absorption, inter-chunk
+    pace continuity, asymmetric tail freeze, and dual-regime slew-rate ramping:
+    - Within `max_drift_s` (default 5.0s): glides gently (<= 0.08x/s up, <= 0.07x/s
+      down, <= +-0.04x between back-to-back sentences) while a bounded leaky
+      integrator prevents sustained steady-state lag from stalling.
+    - Beyond `max_drift_s`: switches continuously into fast recalibration
+      (0.25x/s..0.60x/s up toward `max_audio_speed`) until drift returns inside
+      the smooth window, then settles gently back down.
+    """
+
+    DEFAULT_CHARS_PER_SEC = 13.5
+    MIN_CHARS_PER_SEC = 8.0
+    MAX_CHARS_PER_SEC = 22.0
+
+    HORIZON_MAX_CHUNKS = 8
+    HORIZON_MAX_SPAN_S = 32.0
+    SILENCE_BREAK_S = 3.0
+
+    MAX_BOUNDARY_STEP_UP = 0.04
+    MAX_BOUNDARY_STEP_DOWN = 0.04
+    MAX_LEAD_BOUNDARY_STEP_DOWN = 0.06
+    MAX_RECAL_BOUNDARY_STEP_UP = 0.10
+    SILENCE_GAP_MIN_S = 1.2
+    SILENCE_DECAY_PER_S = 0.16
+
+    LEAD_TRIGGER_S = 0.5
+    EARLY_FINISH_TRIGGER_S = 0.8
+
+    MID_CHUNK_TAIL_FREEZE_S = 1.0
+    MID_CHUNK_TAIL_PROGRESS = 0.72
+    MID_CHUNK_MAX_DEVIATION = 0.15
+    MID_CHUNK_DEADBAND = 0.04
+    MID_CHUNK_EMA_ALPHA = 0.22
+    MID_CHUNK_RECAL_ALPHA = 0.65
+    BOUNDARY_TARGET_EMA_ALPHA = 0.45
+
+    RAMP_UP_CALM_PER_S = 0.08
+    RAMP_DOWN_CALM_PER_S = 0.07
+    RAMP_DOWN_LEAD_PER_S = 0.14
+    RAMP_UP_RECAL_MIN_PER_S = 0.25
+    RAMP_UP_RECAL_MAX_PER_S = 0.60
+
+    LAG_IN_DEADBAND_RATIO = 0.12
+    LAG_IN_MAX_FRAC = 0.50
+    LAG_OUT_KNEE_RATIO = 0.35
+    INTEGRATOR_GAIN = 0.035
+    INTEGRATOR_DECAY = 0.15
+    INTEGRATOR_MAX = 0.35
+
+    def __init__(self) -> None:
+        self._chars_per_sec_ema: float = self.DEFAULT_CHARS_PER_SEC
+        self._has_active_pace: bool = False
+        self._current_rate: float = 1.0
+        self._target_rate: float = 1.0
+        self._chunk_start_rate: float = 1.0
+        self._last_chunk_end_pos: float = -1.0
+        self._last_user_speed: float = 1.0
+        self._lag_integrator: float = 0.0
+        self._lead_accel_down: bool = False
+
+    def reset(
+        self,
+        *,
+        base_rate: float = 1.0,
+        min_audio_speed: float = 0.95,
+        max_audio_speed: float = 1.40,
+    ) -> None:
+        min_a = max(0.50, min(1.00, float(min_audio_speed)))
+        max_a = max(1.00, float(max_audio_speed))
+        base = round(_clamp_f(float(base_rate), min_a, max_a), 4)
+        self._has_active_pace = False
+        self._current_rate = base
+        self._target_rate = base
+        self._chunk_start_rate = base
+        self._last_chunk_end_pos = -1.0
+        self._lag_integrator = 0.0
+        self._lead_accel_down = False
+
+    @property
+    def current_rate(self) -> float:
+        return self._current_rate
+
+    @property
+    def target_rate(self) -> float:
+        return self._target_rate
+
+    @property
+    def integrator(self) -> float:
+        return self._lag_integrator
+
+    def seed_pace(
+        self,
+        rate: float,
+        *,
+        user_speed: float = 1.0,
+        min_audio_speed: float = 0.95,
+        max_audio_speed: float = 1.40,
+    ) -> float:
+        """Seed active pace cleanly without touching private controller fields."""
+        eff_floor, eff_max, _base_pace = self._effective_bounds(
+            user_speed, min_audio_speed, max_audio_speed
+        )
+        clamped = round(_clamp_f(float(rate) if math.isfinite(float(rate)) else _base_pace, eff_floor, eff_max), 4)
+        self._current_rate = clamped
+        self._target_rate = clamped
+        self._chunk_start_rate = clamped
+        self._has_active_pace = True
+        self._last_user_speed = max(0.1, float(user_speed))
+        return clamped
+
+    @staticmethod
+    def _effective_bounds(
+        user_speed: float,
+        min_audio_speed: float,
+        max_audio_speed: float,
+    ) -> tuple[float, float, float]:
+        """Return `(eff_floor, eff_max, base_pace)` coupled to absolute video `user_speed`."""
+        spd = max(0.25, float(user_speed) if math.isfinite(float(user_speed)) else 1.0)
+        min_a = max(0.50, min(1.00, float(min_audio_speed)))
+        max_a = max(1.00, float(max_audio_speed))
+        # When watching faster than 1.0x, allow catch-up headroom above user_speed (capped at 2.0x).
+        eff_max = min(2.00, max(max_a, spd * 1.25)) if spd > 1.0 else max_a
+        eff_floor = max(0.50, spd) if spd < min_a else min_a
+        base_pace = _clamp_f(spd, eff_floor, eff_max)
+        return eff_floor, eff_max, base_pace
+
+    def observe_chunk_duration(self, text: str, audio_dur_s: float) -> None:
+        ln = len((text or "").strip())
+        if ln < 6 or not math.isfinite(audio_dur_s) or audio_dur_s < 0.4:
+            return
+        sample = _clamp_f(ln / audio_dur_s, self.MIN_CHARS_PER_SEC, self.MAX_CHARS_PER_SEC)
+        self._chars_per_sec_ema = self._chars_per_sec_ema * 0.85 + sample * 0.15
+
+    def _estimate_duration_s(self, seg: DubSegment) -> float:
+        dur = float(seg.clip_duration or 0.0)
+        if math.isfinite(dur) and dur > 0.05:
+            return dur
+        ln = max(4, len((seg.dst_text or seg.src_text or "").strip()))
+        return _clamp_f(ln / self._chars_per_sec_ema, 0.45, 25.0)
+
+    def _dual_regime_lag_rate(
+        self,
+        lag_s: float,
+        max_drift_s: float,
+        base_floor: float,
+        max_a: float,
+    ) -> float:
+        """Continuous dual-regime target rate curve from `lag_s` relative to `max_drift_s`."""
+        if max_a <= base_floor + 1e-4:
+            return max_a
+        drift_limit = max(1.0, float(max_drift_s))
+        u = max(0.0, lag_s) / drift_limit
+        span = max_a - base_floor
+        if u <= 1.0:
+            x = (u - self.LAG_IN_DEADBAND_RATIO) / (1.0 - self.LAG_IN_DEADBAND_RATIO)
+            s_in = _smoothstep(x)
+            frac = min(1.0, self.LAG_IN_MAX_FRAC * s_in + self._lag_integrator)
+            return base_floor + span * frac
+        # Outside smooth drift window: continuous at u=1.0, steep quadratic recalibration toward max_a.
+        w = _clamp_f((u - 1.0) / self.LAG_OUT_KNEE_RATIO, 0.0, 1.0)
+        s_out = 1.0 - (1.0 - w) * (1.0 - w)
+        at_one = base_floor + span * min(1.0, self.LAG_IN_MAX_FRAC + self._lag_integrator)
+        return at_one + (max_a - at_one) * s_out
+
+    def compute_horizon_rate(
+        self,
+        seg: DubSegment,
+        upcoming_segs: list[DubSegment],
+        video_pos_s: float,
+        rem_audio_s: float | None = None,
+        *,
+        user_speed: float = 1.0,
+        min_audio_speed: float = 0.95,
+        max_audio_speed: float = 1.40,
+        max_video_speed: float = 1.50,
+        max_drift_s: float = 5.0,
+        gap_s: float = 0.22,
+    ) -> tuple[float, float, float, float]:
+        """Return `(horizon_rate, lag_s, lead_s, projected_early_s)` in wall-clock units."""
+        spd = max(0.1, float(user_speed))
+        eff_floor, max_a, base_pace = self._effective_bounds(
+            spd, min_audio_speed, max_audio_speed
+        )
+        max_v = max(1.00, float(max_video_speed))
+        drift_limit = max(1.0, float(max_drift_s))
+        gap = max(0.02, float(gap_s))
+        base_floor = base_pace if max_v > 1.001 else eff_floor
+
+        full_audio = max(0.05, self._estimate_duration_s(seg))
+        active_audio = max(0.05, float(rem_audio_s) if rem_audio_s is not None else full_audio)
+        audio_progress = _clamp_f(1.0 - active_audio / full_audio, 0.0, 1.0) if rem_audio_s is not None else 0.0
+        audio_timeline_pos = seg.src_start + audio_progress * max(0.0, seg.src_end - seg.src_start)
+        signed_err_wall = (video_pos_s - audio_timeline_pos) / spd
+        lag_s = max(0.0, signed_err_wall)
+        lead_s = max(0.0, -signed_err_wall)
+
+        now_wall = video_pos_s / spd
+        audio_tl_wall = audio_timeline_pos / spd
+        next_seg = upcoming_segs[0] if upcoming_segs else None
+        slot_end_media = max(seg.src_end, next_seg.src_start) if next_seg is not None else seg.src_end
+        proj_finish_wall = now_wall + active_audio / max(eff_floor, self._current_rate)
+        projected_early_s = max(0.0, (slot_end_media / spd) - proj_finish_wall)
+
+        # Build contiguous lookahead horizon (<= 8 chunks, <= 32s span, stop at >3s silence).
+        horizon: list[DubSegment] = [seg]
+        prev_end = seg.src_end / spd
+        for c in upcoming_segs:
+            if len(horizon) >= self.HORIZON_MAX_CHUNKS:
+                break
+            c_start_w = c.src_start / spd
+            if (c_start_w - now_wall) > self.HORIZON_MAX_SPAN_S:
+                break
+            if (c_start_w - prev_end) > self.SILENCE_BREAK_S:
+                break
+            horizon.append(c)
+            prev_end = max(prev_end, c.src_end / spd)
+
+        after_horizon = upcoming_segs[len(horizon) - 1] if len(horizon) - 1 < len(upcoming_segs) else None
+        headroom = max(0.0, drift_limit - lag_s)
+        max_drift_cap = max(0.95, drift_limit * 0.45)
+        drift_allowance = min(max_drift_cap, headroom * 0.55)
+        tau = (
+            _clamp_f(drift_limit * 1.0, 2.5, 5.5)
+            if lag_s > drift_limit * 0.7
+            else _clamp_f(drift_limit * 1.5, 4.5, 9.0)
+        )
+
+        def _is_feasible(rate: float) -> bool:
+            cursor = now_wall
+            for k, ch in enumerate(horizon):
+                audio_k = active_audio if k == 0 else self._estimate_duration_s(ch)
+                release = cursor if k == 0 else max(cursor, ch.src_start / spd)
+                finish = release + audio_k / rate
+                if k == 0 and len(horizon) > 1 and finish <= (horizon[1].src_start / spd) - 0.05:
+                    return True
+                nxt_ch = horizon[k + 1] if (k + 1) < len(horizon) else after_horizon
+                ch_end_w = ch.src_end / spd
+                if nxt_ch is not None:
+                    nxt_start_w = nxt_ch.src_start / spd
+                    tail_slack = _clamp_f(nxt_start_w - ch_end_w, 0.2, 1.6)
+                    deadline_k = max(ch_end_w, min(nxt_start_w, ch_end_w + tail_slack))
+                else:
+                    deadline_k = ch_end_w + 0.6
+                is_last = k == (len(horizon) - 1)
+                allow_k = (
+                    (drift_allowance if len(horizon) == 1 else min(0.25, drift_allowance * 0.35))
+                    if is_last
+                    else drift_allowance
+                )
+                delta_k = max(0.5, deadline_k - audio_tl_wall)
+                residual_allow = lag_s * math.exp(-delta_k / tau) if lag_s > 0.0 else 0.0
+                if finish > deadline_k + max(allow_k, residual_allow) + 0.02:
+                    return False
+                cursor = finish
+            return True
+
+        # Lower bound stays at base_pace when video fast-forward covers calm gaps; otherwise can gently dip to eff_floor.
+        lo_bound = base_floor
+        if max_v <= 1.001 and eff_floor < base_pace - 0.001 and lag_s < 0.25:
+            lo_bound = eff_floor
+        elif max_v > 1.001 and eff_floor < base_pace - 0.001 and next_seg is not None and lag_s < 0.25:
+            raw_span = max(0.2, (next_seg.src_start / spd) - now_wall)
+            min_video_budget = max(0.15, (raw_span / max_v) - gap)
+            if active_audio < min_video_budget * 0.92:
+                lo_bound = max(eff_floor, min(base_pace, active_audio / min_video_budget))
+
+        bottleneck = lo_bound
+        if not _is_feasible(lo_bound):
+            if not _is_feasible(max_a):
+                bottleneck = max_a
+            else:
+                lo, hi = lo_bound, max_a
+                for _ in range(12):
+                    mid = (lo + hi) * 0.5
+                    if _is_feasible(mid):
+                        hi = mid
+                    else:
+                        lo = mid
+                bottleneck = hi
+
+        lag_rate = self._dual_regime_lag_rate(lag_s, drift_limit, base_pace, max_a)
+        rate = max(bottleneck, lag_rate) if lag_s > self.LAG_IN_DEADBAND_RATIO * drift_limit else bottleneck
+
+        # Protect ultra-short words (< 0.9s) from abrupt speedup unless past 70% of drift budget
+        if (
+            rem_audio_s is None
+            and active_audio < 0.9
+            and lag_s < drift_limit * 0.7
+            and len(horizon) == 1
+        ):
+            rate = min(rate, base_pace + 0.12)
+
+        rate = _clamp_f(rate, eff_floor, max_a)
+        if abs(rate - base_pace) < 0.025 and lag_s < drift_limit * 0.5:
+            rate = base_pace
+        return round(rate, 4), lag_s, lead_s, projected_early_s
+
+    def decide_chunk_start(
+        self,
+        seg: DubSegment,
+        upcoming_segs: list[DubSegment],
+        video_pos_s: float,
+        *,
+        rem_audio_s: float | None = None,
+        user_speed: float = 1.0,
+        min_audio_speed: float = 0.95,
+        max_audio_speed: float = 1.40,
+        max_video_speed: float = 1.50,
+        max_drift_s: float = 5.0,
+        gap_s: float = 0.22,
+    ) -> float:
+        """Choose a smooth starting tempo preserving continuity across consecutive sentences."""
+        spd = max(0.1, float(user_speed))
+        eff_floor, max_a, base_pace = self._effective_bounds(
+            spd, min_audio_speed, max_audio_speed
+        )
+        drift_limit = max(1.0, float(max_drift_s))
+        self.observe_chunk_duration(seg.dst_text or seg.src_text or "", float(seg.clip_duration or 0.0))
+
+        horizon_rate, lag_s, lead_s, projected_early_s = self.compute_horizon_rate(
+            seg,
+            upcoming_segs,
+            video_pos_s,
+            rem_audio_s,
+            user_speed=spd,
+            min_audio_speed=min_audio_speed,
+            max_audio_speed=max_audio_speed,
+            max_video_speed=max_video_speed,
+            max_drift_s=drift_limit,
+            gap_s=gap_s,
+        )
+        speed_changed = abs(spd - self._last_user_speed) >= 0.05
+        self._last_user_speed = spd
+
+        is_ahead_or_early = horizon_rate < self._current_rate and (
+            lead_s >= self.LEAD_TRIGGER_S or projected_early_s >= self.EARLY_FINISH_TRIGGER_S
+        )
+        self._lead_accel_down = is_ahead_or_early
+
+        chosen = horizon_rate
+        next_target = horizon_rate
+        if self._has_active_pace and not speed_changed:
+            gap_wall = (
+                max(0.0, (video_pos_s - self._last_chunk_end_pos) / spd)
+                if self._last_chunk_end_pos >= 0.0
+                else 0.0
+            )
+            is_real_pause = gap_wall >= self.SILENCE_GAP_MIN_S
+            extra_step = (gap_wall - self.SILENCE_GAP_MIN_S) * self.SILENCE_DECAY_PER_S if is_real_pause else 0.0
+            recalibrating = lag_s > drift_limit
+
+            # Decay accumulated drift integrator cleanly across real pauses or when ahead.
+            if gap_wall >= 4.0 or lead_s >= self.LEAD_TRIGGER_S:
+                self._lag_integrator = 0.0
+            elif is_real_pause:
+                self._lag_integrator = max(0.0, self._lag_integrator - (gap_wall - 0.5) * 0.12)
+
+            max_up = (self.MAX_RECAL_BOUNDARY_STEP_UP if recalibrating else self.MAX_BOUNDARY_STEP_UP) + extra_step
+            max_down = (
+                self.MAX_LEAD_BOUNDARY_STEP_DOWN if is_ahead_or_early else self.MAX_BOUNDARY_STEP_DOWN
+            ) + extra_step
+
+            if is_real_pause or is_ahead_or_early or recalibrating:
+                next_target = horizon_rate
+            else:
+                next_target = _clamp_f(
+                    self._target_rate * (1.0 - self.BOUNDARY_TARGET_EMA_ALPHA)
+                    + horizon_rate * self.BOUNDARY_TARGET_EMA_ALPHA,
+                    eff_floor,
+                    max_a,
+                )
+            delta = next_target - self._current_rate
+            if delta > max_up:
+                chosen = self._current_rate + max_up
+            elif delta < -max_down:
+                chosen = self._current_rate - max_down
+            else:
+                chosen = next_target
+        elif not self._has_active_pace and lag_s <= drift_limit:
+            # First clip after start/seek starts gently near base_pace rather than jumping aggressively.
+            chosen = _clamp_f(horizon_rate, eff_floor, min(max_a, base_pace + 0.12))
+
+        chosen = round(_clamp_f(chosen, eff_floor, max_a), 4)
+        if abs(chosen - base_pace) < 0.025 and lag_s < drift_limit * 0.5:
+            chosen = round(base_pace, 4)
+
+        self._has_active_pace = True
+        self._current_rate = chosen
+        self._target_rate = round(_clamp_f(next_target, eff_floor, max_a), 4)
+        self._chunk_start_rate = chosen
+        return chosen
+
+    def update_mid_chunk_target(
+        self,
+        seg: DubSegment,
+        upcoming_segs: list[DubSegment],
+        video_pos_s: float,
+        rem_audio_s: float,
+        *,
+        dt_s: float,
+        user_speed: float = 1.0,
+        min_audio_speed: float = 0.95,
+        max_audio_speed: float = 1.40,
+        max_video_speed: float = 1.50,
+        max_drift_s: float = 5.0,
+        gap_s: float = 0.22,
+    ) -> tuple[float, float]:
+        """Update target tempo & anti-drift integrator; returns `(target_rate, lag_s)`."""
+        eff_floor, max_a, _base_pace = self._effective_bounds(
+            user_speed, min_audio_speed, max_audio_speed
+        )
+        drift_limit = max(1.0, float(max_drift_s))
+        dt = _clamp_f(float(dt_s), 0.0, 0.25)
+
+        self._target_rate = _clamp_f(self._target_rate, eff_floor, max_a)
+        horizon_rate, lag_s, lead_s, projected_early_s = self.compute_horizon_rate(
+            seg,
+            upcoming_segs,
+            video_pos_s,
+            rem_audio_s,
+            user_speed=user_speed,
+            min_audio_speed=min_audio_speed,
+            max_audio_speed=max_audio_speed,
+            max_video_speed=max_video_speed,
+            max_drift_s=drift_limit,
+            gap_s=gap_s,
+        )
+
+        # Continuous leaky integrator (zero deadzone): prevents sustained steady-state lag inside smooth window.
+        u_now = lag_s / drift_limit
+        if lead_s > 0.30 or u_now <= 0.18:
+            self._lag_integrator = max(0.0, self._lag_integrator - self.INTEGRATOR_DECAY * dt)
+        else:
+            self._lag_integrator = min(self.INTEGRATOR_MAX, self._lag_integrator + min(1.2, u_now) * self.INTEGRATOR_GAIN * dt)
+
+        is_ahead_or_early = horizon_rate < self._current_rate and (
+            lead_s >= self.LEAD_TRIGGER_S or projected_early_s >= self.EARLY_FINISH_TRIGGER_S
+        )
+        self._lead_accel_down = is_ahead_or_early
+        recalibrating = lag_s > drift_limit
+
+        full_audio = max(0.05, self._estimate_duration_s(seg))
+        progress = _clamp_f(1.0 - rem_audio_s / full_audio, 0.0, 1.0)
+        in_tail = rem_audio_s < self.MID_CHUNK_TAIL_FREEZE_S or progress > self.MID_CHUNK_TAIL_PROGRESS
+        # Freeze upward speedups in tail ONLY while inside the smooth drift window.
+        if in_tail and not recalibrating and (not is_ahead_or_early or horizon_rate >= self._target_rate):
+            return round(self._target_rate, 4), lag_s
+
+        if abs(horizon_rate - self._target_rate) < self.MID_CHUNK_DEADBAND and not recalibrating:
+            return round(self._target_rate, 4), lag_s
+
+        if recalibrating:
+            blended = self._target_rate * (1.0 - self.MID_CHUNK_RECAL_ALPHA) + horizon_rate * self.MID_CHUNK_RECAL_ALPHA
+        elif is_ahead_or_early:
+            blended = horizon_rate
+        else:
+            blended = self._target_rate * (1.0 - self.MID_CHUNK_EMA_ALPHA) + horizon_rate * self.MID_CHUNK_EMA_ALPHA
+            blended = _clamp_f(
+                blended,
+                self._chunk_start_rate - self.MID_CHUNK_MAX_DEVIATION,
+                self._chunk_start_rate + self.MID_CHUNK_MAX_DEVIATION,
+            )
+
+        self._target_rate = round(_clamp_f(blended, eff_floor, max_a), 4)
+        return self._target_rate, lag_s
+
+    def step_ramp(
+        self,
+        dt_s: float,
+        *,
+        user_speed: float = 1.0,
+        min_audio_speed: float = 0.95,
+        max_audio_speed: float = 1.40,
+        lag_s: float = 0.0,
+        max_drift_s: float = 5.0,
+    ) -> float:
+        """Advance `current_rate` toward `target_rate` with dual-regime slew-rate limiting."""
+        eff_floor, max_a, _base_pace = self._effective_bounds(
+            user_speed, min_audio_speed, max_audio_speed
+        )
+        drift_limit = max(1.0, float(max_drift_s))
+        tgt = _clamp_f(self._target_rate, eff_floor, max_a)
+        cur = _clamp_f(self._current_rate, eff_floor, max_a)
+        if not math.isfinite(dt_s) or dt_s <= 0.0:
+            self._current_rate = round(cur, 4)
+            return self._current_rate
+
+        safe_dt = min(float(dt_s), 0.25)
+        diff = tgt - cur
+        if abs(diff) <= 0.002:
+            self._current_rate = round(tgt, 4)
+            return self._current_rate
+
+        if diff > 0.0:
+            if lag_s > drift_limit:
+                w = _clamp_f((lag_s / drift_limit - 1.0) / 0.50, 0.0, 1.0)
+                ramp_up = self.RAMP_UP_RECAL_MIN_PER_S + (
+                    self.RAMP_UP_RECAL_MAX_PER_S - self.RAMP_UP_RECAL_MIN_PER_S
+                ) * w
+            else:
+                ramp_up = self.RAMP_UP_CALM_PER_S
+            step = min(diff, ramp_up * safe_dt, 0.06)
+            nxt = cur + step
+        else:
+            ramp_down = self.RAMP_DOWN_LEAD_PER_S if self._lead_accel_down else self.RAMP_DOWN_CALM_PER_S
+            step = max(diff, -ramp_down * safe_dt, -0.06)
+            nxt = cur + step
+
+        self._current_rate = round(_clamp_f(nxt, eff_floor, max_a), 4)
+        return self._current_rate
+
+    def note_chunk_finished(self, video_pos_s: float) -> None:
+        if math.isfinite(video_pos_s) and video_pos_s >= 0.0:
+            self._last_chunk_end_pos = float(video_pos_s)
 
 
 @dataclass
@@ -193,6 +716,7 @@ class PlannerConfig:
     max_bridge_gap: float = 0.0
     overflow_strategy: str = "pause_video"  # pause_video | slow_video | none
     sync_tolerance: float = 2.0
+    max_drift: float = 5.0
     min_video_speed: float = 0.80
     max_video_speed: float = 1.0
 

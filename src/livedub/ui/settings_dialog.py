@@ -338,6 +338,12 @@ class SettingsDialog(QDialog):
         self.spn_tolerance.setDecimals(1)
         self.spn_tolerance.setSuffix(" s")
 
+        self.spn_max_drift = QDoubleSpinBox()
+        self.spn_max_drift.setRange(1.0, 15.0)
+        self.spn_max_drift.setSingleStep(0.5)
+        self.spn_max_drift.setDecimals(1)
+        self.spn_max_drift.setSuffix(" s")
+
         self.spn_min_vid_speed = QDoubleSpinBox()
         self.spn_min_vid_speed.setRange(0.25, 1.00)
         self.spn_min_vid_speed.setSingleStep(0.05)
@@ -365,6 +371,8 @@ class SettingsDialog(QDialog):
         form.addRow("", _hint("Video fast-forward limit to close sentence gaps without slowing down the voice."))
         form.addRow("Overflow Strategy:", self.cmb_overflow)
         form.addRow("", _hint("Action when dub audio still lags beyond threshold even at max voice speed."))
+        form.addRow("Max Live Drift:", self.spn_max_drift)
+        form.addRow("", _hint("Allowed live drift before fast recalibration. Within this window, voice speed glides very smoothly; beyond it, speed ramps up faster to catch up (default 5.0 s)."))
         form.addRow("Mismatch Threshold:", self.spn_tolerance)
         form.addRow("", _hint("Seconds of audio lag tolerated before applying pause/slow strategy."))
         form.addRow("Dub Audio Offset:", self.spn_offset_ms)
@@ -982,6 +990,7 @@ class SettingsDialog(QDialog):
         self.spn_max_audio_speed.setValue(c.dub.max_audio_speed)
         self.cmb_overflow.setCurrentIndex(max(0, self.cmb_overflow.findData(c.dub.overflow_strategy)))
         self.spn_tolerance.setValue(c.dub.sync_tolerance_seconds)
+        self.spn_max_drift.setValue(c.dub.max_drift_seconds)
         self.spn_min_vid_speed.setValue(c.dub.min_video_speed)
         self.spn_max_vid_speed.setValue(c.dub.max_video_speed)
         self.spn_offset_ms.setValue(c.dub.audio_offset_ms)
@@ -1100,6 +1109,7 @@ class SettingsDialog(QDialog):
         c.dub.max_audio_speed = self.spn_max_audio_speed.value()
         c.dub.overflow_strategy = self.cmb_overflow.currentData()
         c.dub.sync_tolerance_seconds = self.spn_tolerance.value()
+        c.dub.max_drift_seconds = self.spn_max_drift.value()
         c.dub.min_video_speed = self.spn_min_vid_speed.value()
         c.dub.max_video_speed = self.spn_max_vid_speed.value()
         c.dub.audio_offset_ms = self.spn_offset_ms.value()
@@ -1230,6 +1240,7 @@ class SettingsDialog(QDialog):
             round(self.spn_max_audio_speed.value(), 4),
             self.cmb_overflow.currentData(),
             round(self.spn_tolerance.value(), 4),
+            round(self.spn_max_drift.value(), 4),
             round(self.spn_min_vid_speed.value(), 4),
             round(self.spn_max_vid_speed.value(), 4),
             self.spn_offset_ms.value(),

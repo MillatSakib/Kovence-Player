@@ -2824,3 +2824,138 @@ def test_caption_repositions_instantly_on_fullscreen_and_small_screen_resize(qap
         vw.shutdown()
         vw.close()
 
+
+def test_subtitle_mode_menu_controls_bangla_english_both_and_none(qapp, tmp_path, monkeypatch):
+    """CC button menu toggles Bangla/target, English/source, Both, or None immediately mid-sentence."""
+    from unittest.mock import MagicMock
+
+    from PySide6.QtWidgets import QMenu
+
+    from livedub.config import AppConfig
+    from livedub.dub.timeline import DubSegment
+    from livedub.paths import AppPaths
+    from livedub.ui.control_bar import ControlBar
+    from livedub.ui.main_window import MainWindow
+
+    # 1. Clicking btn_subs emits subtitle_menu_requested without flipping active checked state on cancel
+    bar = ControlBar()
+    reqs: list[int] = []
+    bar.subtitle_menu_requested.connect(lambda: reqs.append(1))
+    bar.set_subtitles_active(True, tooltip="Subtitles: Bengali (V)")
+    bar.btn_subs.click()
+    assert reqs == [1]
+    assert bar.btn_subs.isChecked() is True
+    bar.close()
+
+    # 2. MainWindow.set_subtitle_mode & _show_subtitle_mode_menu & V shortcut
+    cfg = AppConfig()
+    cfg.dub.target_language = "bn"
+    cfg.dub.source_language = "en"
+    cfg.dub.show_dub_captions = True
+    cfg.dub.show_source_captions = False
+    cfg.player.subtitle_visible = True
+    paths = AppPaths(config_override=tmp_path / "config.json")
+
+    saved_calls: list[int] = []
+    monkeypatch.setattr("livedub.ui.main_window.save_config", lambda *_a, **_kw: saved_calls.append(1))
+
+    win = MainWindow.__new__(MainWindow)
+    win.cfg = cfg
+    win.paths = paths
+    win._last_subtitle_mode = "dub"
+    win.pipeline = MagicMock()
+    win.pipeline._detected_src_lang = "en"
+    win.mpv = MagicMock()
+    win.mpv.time_pos = 1.0
+    win.mpv.get_subtitle_tracks.return_value = []
+    win.video_widget = MagicMock()
+    win.control_bar = ControlBar()
+    win.act_sub_vis = MagicMock()
+    win.sync = MagicMock()
+    win.sync.is_active = True
+    emitted: list[tuple[str, str]] = []
+    seg = DubSegment(id=1, src_start=0.0, src_end=4.0, src_text="Hello world", dst_text="হ্যালো বিশ্ব", status="ready")
+    win.sync._active_seg = seg
+    win.sync.update_config.side_effect = lambda c: emitted.append(
+        ((seg.dst_text or "") if c.dub.show_dub_captions else "", (seg.src_text or "") if c.dub.show_source_captions else "")
+    )
+    try:
+        # Menu exposes None (Off), Bengali, English, Both (stub QMenu class so offscreen never blocks modally)
+        captured_labels: list[str] = []
+
+        class _FakeAction:
+            def __init__(self, text: str) -> None:
+                self._text = text
+                self.checked = False
+                self.checkable = False
+                self.triggered = MagicMock()
+
+            def text(self) -> str:
+                return self._text
+
+            def setCheckable(self, val: bool) -> None:
+                self.checkable = bool(val)
+
+            def setChecked(self, val: bool) -> None:
+                self.checked = bool(val)
+
+        class _FakeMenu:
+            def __init__(self, _parent=None) -> None:
+                self._acts: list[_FakeAction] = []
+
+            def addAction(self, text: str) -> _FakeAction:
+                a = _FakeAction(text)
+                self._acts.append(a)
+                return a
+
+            def addSeparator(self) -> None:
+                pass
+
+            def exec(self, *_a, **_kw):
+                captured_labels.extend(a.text() for a in self._acts)
+                return None
+
+            def deleteLater(self) -> None:
+                pass
+
+        monkeypatch.setattr("livedub.ui.main_window.QMenu", _FakeMenu)
+        win._show_subtitle_mode_menu()
+        assert any("None" in x for x in captured_labels)
+        assert any("Bengali" in x for x in captured_labels)
+        assert any("English" in x for x in captured_labels)
+        assert any("Both" in x for x in captured_labels)
+
+        # None turns OFF Bangla, English, AND embedded track immediately
+        win.set_subtitle_mode("none")
+        assert cfg.dub.show_dub_captions is False
+        assert cfg.dub.show_source_captions is False
+        assert cfg.player.subtitle_visible is False
+        assert win.control_bar.btn_subs.isChecked() is False
+        assert emitted[-1] == ("", "")
+        win.video_widget.set_caption.assert_called_with("", "")
+        win.mpv.set_subtitle_visibility.assert_called_with(False)
+
+        # English shows ONLY source caption
+        win.set_subtitle_mode("source")
+        assert cfg.dub.show_dub_captions is False
+        assert cfg.dub.show_source_captions is True
+        assert win.control_bar.btn_subs.isChecked() is True
+        assert emitted[-1] == ("", "Hello world")
+
+        # Shortcut V toggles OFF and restores previous ("source") mode
+        win.action_toggle_sub_visible()
+        assert win._current_subtitle_mode() == "none"
+        win.action_toggle_sub_visible()
+        assert win._current_subtitle_mode() == "source"
+        assert emitted[-1] == ("", "Hello world")
+
+        # Both shows target + source; dub shows only target
+        win.set_subtitle_mode("both")
+        assert emitted[-1] == ("হ্যালো বিশ্ব", "Hello world")
+        win.set_subtitle_mode("dub")
+        assert emitted[-1] == ("হ্যালো বিশ্ব", "")
+        assert len(saved_calls) >= 5
+    finally:
+        win.control_bar.close()
+
+

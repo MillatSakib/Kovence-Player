@@ -696,6 +696,10 @@ def compute_window_commit(
                 if next_start <= start_t + 1.0:
                     commit = list(sents)
                     next_start = end_t
+        if allow_incomplete:
+            import math as _math
+            if not _math.isfinite(next_start) or next_start <= start_t + 0.05:
+                next_start = max(end_t, start_t + 0.05)
         return commit, next_start, False
 
     if not allow_incomplete:
@@ -710,5 +714,9 @@ def compute_window_commit(
 
     if next_start <= start_t + 1.0:
         next_start = end_t
+
+    import math as _math
+    if not _math.isfinite(next_start) or next_start <= start_t + 0.05:
+        next_start = max(end_t, start_t + 0.05)
 
     return commit, next_start, False

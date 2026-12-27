@@ -200,6 +200,7 @@ class ControlBar(QWidget):
     mute_toggled = Signal()
     speed_selected = Signal(float)
     subtitles_clicked = Signal()
+    subtitle_menu_requested = Signal()
     fullscreen_clicked = Signal()
     playlist_clicked = Signal()
     dub_toggle_clicked = Signal()
@@ -216,6 +217,7 @@ class ControlBar(QWidget):
         self._volume = 80
         self._fullscreen = False
         self._dub_enabled = False
+        self._subs_active = True
         self._is_dark = is_dark_theme()
         self._last_elapsed_str = "00:00"
         self._last_total_str = "00:00"
@@ -298,7 +300,7 @@ class ControlBar(QWidget):
 
         self.btn_subs = self._make_icon_btn("UtilToggleBtn", 34, 32, 19, "Subtitles (V)", checkable=True)
         self.btn_subs.setChecked(True)
-        self.btn_subs.clicked.connect(self.subtitles_clicked.emit)
+        self.btn_subs.clicked.connect(self._on_subs_btn_clicked)
 
         self.btn_playlist = self._make_icon_btn("UtilToggleBtn", 34, 32, 18, "Playlist (Ctrl+P)", checkable=True)
         self.btn_playlist.clicked.connect(self.playlist_clicked.emit)
@@ -479,10 +481,19 @@ class ControlBar(QWidget):
                 f"QPushButton:hover {{ background-color: {h_bg}; color: #ffffff; }}"
             )
 
-    def set_subtitles_active(self, visible: bool) -> None:
+    def _on_subs_btn_clicked(self) -> None:
+        # Preserve real active state across QToolButton auto-toggle so cancelling the menu stays accurate.
+        self.set_subtitles_active(self._subs_active)
+        self.subtitle_menu_requested.emit()
+        self.subtitles_clicked.emit()
+
+    def set_subtitles_active(self, visible: bool, tooltip: str | None = None) -> None:
+        self._subs_active = bool(visible)
         self.btn_subs.blockSignals(True)
-        self.btn_subs.setChecked(bool(visible))
+        self.btn_subs.setChecked(self._subs_active)
         self.btn_subs.blockSignals(False)
+        if tooltip:
+            self.btn_subs.setToolTip(tooltip)
 
     def set_playlist_visible(self, visible: bool) -> None:
         self.btn_playlist.blockSignals(True)

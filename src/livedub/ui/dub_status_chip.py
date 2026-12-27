@@ -27,7 +27,7 @@ class DubStatusChip(QPushButton):
         super().__init__(parent)
         self._state = "off"
         self._target_lang = "bn"
-        self._voice = "bn-BD-NabanitaNeural"
+        self._voice = "bn-IN-BashkarNeural"
         self._buffer_s = 90
         self._strategy = "pause_video"
         self._ahead_s = 0.0

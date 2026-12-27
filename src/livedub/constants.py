@@ -72,10 +72,10 @@ LANGUAGE_NAMES: dict[str, str] = {code: name for code, name, _ in SUPPORTED_LANG
 # Each entry: (ShortName, FriendlyName, Locale, Gender)
 FALLBACK_VOICES: dict[str, list[tuple[str, str, str, str]]] = {
     "bn": [
+        ("bn-IN-BashkarNeural", "Bashkar (India)", "bn-IN", "Male"),
+        ("bn-IN-TanishaaNeural", "Tanishaa (India)", "bn-IN", "Female"),
         ("bn-BD-NabanitaNeural", "Nabanita (Bangladesh)", "bn-BD", "Female"),
         ("bn-BD-PradeepNeural", "Pradeep (Bangladesh)", "bn-BD", "Male"),
-        ("bn-IN-TanishaaNeural", "Tanishaa (India)", "bn-IN", "Female"),
-        ("bn-IN-BashkarNeural", "Bashkar (India)", "bn-IN", "Male"),
     ],
     "en": [
         ("en-US-JennyNeural", "Jenny (US)", "en-US", "Female"),
@@ -142,6 +142,15 @@ AUDIO_EXTENSIONS: tuple[str, ...] = (
 PLAYLIST_EXTENSIONS: tuple[str, ...] = (".m3u", ".m3u8")
 MEDIA_EXTENSIONS: tuple[str, ...] = VIDEO_EXTENSIONS + AUDIO_EXTENSIONS + PLAYLIST_EXTENSIONS
 SUBTITLE_EXTENSIONS: tuple[str, ...] = (".srt", ".ass", ".ssa", ".vtt", ".sub")
+DUB_AUDIO_SIDECAR_SUFFIX: str = ".dub.opus"
+
+
+def is_dub_sidecar_file(source: str) -> bool:
+    """Return True if `source` is a generated local `.dub.opus` audio sidecar file."""
+    s = (source or "").strip()
+    if not s or "://" in s:
+        return False
+    return s.lower().endswith(DUB_AUDIO_SIDECAR_SUFFIX)
 
 ASPECT_RATIOS: list[tuple[str, str]] = [
     ("Auto", "-1"),

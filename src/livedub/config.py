@@ -154,6 +154,7 @@ class DubConfig:
     max_bridge_gap_seconds: float = 6.0
     overflow_strategy: str = "pause_video"
     sync_tolerance_seconds: float = 2.0
+    max_drift_seconds: float = 5.0
     min_video_speed: float = 0.80
     max_video_speed: float = 1.50
     volume: int = 100
@@ -172,7 +173,7 @@ class DubConfig:
 @dataclass
 class TTSConfig:
     engine: str = "edge"  # edge | mithi | auto (default is edge, mithi selectable if downloaded)
-    voice: str = "bn-BD-NabanitaNeural"  # Edge TTS voice
+    voice: str = "bn-IN-BashkarNeural"  # Edge TTS voice
     voice_by_language: dict[str, str] = field(default_factory=dict)
     rate: str = "+0%"
     pitch: str = "+0Hz"
@@ -304,6 +305,7 @@ def validate_and_clamp(cfg: AppConfig) -> AppConfig:
         d.overflow_strategy, "pause_video", ("pause_video", "slow_video", "none")
     )
     d.sync_tolerance_seconds = round(_as_float(d.sync_tolerance_seconds, 2.0, 0.5, 10.0), 2)
+    d.max_drift_seconds = round(_as_float(d.max_drift_seconds, 5.0, 1.0, 15.0), 1)
     d.min_video_speed = round(_as_float(d.min_video_speed, 0.80, 0.25, 1.00), 2)
     d.max_video_speed = round(_as_float(d.max_video_speed, 1.50, 1.00, 2.50), 2)
     if d.min_video_speed > d.max_video_speed:
@@ -323,7 +325,7 @@ def validate_and_clamp(cfg: AppConfig) -> AppConfig:
     t = cfg.tts
     t.engine = _as_choice(t.engine, "edge", ("edge", "mithi", "auto"))
     if not isinstance(t.voice, str) or not t.voice.strip():
-        t.voice = "bn-BD-NabanitaNeural"
+        t.voice = "bn-IN-BashkarNeural"
     if not isinstance(t.voice_by_language, dict):
         t.voice_by_language = {}
     t.show_all_voices = _as_bool(t.show_all_voices, False)

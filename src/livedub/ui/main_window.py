@@ -42,9 +42,11 @@ from ..config import (
 from ..constants import (
     APP_NAME,
     ASPECT_RATIOS,
+    LANGUAGE_NAMES,
     MEDIA_EXTENSIONS,
     SPEED_PRESETS,
     SUBTITLE_EXTENSIONS,
+    is_dub_sidecar_file,
     SUPPORTED_LANGUAGES,
 )
 from ..dub.audio_export import dub_audio_sidecar_path
@@ -149,7 +151,10 @@ class MainWindow(QMainWindow):
         self.control_bar = ControlBar(central)
         self.control_bar.set_volume(cfg.player.volume)
         self.control_bar.set_dub_enabled(cfg.dub.enabled)
-        self.control_bar.set_subtitles_active(cfg.player.subtitle_visible)
+        self._last_subtitle_mode: str = "dub"
+        self.control_bar.set_subtitles_active(
+            cfg.dub.show_dub_captions or cfg.dub.show_source_captions or cfg.player.subtitle_visible
+        )
         self.control_bar.set_playlist_visible(cfg.window.playlist_visible)
         self.control_bar.dub_chip.configure_meta(
             cfg.dub.target_language, cfg.tts.voice, cfg.dub.buffer_seconds, cfg.dub.overflow_strategy
@@ -363,7 +368,11 @@ class MainWindow(QMainWindow):
         m_sub.addAction(tr("menu.sub_load"), self.action_load_subtitle)
         self.act_sub_vis = m_sub.addAction(tr("menu.sub_visible"), self.action_toggle_sub_visible)
         self.act_sub_vis.setCheckable(True)
-        self.act_sub_vis.setChecked(self.cfg.player.subtitle_visible)
+        self.act_sub_vis.setChecked(
+            self.cfg.dub.show_dub_captions
+            or self.cfg.dub.show_source_captions
+            or self.cfg.player.subtitle_visible
+        )
         m_sub.addAction(tr("menu.sub_delay_up"), lambda: self.adjust_sub_delay(0.1))
         m_sub.addAction(tr("menu.sub_delay_down"), lambda: self.adjust_sub_delay(-0.1))
 
@@ -462,7 +471,7 @@ class MainWindow(QMainWindow):
         self.control_bar.volume_changed.connect(self.set_volume)
         self.control_bar.mute_toggled.connect(self.action_toggle_mute)
         self.control_bar.speed_selected.connect(self.set_playback_speed)
-        self.control_bar.subtitles_clicked.connect(self.action_toggle_sub_visible)
+        self.control_bar.subtitle_menu_requested.connect(self._show_subtitle_mode_menu)
         self.control_bar.playlist_clicked.connect(self.action_toggle_playlist)
         self.control_bar.fullscreen_clicked.connect(self._toggle_fullscreen_from_mouse)
 
@@ -597,7 +606,11 @@ class MainWindow(QMainWindow):
                         try:
                             if ent.is_dir(follow_symlinks=False):
                                 subdirs.append(ent.path)
-                            elif ent.is_file() and os.path.splitext(ent.name)[1].lower() in exts:
+                            elif (
+                                ent.is_file()
+                                and os.path.splitext(ent.name)[1].lower() in exts
+                                and not is_dub_sidecar_file(ent.name)
+                            ):
                                 found.append(ent.path)
                         except OSError:
                             continue
@@ -623,6 +636,9 @@ class MainWindow(QMainWindow):
                 except OSError:
                     pass
             expanded.append(src_s)
+        non_sidecars = [s for s in expanded if not is_dub_sidecar_file(s)]
+        if non_sidecars:
+            expanded = non_sidecars
         if not expanded:
             return
         if replace:
@@ -1254,11 +1270,126 @@ class MainWindow(QMainWindow):
         if path:
             self.mpv.add_external_subtitle(path)
 
-    def action_toggle_sub_visible(self) -> None:
-        self.cfg.player.subtitle_visible = not self.cfg.player.subtitle_visible
+    def _subtitle_mode_labels(self) -> tuple[str, str]:
+        tgt_base = (self.cfg.dub.target_language or "bn").split("-")[0].strip().lower()
+        tgt_name = LANGUAGE_NAMES.get(tgt_base, tgt_base.upper() or "Dub")
+        det_src = getattr(self.pipeline, "_detected_src_lang", None) or self.cfg.dub.source_language
+        src_base = (det_src or "en").split("-")[0].strip().lower()
+        if src_base == "auto" or not src_base:
+            src_name = "English"
+        else:
+            src_name = LANGUAGE_NAMES.get(src_base, src_base.upper())
+        return tgt_name, src_name
+
+    def _current_subtitle_mode(self) -> str:
+        dub_on = bool(self.cfg.dub.show_dub_captions)
+        src_on = bool(self.cfg.dub.show_source_captions)
+        emb_on = bool(self.cfg.player.subtitle_visible)
+        if dub_on and src_on:
+            return "both"
+        if dub_on:
+            return "dub"
+        if src_on:
+            return "source"
+        if emb_on:
+            return "embedded"
+        return "none"
+
+    def _sync_subtitle_ui(self) -> None:
+        mode = self._current_subtitle_mode()
+        any_on = mode != "none"
+        tgt_name, src_name = self._subtitle_mode_labels()
+        mode_text = {
+            "none": "Off",
+            "dub": tgt_name,
+            "source": src_name,
+            "both": f"{tgt_name} + {src_name}",
+            "embedded": "Video Track",
+        }.get(mode, "Off")
+        if hasattr(self, "act_sub_vis"):
+            self.act_sub_vis.setChecked(any_on)
+        self.control_bar.set_subtitles_active(any_on, tooltip=f"Subtitles: {mode_text} (V)")
+
+    def set_subtitle_mode(self, mode: str) -> None:
+        mode_n = (mode or "none").strip().lower()
+        if mode_n == "dub":
+            self.cfg.dub.show_dub_captions = True
+            self.cfg.dub.show_source_captions = False
+            self.cfg.player.subtitle_visible = False
+        elif mode_n == "source":
+            self.cfg.dub.show_dub_captions = False
+            self.cfg.dub.show_source_captions = True
+            self.cfg.player.subtitle_visible = False
+        elif mode_n == "both":
+            self.cfg.dub.show_dub_captions = True
+            self.cfg.dub.show_source_captions = True
+            self.cfg.player.subtitle_visible = False
+        elif mode_n == "embedded":
+            self.cfg.dub.show_dub_captions = False
+            self.cfg.dub.show_source_captions = False
+            self.cfg.player.subtitle_visible = True
+        else:
+            mode_n = "none"
+            self.cfg.dub.show_dub_captions = False
+            self.cfg.dub.show_source_captions = False
+            self.cfg.player.subtitle_visible = False
+
+        if mode_n != "none":
+            self._last_subtitle_mode = mode_n
+
         self.mpv.set_subtitle_visibility(self.cfg.player.subtitle_visible)
-        self.act_sub_vis.setChecked(self.cfg.player.subtitle_visible)
-        self.control_bar.set_subtitles_active(self.cfg.player.subtitle_visible)
+        self.sync.update_config(self.cfg)
+        if mode_n in ("none", "embedded"):
+            self.video_widget.set_caption("", "")
+        elif not self.sync.is_active:
+            self._update_preserved_caption(self.mpv.time_pos)
+        self._sync_subtitle_ui()
+        save_config(self.cfg, self.paths.config_file)
+
+        tgt_name, src_name = self._subtitle_mode_labels()
+        toast_map = {
+            "none": "Subtitles: Off",
+            "dub": f"Subtitles: {tgt_name}",
+            "source": f"Subtitles: {src_name}",
+            "both": f"Subtitles: {tgt_name} + {src_name}",
+            "embedded": "Subtitles: Video Track",
+        }
+        self.video_widget.show_toast(toast_map[mode_n], 1200)
+
+    def _show_subtitle_mode_menu(self) -> None:
+        tgt_name, src_name = self._subtitle_mode_labels()
+        cur_mode = self._current_subtitle_mode()
+        menu = QMenu(self.control_bar)
+        choices = [
+            ("none", "None (Off)"),
+            ("dub", tgt_name),
+            ("source", src_name),
+            ("both", f"Both ({tgt_name} + {src_name})"),
+        ]
+        for key, label in choices:
+            act = menu.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(cur_mode == key)
+            act.triggered.connect(lambda _=False, m=key: self.set_subtitle_mode(m))
+        tracks = self.mpv.get_subtitle_tracks() if hasattr(self.mpv, "get_subtitle_tracks") else []
+        if tracks or cur_mode == "embedded":
+            menu.addSeparator()
+            act_emb = menu.addAction("Video Subtitle Track")
+            act_emb.setCheckable(True)
+            act_emb.setChecked(cur_mode == "embedded")
+            act_emb.triggered.connect(lambda _=False: self.set_subtitle_mode("embedded"))
+        try:
+            menu.exec(self.control_bar.btn_subs.mapToGlobal(self.control_bar.btn_subs.rect().topLeft()))
+        finally:
+            menu.deleteLater()
+
+    def action_toggle_sub_visible(self) -> None:
+        if self._current_subtitle_mode() != "none":
+            self._last_subtitle_mode = self._current_subtitle_mode()
+            self.set_subtitle_mode("none")
+        else:
+            restore = self._last_subtitle_mode if self._last_subtitle_mode != "none" else "dub"
+            self.set_subtitle_mode(restore)
 
     def adjust_sub_delay(self, delta_s: float) -> None:
         new_d = self.mpv.get_subtitle_delay() + delta_s
@@ -1828,6 +1959,7 @@ class MainWindow(QMainWindow):
         self.pipeline.update_config(self.cfg)
         self.sync.update_config(self.cfg)
         self._sync_dub_meta()
+        self._sync_subtitle_ui()
         self._bind_shortcuts()
 
         if self.cfg.ui.theme != old_theme or self.cfg.ui.language != old_lang:
@@ -1951,9 +2083,11 @@ class MainWindow(QMainWindow):
         self._finish_eof_actions()
 
     def _finish_eof_actions(self) -> None:
-        if self._current_source and self.cfg.player.resume_position:
+        if not self._current_source:
+            return
+        if self.cfg.player.resume_position:
             self.resume_store.set(self._current_source, 0.0)
-        if self.cfg.player.autoplay_next:
+        if self.cfg.player.autoplay_next or self.cfg.player.repeat in ("one", "all"):
             nxt = self.playlist_panel.next_source(auto_advance=True)
             if nxt:
                 self._load_media(nxt)
@@ -2127,9 +2261,17 @@ class MainWindow(QMainWindow):
 
     def _on_repeat_changed(self, mode: str) -> None:
         self.cfg.player.repeat = mode
+        try:
+            save_config(self.cfg, self.paths.config_file)
+        except Exception as exc:
+            logger.debug("Failed to persist repeat mode: %s", exc)
 
     def _on_shuffle_changed(self, enabled: bool) -> None:
         self.cfg.player.shuffle = enabled
+        try:
+            save_config(self.cfg, self.paths.config_file)
+        except Exception as exc:
+            logger.debug("Failed to persist shuffle mode: %s", exc)
 
     def _rebuild_track_menus(self, _tracks=None) -> None:
         atracks = self.mpv.get_audio_tracks()

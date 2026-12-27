@@ -2326,6 +2326,7 @@ class AutoTTSProvider:
         max_attempts: int | None = None,
         attempt_timeout_s: float = 25.0,
         adaptive_rate: bool = True,
+        fit_to_target: bool = True,
     ) -> tuple[str, bytes, float]:
         """Synthesize and store audio directly inside the single DB container (0 external files)."""
         if cancel_token is not None:
@@ -2341,8 +2342,12 @@ class AutoTTSProvider:
             if cached is not None:
                 if is_sane_tts_duration(cleaned, cached[1], "+0%", data=cached[0]):
                     raw_dur = cached[1]
-                    data, dur = maybe_fit_cached_tts_bytes(
-                        cache, key, cached[0], raw_dur, target_duration_s, max_audio_speed=max_audio_speed
+                    data, dur = (
+                        maybe_fit_cached_tts_bytes(
+                            cache, key, cached[0], raw_dur, target_duration_s, max_audio_speed=max_audio_speed
+                        )
+                        if fit_to_target
+                        else (cached[0], raw_dur)
                     )
                     self._tls.last_effective_rate = self._effective_rate_after_fit("+0%", raw_dur, dur)
                     self.last_engine_used = "mithi"
@@ -2351,8 +2356,12 @@ class AutoTTSProvider:
             try:
                 data, raw_dur = self.mithi.synthesize_bytes(cleaned, lang_code, mithi_voice)
                 cache.put_tts_bytes(key, data, raw_dur)
-                data, dur = maybe_fit_cached_tts_bytes(
-                    cache, key, data, raw_dur, target_duration_s, max_audio_speed=max_audio_speed
+                data, dur = (
+                    maybe_fit_cached_tts_bytes(
+                        cache, key, data, raw_dur, target_duration_s, max_audio_speed=max_audio_speed
+                    )
+                    if fit_to_target
+                    else (data, raw_dur)
                 )
                 self._tls.last_effective_rate = self._effective_rate_after_fit("+0%", raw_dur, dur)
                 self.last_engine_used = "mithi"
@@ -2397,13 +2406,17 @@ class AutoTTSProvider:
             max_attempts=max_attempts,
             attempt_timeout_s=attempt_timeout_s,
         )
-        data, dur = maybe_fit_cached_tts_bytes(
-            cache,
-            key,
-            data,
-            raw_dur,
-            target_duration_s,
-            max_audio_speed=max_audio_speed,
+        data, dur = (
+            maybe_fit_cached_tts_bytes(
+                cache,
+                key,
+                data,
+                raw_dur,
+                target_duration_s,
+                max_audio_speed=max_audio_speed,
+            )
+            if fit_to_target
+            else (data, raw_dur)
         )
         self._tls.last_effective_rate = self._effective_rate_after_fit(eff_rate, raw_dur, dur)
         self.record_observed_duration(cleaned, raw_dur, eff_rate, voice)
@@ -2429,6 +2442,7 @@ class AutoTTSProvider:
         max_attempts: int | None = None,
         attempt_timeout_s: float = 25.0,
         adaptive_rate: bool = True,
+        fit_to_target: bool = True,
     ) -> tuple[Path, float]:
         if cancel_token is not None:
             cancel_token.raise_if_cancelled()
@@ -2442,18 +2456,20 @@ class AutoTTSProvider:
             cached = cache.get_tts_clip(key)
             if cached is not None:
                 clip_path, dur = cached
-                dur = maybe_fit_cached_tts_clip(
-                    cache, key, clip_path, dur, target_duration_s, max_audio_speed=max_audio_speed
-                )
+                if fit_to_target:
+                    dur = maybe_fit_cached_tts_clip(
+                        cache, key, clip_path, dur, target_duration_s, max_audio_speed=max_audio_speed
+                    )
                 self.last_engine_used = "mithi"
                 return clip_path, dur
             out_path = cache.tts_clip_path(key)
             try:
                 dur = self.mithi.synthesize(cleaned, lang_code, mithi_voice, out_path)
                 cache.put_tts_clip(key, out_path, dur)
-                dur = maybe_fit_cached_tts_clip(
-                    cache, key, out_path, dur, target_duration_s, max_audio_speed=max_audio_speed
-                )
+                if fit_to_target:
+                    dur = maybe_fit_cached_tts_clip(
+                        cache, key, out_path, dur, target_duration_s, max_audio_speed=max_audio_speed
+                    )
                 self.last_engine_used = "mithi"
                 return out_path, dur
             except Exception as exc:
@@ -2505,14 +2521,15 @@ class AutoTTSProvider:
         safe_rate = self.edge._sanitize_rate_vol(eff_rate)
         safe_pitch = self.edge._sanitize_pitch(pitch)
         safe_vol = self.edge._sanitize_rate_vol(volume)
-        dur = maybe_fit_cached_tts_clip(
-            cache,
-            make_tts_key(edge_clean or cleaned, voice, safe_rate, safe_pitch, safe_vol),
-            clip_path,
-            dur,
-            target_duration_s,
-            max_audio_speed=max_audio_speed,
-        )
+        if fit_to_target:
+            dur = maybe_fit_cached_tts_clip(
+                cache,
+                make_tts_key(edge_clean or cleaned, voice, safe_rate, safe_pitch, safe_vol),
+                clip_path,
+                dur,
+                target_duration_s,
+                max_audio_speed=max_audio_speed,
+            )
         self.record_observed_duration(cleaned, dur, eff_rate, voice)
         return clip_path, dur
 
@@ -2610,7 +2627,7 @@ def pick_default_voice(
         return remembered
 
     if lang_code == "bn":
-        return "bn-BD-NabanitaNeural"
+        return "bn-IN-BashkarNeural"
 
     matched = filter_voices_for_language(voices, lang_code)
     if not matched:

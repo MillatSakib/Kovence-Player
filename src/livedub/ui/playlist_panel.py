@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..constants import is_dub_sidecar_file
 from ..i18n import tr
 from .icons import make_icon
 from .theme import is_dark_theme
@@ -177,41 +178,76 @@ class PlaylistPanel(QWidget):
             self._current_source_ref = str(src or "")
             self.item_activated.emit(src)
 
+    def _item_source(self, row: int) -> str:
+        it = self.list_widget.item(row)
+        return str(it.data(Qt.ItemDataRole.UserRole) or "") if it is not None else ""
+
     def next_source(self, auto_advance: bool = False) -> str | None:
         count = self.list_widget.count()
         if count == 0:
             return None
         if auto_advance and self._repeat == "one" and 0 <= self._current_row < count:
-            return self.list_widget.item(self._current_row).data(Qt.ItemDataRole.UserRole)
+            cur_src = self._item_source(self._current_row)
+            if cur_src and not is_dub_sidecar_file(cur_src):
+                return cur_src
         if self._shuffle:
-            if count > 1 and 0 <= self._current_row < count:
-                candidates = [idx for idx in range(count) if idx != self._current_row]
+            valid = [
+                idx for idx in range(count)
+                if not is_dub_sidecar_file(self._item_source(idx))
+            ]
+            if not valid:
+                return None
+            if len(valid) > 1 and self._current_row in valid:
+                candidates = [idx for idx in valid if idx != self._current_row]
                 nxt = random.choice(candidates)
             else:
-                nxt = random.randrange(count)
+                nxt = random.choice(valid)
             self._current_row = nxt
             self.list_widget.setCurrentRow(nxt)
-            return self.list_widget.item(nxt).data(Qt.ItemDataRole.UserRole)
+            return self._item_source(nxt)
         nxt = self._current_row + 1
-        if nxt >= count:
-            if self._repeat == "all":
-                nxt = 0
-            else:
-                return None
-        self._current_row = nxt
-        self.list_widget.setCurrentRow(nxt)
-        return self.list_widget.item(nxt).data(Qt.ItemDataRole.UserRole)
+        steps = 0
+        while steps < count:
+            if nxt >= count:
+                if self._repeat == "all":
+                    nxt = 0
+                else:
+                    return None
+            src = self._item_source(nxt)
+            if src and not is_dub_sidecar_file(src):
+                self._current_row = nxt
+                self.list_widget.setCurrentRow(nxt)
+                return src
+            nxt += 1
+            steps += 1
+        return None
 
     def prev_source(self) -> str | None:
         count = self.list_widget.count()
         if count == 0:
             return None
         prv = self._current_row - 1
-        if prv < 0:
-            prv = count - 1 if self._repeat == "all" else 0
-        self._current_row = prv
-        self.list_widget.setCurrentRow(prv)
-        return self.list_widget.item(prv).data(Qt.ItemDataRole.UserRole)
+        steps = 0
+        while steps < count:
+            if prv < 0:
+                if self._repeat == "all":
+                    prv = count - 1
+                else:
+                    prv = 0
+                    src0 = self._item_source(0)
+                    if src0 and not is_dub_sidecar_file(src0):
+                        self._current_row = 0
+                        self.list_widget.setCurrentRow(0)
+                        return src0
+                    break
+            src = self._item_source(prv)
+            if src and not is_dub_sidecar_file(src):
+                self._current_row = prv
+                self.list_widget.setCurrentRow(prv)
+                return src
+            prv -= 1
+            steps += 1
+        return None
 
     def set_repeat_mode(self, mode: str) -> None:
         self._repeat = mode if mode in ("off", "one", "all") else "off"
@@ -284,6 +320,8 @@ class PlaylistPanel(QWidget):
                 p = Path(entry).expanduser()
                 if not p.is_absolute():
                     entry = str((base_dir / p).resolve())
+            if is_dub_sidecar_file(entry):
+                continue
             lines.append(entry)
         if lines:
             self.add_items(lines, play_first=True)

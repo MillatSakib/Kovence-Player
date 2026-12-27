@@ -25,9 +25,10 @@ def test_exact_spec_defaults():
     assert cfg.dub.min_audio_speed == 0.95
     assert cfg.dub.overflow_strategy == "pause_video"
     assert cfg.dub.sync_tolerance_seconds == 2.0
+    assert cfg.dub.max_drift_seconds == 5.0
     assert cfg.dub.min_video_speed == 0.80
     assert cfg.dub.max_video_speed == 1.50
-    assert cfg.tts.voice == "bn-BD-NabanitaNeural"
+    assert cfg.tts.voice == "bn-IN-BashkarNeural"
     assert cfg.tts.engine == "edge"
     assert cfg.translate.provider == "google"
     assert cfg.ui.theme == "system"
@@ -44,6 +45,7 @@ def test_clamping_and_validation():
             "min_audio_speed": 0.1,
             "overflow_strategy": "invalid_mode",
             "sync_tolerance_seconds": -3.0,
+            "max_drift_seconds": 99.0,
             "min_video_speed": 0.01,
             "max_video_speed": 9.0,
             "audio_offset_ms": 99999,
@@ -57,6 +59,7 @@ def test_clamping_and_validation():
     assert cfg.dub.min_audio_speed == 0.50
     assert cfg.dub.overflow_strategy == "pause_video"
     assert cfg.dub.sync_tolerance_seconds == 0.5
+    assert cfg.dub.max_drift_seconds == 15.0
     assert cfg.dub.min_video_speed == 0.25
     assert cfg.dub.max_video_speed == 2.50
     assert cfg.dub.audio_offset_ms == 2000
