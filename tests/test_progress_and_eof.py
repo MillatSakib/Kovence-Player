@@ -507,3 +507,109 @@ def test_scan_open_sources_and_repeat_persistence(qapp_session, tmp_path: Path):
         mock_load.assert_called_once_with(str(music))
 
     win.close()
+
+
+def test_eof_never_deadlocks_on_pause_before_or_after_eof_or_frozen_clip(qapp_session):
+    """Cover exact Lecture #2 pause/EOF deadlock and stuck-audio-clip watchdog scenarios."""
+
+    class _TrackedDub(_StubDubPlayer):
+        def __init__(self):
+            super().__init__()
+            self.is_paused = False
+            self.current_seg_id = 111
+            self._pos = 8.0
+            self.resume_calls = 0
+            self.stop_calls = 0
+
+        def pause(self):
+            self.is_paused = True
+
+        def resume(self):
+            self.is_paused = False
+            self.resume_calls += 1
+
+        def stop(self):
+            self.is_idle = True
+            self.is_paused = False
+            self.current_seg_id = None
+            self.stop_calls += 1
+
+        def audio_position(self):
+            return None if self.is_idle else self._pos
+
+    ctrl, _dub, tl, pipe, completed = _make_controller()
+    dub = _TrackedDub()
+    ctrl._dub_player = dub
+    dub.is_idle = False
+    tl.mark_asr_window_done(100.0, is_last=True)
+
+    # 1. pause=True arriving slightly BEFORE eof-reached=True (within 0.75s of EOF)
+    ctrl._mpv.is_eof = False
+    ctrl._mpv.time_pos = 99.8
+    pipe._duration = 100.0
+    ctrl.handle_user_pause(True)
+    assert dub.is_paused is True
+    assert ctrl._user_paused_at_eof_zone is True
+
+    # Now eof-reached fires while waiting_for_startup/holding_video were mistakenly set
+    ctrl._waiting_for_startup = True
+    ctrl._holding_video = True
+    ctrl._mpv.is_eof = True
+    assert ctrl.handle_eof() is True
+    assert ctrl._waiting_for_startup is False
+    assert ctrl._holding_video is False
+    assert ctrl._user_paused is False
+    assert dub.is_paused is False
+    assert dub.resume_calls == 1
+
+    # 2. pause=True arriving AFTER eof-reached=True must be completely ignored
+    ctrl.handle_user_pause(True)
+    assert dub.is_paused is False
+
+    # 3. Advancing audio_position keeps EOF pending (never cuts off real trailing speech)
+    dub._pos = 9.0
+    ctrl._eof_last_progress_ts = time.monotonic() - (SyncController._EOF_CLIP_STALL_TIMEOUT_S + 2.0)
+    ctrl._on_tick()
+    assert completed == []
+    assert dub.stop_calls == 0
+
+    # 4. Frozen audio_position past clip stall timeout stops stuck clip & emits eof_completed
+    ctrl._eof_last_progress_ts = time.monotonic() - (SyncController._EOF_CLIP_STALL_TIMEOUT_S + 1.0)
+    ctrl._on_tick()
+    assert dub.stop_calls == 1
+    assert completed == [True]
+    assert ctrl.is_eof_pending is False
+
+
+def test_main_window_ignores_eof_pause_and_clears_stage_title(qapp_session, tmp_path: Path):
+    from livedub.ui.main_window import MainWindow
+
+    cfg = AppConfig()
+    cfg.dub.enabled = False
+    paths = AppPaths(config_override=tmp_path / "cfg_eof_pause.json")
+    win = MainWindow(cfg=cfg, paths=paths, no_dub_cli=True, initial_files=[])
+    try:
+        vid = tmp_path / "lesson.mp4"
+        vid.write_bytes(b"\x00" * 16)
+        win._current_source = str(vid)
+        win.control_bar.set_media_loaded(True)
+        win.control_bar.set_paused(False)
+        win.sync._active = True
+        win.mpv._eof_reached = True
+        win.mpv._paused = True
+
+        with patch.object(win.sync, "handle_user_pause") as mock_pause:
+            win._on_pause_changed(True)
+            mock_pause.assert_not_called()
+            assert win.control_bar._paused is False
+
+        win._on_time_pos(100.0)
+        assert win.control_bar._paused is False
+
+        win._on_pipeline_stage("dub.stage.tts")
+        assert "[" in win.windowTitle()
+        win._on_pipeline_stage("")
+        assert "[" not in win.windowTitle()
+        assert "lesson.mp4" in win.windowTitle()
+    finally:
+        win.close()

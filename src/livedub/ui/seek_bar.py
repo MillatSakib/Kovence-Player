@@ -194,11 +194,11 @@ class SeekBar(QSlider):
 
         # 1. Track groove
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor("#2c3547") if dark else QColor("#cbd5e1"))
+        p.setBrush(QColor("#2c3547") if dark else QColor("#e2e8f0"))
         p.drawRoundedRect(QRectF(track_left, track_y, track_w, track_h), radius, radius)
 
         # 2. Three-stage dubbing progress:
-        #    (a) Whisper STT / ASR done -> off-white
+        #    (a) Whisper STT / ASR done -> off-white (dark mode) / crisp slate-gray (light mode)
         #    (b) Translated (pending TTS) -> off-green
         #    (c) Audio ready -> full vibrant green
         if self._dub_active and self._duration > 0.0:
@@ -219,18 +219,18 @@ class SeekBar(QSlider):
 
             _draw_ranges(
                 self._dub_asr_ranges,
-                QColor(235, 238, 242, 165) if dark else QColor(248, 250, 252, 235),
+                QColor(235, 238, 242, 165) if dark else QColor(100, 116, 139, 225),
             )
             _draw_ranges(
                 self._dub_translated_ranges,
-                QColor(134, 239, 172, 115) if dark else QColor(110, 231, 183, 145),
+                QColor(134, 239, 172, 115) if dark else QColor(52, 211, 153, 180),
             )
             ready_to_draw = self._dub_ready_ranges
             if not ready_to_draw and self._dub_ready_until > self._dub_window_start:
                 ready_to_draw = [(self._dub_window_start, self._dub_ready_until)]
             _draw_ranges(
                 ready_to_draw,
-                QColor(16, 185, 129, 235) if dark else QColor(5, 150, 105, 235),
+                QColor(16, 185, 129, 235) if dark else QColor(5, 150, 105, 245),
             )
 
         # 3. Played progress bar (unified Kovence orange accent)

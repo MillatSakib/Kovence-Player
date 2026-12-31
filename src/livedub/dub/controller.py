@@ -43,6 +43,7 @@ class SyncController(QObject):
     eof_completed = Signal()
 
     _EOF_STALL_TIMEOUT_S = 25.0
+    _EOF_CLIP_STALL_TIMEOUT_S = 15.0
 
     def __init__(
         self,
@@ -74,7 +75,8 @@ class SyncController(QObject):
         self._waiting_for_startup: bool = False
         self._eof_pending: bool = False
         self._eof_last_progress_ts: float = 0.0
-        self._eof_progress_sig: tuple[float, float, int] | None = None
+        self._eof_progress_sig: tuple | None = None
+        self._user_paused_at_eof_zone: bool = False
 
         self._queue: list[DubSegment] = []
         self._played_ids: set[int] = set()
@@ -430,7 +432,20 @@ class SyncController(QObject):
             return False
 
     def handle_user_pause(self, paused: bool) -> None:
+        if paused and self._active and (self._eof_pending or bool(getattr(self._mpv, "is_eof", False))):
+            # Never pause trailing dub playback at EOF (would deadlock playlist auto-advance).
+            logger.debug(
+                "Ignoring pause=True at EOF in handle_user_pause (eof_pending=%s, mpv_eof=%s)",
+                self._eof_pending,
+                bool(getattr(self._mpv, "is_eof", False)),
+            )
+            return
         self._user_paused = paused
+        if paused:
+            dur = float(getattr(self._pipeline, "_duration", 0.0) or 0.0)
+            self._user_paused_at_eof_zone = dur > 1.0 and self._effective_media_pos() >= dur - 0.75
+        else:
+            self._user_paused_at_eof_zone = False
         if not self._active:
             return
         if paused:
@@ -489,12 +504,20 @@ class SyncController(QObject):
         self._eof_pending = False
         self._eof_last_progress_ts = 0.0
         self._eof_progress_sig = None
+        self._user_paused_at_eof_zone = False
 
-    def _current_eof_progress_sig(self) -> tuple[float, float, int]:
+    def _current_eof_progress_sig(self) -> tuple:
+        pos_fn = getattr(self._dub_player, "audio_position", None)
+        audio_pos = pos_fn() if callable(pos_fn) else None
+        pos_key = round(float(audio_pos), 1) if (audio_pos is not None and math.isfinite(float(audio_pos))) else -1.0
+        cur_seg = getattr(self._dub_player, "current_seg_id", None)
         return (
             round(float(getattr(self._timeline, "ready_until", 0.0) or 0.0), 2),
             round(float(getattr(self._timeline, "asr_until", 0.0) or 0.0), 2),
             int(getattr(self._timeline, "segment_count", 0) or 0),
+            cur_seg,
+            pos_key,
+            bool(getattr(self._dub_player, "is_paused", False)),
         )
 
     def _arm_eof_pending(self) -> None:
@@ -503,6 +526,7 @@ class SyncController(QObject):
         self._eof_progress_sig = self._current_eof_progress_sig()
 
     def _finish_eof_pending(self) -> None:
+        logger.info("EOF completed; releasing video for playlist advance.")
         self._clear_eof_state()
         self.eof_completed.emit()
 
@@ -520,7 +544,25 @@ class SyncController(QObject):
             if self._buffering:
                 self._buffering = False
                 self.buffering_changed.emit(False)
+            self._holding_video = False
+            self._waiting_for_startup = False
+            # If keep_open emitted pause=True right before eof-reached=True (or paused right at EOF),
+            # resume the trailing dub clip so it finishes cleanly instead of deadlocking EOF forever.
+            if self._user_paused_at_eof_zone:
+                self._user_paused = False
+                self._user_paused_at_eof_zone = False
+            if not self._dub_player.is_idle and getattr(self._dub_player, "is_paused", False):
+                logger.info("EOF reached while trailing dub clip was paused; auto-resuming dub clip.")
+                self._user_paused = False
+                self._dub_player.resume()
             self._arm_eof_pending()
+            logger.info(
+                "EOF pending (dub_idle=%s, queue=%d, pending_clip=%s, forward_done=%s)",
+                self._dub_player.is_idle,
+                len(self._queue),
+                self._pending_clip is not None,
+                self._timeline.is_forward_finished,
+            )
             # If idle and there are clips ready in queue, start next clip immediately
             if self._dub_player.is_idle and self._queue:
                 nxt = self._queue[0]
@@ -528,6 +570,7 @@ class SyncController(QObject):
                 self._pending_wait_since = None
                 self._start_clip(nxt)
             return True
+        logger.info("EOF reached with no remaining dub work; advancing immediately.")
         return False
 
     def _effective_hold_threshold(self) -> float:
@@ -1035,11 +1078,35 @@ class SyncController(QObject):
         if self._mpv.is_paused and not self._holding_video and not self._eof_pending:
             return
 
-        # EOF playback driver (with stall/dead-pipeline watchdog so playlist never hangs)
+        # EOF playback driver (with stall/paused-clip/dead-pipeline watchdog so playlist never hangs)
         if self._eof_pending:
             now_eof = time.monotonic()
             if not self._dub_player.is_idle:
-                self._eof_last_progress_ts = now_eof
+                # Never let a paused trailing clip deadlock EOF waiting forever.
+                if getattr(self._dub_player, "is_paused", False):
+                    self._user_paused = False
+                    self._user_paused_at_eof_zone = False
+                    self._dub_player.resume()
+                pos_fn = getattr(self._dub_player, "audio_position", None)
+                if callable(pos_fn):
+                    cur_sig = self._current_eof_progress_sig()
+                    if self._eof_last_progress_ts <= 0.0 or cur_sig != self._eof_progress_sig:
+                        self._eof_progress_sig = cur_sig
+                        self._eof_last_progress_ts = now_eof
+                    elif (now_eof - self._eof_last_progress_ts) >= self._EOF_CLIP_STALL_TIMEOUT_S:
+                        logger.warning(
+                            "EOF watchdog releasing stuck/paused trailing dub clip (stalled=%.1fs, seg=%s)",
+                            now_eof - self._eof_last_progress_ts,
+                            getattr(self._dub_player, "current_seg_id", None),
+                        )
+                        self._dub_player.stop()
+                        self._active_seg = None
+                        if not self._queue and self._pending_clip is None:
+                            self._finish_eof_pending()
+                            return
+                        self._eof_last_progress_ts = now_eof
+                else:
+                    self._eof_last_progress_ts = now_eof
             elif self._queue:
                 self._eof_last_progress_ts = now_eof
                 nxt = self._queue[0]

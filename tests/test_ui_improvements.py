@@ -2959,3 +2959,93 @@ def test_subtitle_mode_menu_controls_bangla_english_both_and_none(qapp, tmp_path
         win.control_bar.close()
 
 
+def test_seek_bar_light_mode_whisper_indicator_visible(qapp):
+    from livedub.ui.seek_bar import SeekBar
+
+    sb = SeekBar()
+    sb.set_dark_mode(False)
+    sb.resize(400, 22)
+    sb.set_duration(100.0)
+    sb.set_position(0.0)
+    # 0..30s Ready (emerald), 30..60s Translated (soft green), 60..85s Whisper ASR-only (slate gray), 85..100s Empty groove
+    sb.set_dub_coverage(
+        True,
+        ready_ranges=[(0.0, 30.0)],
+        translated_ranges=[(30.0, 60.0)],
+        asr_ranges=[(60.0, 85.0)],
+    )
+    img = sb.grab().toImage()
+    mid_y = img.height() // 2
+    c_ready = img.pixelColor(int(img.width() * 0.15), mid_y)
+    c_trans = img.pixelColor(int(img.width() * 0.45), mid_y)
+    c_asr = img.pixelColor(int(img.width() * 0.72), mid_y)
+    c_empty = img.pixelColor(int(img.width() * 0.93), mid_y)
+
+    # Whisper ASR-only indicator must be significantly darker than the empty light groove (NOT white!)
+    assert c_asr.lightness() < c_empty.lightness() - 55
+    assert c_ready.green() > c_ready.red() + 40
+    assert c_trans.green() > c_trans.red() + 30
+    assert c_trans.lightness() > c_ready.lightness()
+    assert c_asr.lightness() < c_trans.lightness()
+
+
+def test_fullscreen_ignores_async_enter_state_bounce_and_sets_qt_win_hint_before_show(
+    qapp, tmp_path: Path, monkeypatch
+):
+    from unittest.mock import patch
+    from PySide6.QtGui import QWindowStateChangeEvent
+    from livedub.ui.main_window import MainWindow
+
+    paths = AppPaths(config_override=tmp_path / "cfg_fs_bounce.json")
+    win = MainWindow(cfg=AppConfig(), paths=paths, no_dub_cli=True)
+    try:
+        win.showMaximized()
+
+        # 1. Async WM/compositor intermediate WindowStateChange during enter must NOT kick out of fullscreen
+        win._in_fullscreen = True
+        win._fullscreen_confirmed = False
+        win._fullscreen_transitioning = False
+        with patch.object(win, "isFullScreen", return_value=False):
+            ev_async = QWindowStateChangeEvent(Qt.WindowState.WindowMaximized)
+            win.changeEvent(ev_async)
+            assert win._in_fullscreen is True
+
+        # Once OS actually enters fullscreen, _fullscreen_confirmed turns True and real exit works
+        with patch.object(win, "isFullScreen", return_value=True):
+            ev_confirm = QWindowStateChangeEvent(Qt.WindowState.WindowMaximized)
+            win.changeEvent(ev_confirm)
+            assert win._fullscreen_confirmed is True
+        with patch.object(win, "isFullScreen", return_value=False), patch.object(win, "_exit_fullscreen") as mock_exit:
+            ev_real_exit = QWindowStateChangeEvent(Qt.WindowState.WindowFullScreen)
+            win.changeEvent(ev_real_exit)
+            mock_exit.assert_called_once()
+
+        # 2. On Windows, Qt border hint is set BEFORE showFullScreen() and exit avoids direct FullScreen->Maximized
+        win._in_fullscreen = False
+        win._fullscreen_confirmed = False
+        win.showMaximized()
+        monkeypatch.setattr("sys.platform", "win32")
+        events: list[str] = []
+        orig_fs = win.showFullScreen
+        orig_norm = win.showNormal
+        orig_max = win.showMaximized
+
+        with (
+            patch.object(win, "_set_qt_windows_fullscreen_border", side_effect=lambda en: events.append(f"qt_border:{en}")),
+            patch.object(win, "_apply_windows_fullscreen_border_hint", side_effect=lambda en: events.append(f"win_hint:{en}")),
+            patch.object(win, "showFullScreen", side_effect=lambda: (events.append("showFullScreen"), orig_fs())),
+            patch.object(win, "showNormal", side_effect=lambda: (events.append("showNormal"), orig_norm())),
+            patch.object(win, "showMaximized", side_effect=lambda: (events.append("showMaximized"), orig_max())),
+            patch.object(win, "setWindowState", side_effect=lambda st: events.append(f"setWindowState:{int(st.value)}")),
+            patch("livedub.ui.main_window.bring_windows_window_to_front"),
+        ):
+            win.action_toggle_fullscreen()
+            assert events[:3] == ["qt_border:True", "showFullScreen", "win_hint:True"]
+            events.clear()
+            win._exit_fullscreen()
+            assert events == ["qt_border:False", "showNormal", "win_hint:False", "showMaximized"]
+            assert not any("setWindowState" in e for e in events)
+    finally:
+        win.close()
+
+

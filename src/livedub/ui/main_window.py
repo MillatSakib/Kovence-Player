@@ -231,6 +231,7 @@ class MainWindow(QMainWindow):
         self._fullscreen_filter_installed: bool = False
         self._fullscreen_mouse_pending: bool = False
         self._in_fullscreen: bool = False
+        self._fullscreen_confirmed: bool = False
         self._fullscreen_transitioning: bool = False
         self._fullscreen_key_seq: QKeySequence = QKeySequence()
         self._did_initial_show: bool = False
@@ -1611,9 +1612,9 @@ class MainWindow(QMainWindow):
             self._fullscreen_mouse_pending = False
             return
         if retries_left > 0 and (QApplication.mouseButtons() & Qt.MouseButton.LeftButton):
-            QTimer.singleShot(15, lambda r=retries_left - 1: self._finish_deferred_fullscreen_toggle(r))
+            QTimer.singleShot(15, self, lambda r=retries_left - 1: self._finish_deferred_fullscreen_toggle(r))
             return
-        QTimer.singleShot(0, self._run_deferred_fullscreen_toggle)
+        QTimer.singleShot(0, self, self._run_deferred_fullscreen_toggle)
 
     def _run_deferred_fullscreen_toggle(self) -> None:
         if not self._fullscreen_mouse_pending or self._closing:
@@ -1622,7 +1623,7 @@ class MainWindow(QMainWindow):
         self._fullscreen_mouse_pending = False
         self.action_toggle_fullscreen()
 
-    def _apply_windows_fullscreen_border_hint(self, enabled: bool) -> None:
+    def _set_qt_windows_fullscreen_border(self, enabled: bool) -> None:
         if not sys.platform.startswith("win"):
             return
         win_handle = self.windowHandle()
@@ -1634,6 +1635,11 @@ class MainWindow(QMainWindow):
                     set_border(bool(enabled))
             except Exception:
                 pass
+
+    def _apply_windows_fullscreen_border_hint(self, enabled: bool) -> None:
+        if not sys.platform.startswith("win"):
+            return
+        self._set_qt_windows_fullscreen_border(enabled)
         try:
             hwnd = int(self.winId())
         except Exception:
@@ -1644,12 +1650,16 @@ class MainWindow(QMainWindow):
             )
 
     def action_toggle_fullscreen(self) -> None:
+        if self._fullscreen_transitioning:
+            return
         self._fullscreen_mouse_pending = False
         if self.isFullScreen() or self._in_fullscreen:
             self._exit_fullscreen()
         else:
             self._fullscreen_transitioning = True
             try:
+                if self.isMinimized():
+                    self.showNormal()
                 self._pre_fullscreen_was_maximized = self.isMaximized()
                 self._pre_fullscreen_geom = self.normalGeometry() if self.isMaximized() else self.geometry()
 
@@ -1660,6 +1670,7 @@ class MainWindow(QMainWindow):
                     win_handle.setScreen(target_screen)
 
                 self._in_fullscreen = True
+                self._fullscreen_confirmed = False
                 self.menuBar().hide()
                 self.status_bar.hide()
                 self.control_bar.show()
@@ -1669,11 +1680,14 @@ class MainWindow(QMainWindow):
                     app_inst.installEventFilter(self)
                     self._fullscreen_filter_installed = True
 
-                # Keep updates enabled across showFullScreen() on Windows so DWM + QOpenGLWidget
-                # never drop swapchain/backing-store resizes, then apply WS_BORDER onto popup style.
+                # Tell Qt6 Windows BEFORE showFullScreen() to use borderless DWM composition
+                # so the very first enter never triggers an exclusive-fullscreen OpenGL lockup.
+                if sys.platform.startswith("win"):
+                    self._set_qt_windows_fullscreen_border(True)
                 self.showFullScreen()
                 if sys.platform.startswith("win"):
                     self._apply_windows_fullscreen_border_hint(True)
+                self._fullscreen_confirmed = bool(self.isFullScreen())
                 self.raise_()
                 self.activateWindow()
                 self.video_widget.setFocus(Qt.FocusReason.OtherFocusReason)
@@ -1699,6 +1713,7 @@ class MainWindow(QMainWindow):
                 self._fullscreen_filter_installed = False
 
             self._in_fullscreen = False
+            self._fullscreen_confirmed = False
             self.menuBar().show()
             self.status_bar.show()
             self.control_bar.show()
@@ -1708,17 +1723,17 @@ class MainWindow(QMainWindow):
             pre_geom = getattr(self, "_pre_fullscreen_geom", None)
 
             if sys.platform.startswith("win"):
-                # Clear WindowFullScreen -> showNormal() -> reset Win32 DWM/frame BEFORE any maximize,
-                # avoiding Qt6 Windows direct FullScreen->Maximized DWM/OpenGL lockups.
-                if self.windowState() & Qt.WindowState.WindowFullScreen:
-                    self.setWindowState(self.windowState() & ~Qt.WindowState.WindowFullScreen)
+                # Clear Qt border hint, then call showNormal() directly so Qt clears BOTH
+                # WindowFullScreen and WindowMaximized atomically (never passing through a
+                # direct FullScreen->Maximized DWM/OpenGL transition on Windows).
+                self._set_qt_windows_fullscreen_border(False)
                 self.showNormal()
                 self._apply_windows_fullscreen_border_hint(False)
-                if pre_geom is not None and pre_geom.isValid() and self.geometry() != pre_geom:
-                    self.setGeometry(pre_geom)
                 if was_max:
                     self.showMaximized()
-                    self._apply_windows_fullscreen_border_hint(False)
+                elif pre_geom is not None and pre_geom.isValid() and self.geometry() != pre_geom:
+                    if any(s.geometry().intersects(pre_geom) for s in QGuiApplication.screens()):
+                        self.setGeometry(pre_geom)
                 self.raise_()
                 self.activateWindow()
                 if self.isVisible():
@@ -1811,11 +1826,20 @@ class MainWindow(QMainWindow):
 
     def changeEvent(self, event: QEvent) -> None:
         super().changeEvent(event)
+        if event.type() != QEvent.Type.WindowStateChange:
+            return
+        if self._in_fullscreen and self.isFullScreen():
+            self._fullscreen_confirmed = True
+            return
+        old_state = event.oldState() if hasattr(event, "oldState") else Qt.WindowState.WindowNoState
+        was_os_fullscreen = bool(old_state & Qt.WindowState.WindowFullScreen)
+        # Ignore intermediate async WM/compositor state updates while entering fullscreen
+        # (Wayland, X11, and Windows may emit WindowStateChange before isFullScreen() turns True).
         if (
-            event.type() == QEvent.Type.WindowStateChange
-            and not self._fullscreen_transitioning
+            not self._fullscreen_transitioning
             and self._in_fullscreen
             and not self.isFullScreen()
+            and (self._fullscreen_confirmed or was_os_fullscreen)
         ):
             self._exit_fullscreen()
 
@@ -1878,9 +1902,12 @@ class MainWindow(QMainWindow):
             self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, ontop)
             if was_fullscreen:
                 self._in_fullscreen = True
+                if sys.platform.startswith("win"):
+                    self._set_qt_windows_fullscreen_border(True)
                 self.showFullScreen()
                 if sys.platform.startswith("win"):
                     self._apply_windows_fullscreen_border_hint(True)
+                self._fullscreen_confirmed = bool(self.isFullScreen())
             elif was_maximized:
                 self.showMaximized()
             else:
@@ -2045,7 +2072,7 @@ class MainWindow(QMainWindow):
     def _on_time_pos(self, pos: float) -> None:
         if self._seek_scrubbing or self._seek_settle_timer.isActive():
             return
-        if self._current_source and not (self.sync.is_active and self.sync.is_internal_pause()):
+        if self._current_source and not (self.sync.is_active and (self.sync.is_internal_pause() or self.mpv.is_eof)):
             if bool(self.control_bar._paused) != bool(self.mpv.is_paused):
                 self.control_bar.set_paused(self.mpv.is_paused)
         self.control_bar.set_position(pos)
@@ -2067,14 +2094,20 @@ class MainWindow(QMainWindow):
         if not self._current_source:
             self.control_bar.set_paused(True)
             return
-        if paused and self.sync.is_active and self.sync.is_internal_pause():
-            # Video pause was triggered internally by SyncController (startup/hold/buffering/eof-pending);
-            # never treat it as a user pause (which would pause dub audio and deadlock!).
+        if paused and self.sync.is_active and (self.sync.is_internal_pause() or self.mpv.is_eof):
+            # Video pause was triggered internally by SyncController or by mpv keep_open at EOF;
+            # never treat it as a user pause (which would pause trailing dub audio and deadlock playlist advance!).
+            logger.debug(
+                "Ignoring internal/EOF pause (internal=%s, eof=%s)",
+                self.sync.is_internal_pause(),
+                self.mpv.is_eof,
+            )
             return
         self.control_bar.set_paused(paused)
         self.sync.handle_user_pause(paused)
 
     def _on_eof(self) -> None:
+        logger.info("mpv EOF reached for %s", self._current_source)
         if self.sync.handle_eof():
             return
         self._finish_eof_actions()
@@ -2090,6 +2123,7 @@ class MainWindow(QMainWindow):
         if self.cfg.player.autoplay_next or self.cfg.player.repeat in ("one", "all"):
             nxt = self.playlist_panel.next_source(auto_advance=True)
             if nxt:
+                logger.info("Playlist auto-advancing to next source: %s", nxt)
                 self._load_media(nxt)
                 return
         # Video finished cleanly: pause on final frame and show Play/Resume button
@@ -2138,8 +2172,14 @@ class MainWindow(QMainWindow):
         self.status_bar.showMessage(msg, 6000)
 
     def _on_pipeline_stage(self, stage_key: str) -> None:
-        label = tr(stage_key) if stage_key.startswith("dub.") else stage_key
         title_base = Path(self._current_source).name if self._current_source and "://" not in self._current_source else (self._current_source or APP_NAME)
+        if not stage_key:
+            self.video_widget.loading_overlay.hide_overlay()
+            if self._current_source:
+                self._set_title_if_changed(f"{title_base} — {APP_NAME}")
+            self.status_bar.showMessage("Dubbing active")
+            return
+        label = tr(stage_key) if stage_key.startswith("dub.") else stage_key
         if self.sync.state == "loading":
             self.video_widget.loading_overlay.show_stage(stage_key)
         else:

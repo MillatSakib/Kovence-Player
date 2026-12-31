@@ -1887,6 +1887,8 @@ class DubPipeline(QObject):
             self.dub_script_saved.emit(str(sidecar))
         if eff_complete:
             self._maybe_export_dub_audio(gen, token)
+        if not self._is_stale(gen, token):
+            self.stage_changed.emit("")
 
     def _recover_empty_translation(
         self,

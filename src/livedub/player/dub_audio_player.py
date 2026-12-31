@@ -59,6 +59,7 @@ class DubAudioPlayer(QObject):
         self._lock = threading.Lock()
         self._current_seg_id: int | None = None
         self._is_idle: bool = True
+        self._is_paused: bool = False
         self._mpv: Any = None
         self._desired_volume: int = 100
         self._desired_muted: bool = False
@@ -234,6 +235,7 @@ class DubAudioPlayer(QObject):
             self._current_seg_id = None
             self._active_entry_id = None
             self._is_idle = True
+            self._is_paused = False
             self._audio_pos = 0.0
             self._audio_dur = 0.0
         if seg_id is not None:
@@ -246,6 +248,11 @@ class DubAudioPlayer(QObject):
     def is_idle(self) -> bool:
         with self._lock:
             return self._is_idle
+
+    @property
+    def is_paused(self) -> bool:
+        with self._lock:
+            return self._is_paused
 
     @property
     def current_seg_id(self) -> int | None:
@@ -326,6 +333,7 @@ class DubAudioPlayer(QObject):
             self._current_seg_id = seg_id
             self._active_entry_id = None
             self._is_idle = False
+            self._is_paused = False
             self._active_tempo = clamped_tempo
             self._audio_pos = safe_offset
             self._audio_dur = init_dur
@@ -357,6 +365,7 @@ class DubAudioPlayer(QObject):
                     self._mem_clips.pop(mem_token, None)
                 self._current_seg_id = None
                 self._is_idle = True
+                self._is_paused = False
                 self._audio_pos = 0.0
                 self._audio_dur = 0.0
             self.finished.emit(seg_id)
@@ -379,6 +388,13 @@ class DubAudioPlayer(QObject):
             inst.speed = clamped
         except Exception:
             pass
+
+    def audio_position(self) -> float | None:
+        """Return current unscaled playback position in seconds, or None when idle."""
+        with self._lock:
+            if self._is_idle:
+                return None
+            return float(self._audio_pos)
 
     def remaining_audio_seconds(self) -> float | None:
         """Return unscaled seconds remaining in the currently active clip, or None if unavailable."""
@@ -403,6 +419,7 @@ class DubAudioPlayer(QObject):
 
     def pause(self) -> None:
         with self._lock:
+            self._is_paused = True
             inst = self._mpv
         if inst is None:
             return
@@ -413,6 +430,7 @@ class DubAudioPlayer(QObject):
 
     def resume(self) -> None:
         with self._lock:
+            self._is_paused = False
             inst = self._mpv
         if inst is None:
             return
@@ -426,6 +444,7 @@ class DubAudioPlayer(QObject):
             self._current_seg_id = None
             self._active_entry_id = None
             self._is_idle = True
+            self._is_paused = False
             self._audio_pos = 0.0
             self._audio_dur = 0.0
             self._pending_seek_offset = 0.0
