@@ -1488,6 +1488,7 @@ def test_windows_fullscreen_smooth_exit_border_hint_and_deferred_mouse_toggle(qa
     assert dwm_colors[-1] == 0xFFFFFFFF
 
     # 2. Verify mouse-triggered toggle defers cleanly on Windows and exits fullscreen in one atomic pass
+    #    WITHOUT mutating native Win32 GWL_STYLE / SWP_FRAMECHANGED behind Qt6's back.
     monkeypatch.setattr("sys.platform", "linux")
     paths = AppPaths(config_override=tmp_path / "cfg_win_fs.json")
     win = MainWindow(cfg=AppConfig(), paths=paths, no_dub_cli=True)
@@ -1495,10 +1496,10 @@ def test_windows_fullscreen_smooth_exit_border_hint_and_deferred_mouse_toggle(qa
     assert win.video_widget.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent) is True
 
     monkeypatch.setattr("sys.platform", "win32")
-    with patch.object(win, "_apply_windows_fullscreen_border_hint") as mock_hint:
+    with patch("livedub.utils.win_shell.set_windows_fullscreen_border_hint") as mock_hint:
         win.action_toggle_fullscreen()
         assert win.isFullScreen() is True
-        assert mock_hint.call_args_list[-1].args == (True,)
+        mock_hint.assert_not_called()
 
         # Simulate Windows mouse click while LeftButton is already released -> defers to next tick
         monkeypatch.setattr(QApplication, "mouseButtons", staticmethod(lambda: Qt.MouseButton.NoButton))
@@ -1515,7 +1516,7 @@ def test_windows_fullscreen_smooth_exit_border_hint_and_deferred_mouse_toggle(qa
         assert win.updatesEnabled() is True
         assert win.menuBar().isVisible() is True
         assert win.status_bar.isVisible() is True
-        assert mock_hint.call_args_list[-1].args == (False,)
+        mock_hint.assert_not_called()
 
     win.close()
 
@@ -2210,7 +2211,7 @@ def test_windows_fullscreen_exit_clears_stuck_popup_topmost_and_restores_maximiz
         return orig_max()
 
     with (
-        patch.object(win, "_apply_windows_fullscreen_border_hint") as mock_hint,
+        patch("livedub.utils.win_shell.set_windows_fullscreen_border_hint") as mock_hint,
         patch.object(win, "showNormal", side_effect=_rec_normal),
         patch.object(win, "showMaximized", side_effect=_rec_max),
         patch("livedub.ui.main_window.bring_windows_window_to_front"),
@@ -2226,7 +2227,7 @@ def test_windows_fullscreen_exit_clears_stuck_popup_topmost_and_restores_maximiz
         assert win.isMaximized() is True
         assert win.updatesEnabled() is True
         assert call_seq == ["showNormal", "showMaximized"]
-        assert mock_hint.call_args_list[-1].args == (False,)
+        mock_hint.assert_not_called()
 
         # Simulate desynced state where _in_fullscreen=True even if isFullScreen() reads False
         win.menuBar().hide()
@@ -2989,9 +2990,10 @@ def test_seek_bar_light_mode_whisper_indicator_visible(qapp):
     assert c_asr.lightness() < c_trans.lightness()
 
 
-def test_fullscreen_ignores_async_enter_state_bounce_and_sets_qt_win_hint_before_show(
+def test_fullscreen_ignores_async_enter_state_bounce_and_windows_keeps_qt_state_clean(
     qapp, tmp_path: Path, monkeypatch
 ):
+    import time
     from unittest.mock import patch
     from PySide6.QtGui import QWindowStateChangeEvent
     from livedub.ui.main_window import MainWindow
@@ -3010,41 +3012,94 @@ def test_fullscreen_ignores_async_enter_state_bounce_and_sets_qt_win_hint_before
             win.changeEvent(ev_async)
             assert win._in_fullscreen is True
 
-        # Once OS actually enters fullscreen, _fullscreen_confirmed turns True and real exit works
+        # Once OS actually enters fullscreen, _fullscreen_confirmed turns True and real exit works after settle window
         with patch.object(win, "isFullScreen", return_value=True):
             ev_confirm = QWindowStateChangeEvent(Qt.WindowState.WindowMaximized)
             win.changeEvent(ev_confirm)
             assert win._fullscreen_confirmed is True
+        win._fullscreen_entered_ts = time.monotonic() - 2.0
         with patch.object(win, "isFullScreen", return_value=False), patch.object(win, "_exit_fullscreen") as mock_exit:
             ev_real_exit = QWindowStateChangeEvent(Qt.WindowState.WindowFullScreen)
             win.changeEvent(ev_real_exit)
             mock_exit.assert_called_once()
 
-        # 2. On Windows, Qt border hint is set BEFORE showFullScreen() and exit avoids direct FullScreen->Maximized
+        # 2. Minimizing while fullscreen must NOT exit fullscreen
+        with patch.object(win, "isFullScreen", return_value=False), patch.object(win, "isMinimized", return_value=True), patch.object(win, "_exit_fullscreen") as mock_exit:
+            win.changeEvent(QWindowStateChangeEvent(Qt.WindowState.WindowFullScreen))
+            mock_exit.assert_not_called()
+
+        # 3. On Windows, maximized->fullscreen clears WindowMaximized cleanly via pure Qt6 setWindowState,
+        #    never touches Win32 GWL_STYLE, and exits via showNormal -> showMaximized
         win._in_fullscreen = False
         win._fullscreen_confirmed = False
         win.showMaximized()
         monkeypatch.setattr("sys.platform", "win32")
         events: list[str] = []
-        orig_fs = win.showFullScreen
         orig_norm = win.showNormal
         orig_max = win.showMaximized
+        orig_set_state = win.setWindowState
+
+        def _rec_set_state(st):
+            events.append(f"setWindowState:0x{int(st.value):x}")
+            return orig_set_state(st)
 
         with (
-            patch.object(win, "_set_qt_windows_fullscreen_border", side_effect=lambda en: events.append(f"qt_border:{en}")),
-            patch.object(win, "_apply_windows_fullscreen_border_hint", side_effect=lambda en: events.append(f"win_hint:{en}")),
-            patch.object(win, "showFullScreen", side_effect=lambda: (events.append("showFullScreen"), orig_fs())),
+            patch("livedub.utils.win_shell.set_windows_fullscreen_border_hint") as mock_hint,
             patch.object(win, "showNormal", side_effect=lambda: (events.append("showNormal"), orig_norm())),
             patch.object(win, "showMaximized", side_effect=lambda: (events.append("showMaximized"), orig_max())),
-            patch.object(win, "setWindowState", side_effect=lambda st: events.append(f"setWindowState:{int(st.value)}")),
+            patch.object(win, "setWindowState", side_effect=_rec_set_state),
             patch("livedub.ui.main_window.bring_windows_window_to_front"),
         ):
             win.action_toggle_fullscreen()
-            assert events[:3] == ["qt_border:True", "showFullScreen", "win_hint:True"]
+            assert win.isFullScreen() is True
+            assert win.isMaximized() is False
+            assert events == [f"setWindowState:0x{int(Qt.WindowState.WindowFullScreen.value):x}"]
+            mock_hint.assert_not_called()
+
+            # Spurious WindowStateChange drop right after entering fullscreen on Windows re-asserts once instead of exiting
+            with patch.object(win, "isFullScreen", return_value=False), patch.object(win, "_exit_fullscreen") as mock_exit:
+                win.changeEvent(QWindowStateChangeEvent(Qt.WindowState.WindowFullScreen))
+                mock_exit.assert_not_called()
+                assert win._fullscreen_reasserted is True
+
+            # Verify one-shot re-assert runs and exits cleanly ONLY if OS still refuses fullscreen
+            with patch.object(win, "showFullScreen"), patch.object(win, "isFullScreen", return_value=False):
+                win._reassert_windows_fullscreen(win._fullscreen_epoch)
+            assert win._in_fullscreen is False
+            assert win.menuBar().isVisible() is True
+
+            # Re-enter and exit normally (flush queued offscreen state events first)
+            qapp.processEvents()
+            events.clear()
+            win.showMaximized()
+            qapp.processEvents()
+            win.action_toggle_fullscreen()
             events.clear()
             win._exit_fullscreen()
-            assert events == ["qt_border:False", "showNormal", "win_hint:False", "showMaximized"]
-            assert not any("setWindowState" in e for e in events)
+            assert events == ["showNormal", "showMaximized"]
+            mock_hint.assert_not_called()
+
+        # 4. Mouse double-click debounce blocks bounced duplicate toggles within 350ms while keyboard Esc/F stays instant
+        qapp.processEvents()
+        win._last_mouse_fs_toggle_ts = 0.0
+        monkeypatch.setattr(QApplication, "mouseButtons", staticmethod(lambda: Qt.MouseButton.NoButton))
+        win._toggle_fullscreen_from_mouse()
+        for _ in range(10):
+            qapp.processEvents()
+            if win.isFullScreen():
+                break
+        assert win.isFullScreen() is True
+
+        # Bounced duplicate double-click immediately after enter is ignored
+        win._toggle_fullscreen_from_mouse()
+        assert win._fullscreen_mouse_pending is False
+        for _ in range(5):
+            qapp.processEvents()
+        assert win.isFullScreen() is True
+
+        # Explicit exit via keyboard/action still works instantly
+        win._exit_fullscreen(reason="escape_shortcut")
+        assert win.isFullScreen() is False
     finally:
         win.close()
 

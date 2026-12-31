@@ -71,7 +71,6 @@ from ..utils.window_placement import (
 )
 from ..utils.win_shell import (
     bring_windows_window_to_front,
-    set_windows_fullscreen_border_hint,
     set_windows_window_app_properties,
 )
 from .control_bar import ControlBar
@@ -233,6 +232,10 @@ class MainWindow(QMainWindow):
         self._in_fullscreen: bool = False
         self._fullscreen_confirmed: bool = False
         self._fullscreen_transitioning: bool = False
+        self._fullscreen_entered_ts: float = 0.0
+        self._fullscreen_reasserted: bool = False
+        self._fullscreen_epoch: int = 0
+        self._last_mouse_fs_toggle_ts: float = 0.0
         self._fullscreen_key_seq: QKeySequence = QKeySequence()
         self._did_initial_show: bool = False
         self._pending_restore_screen = None
@@ -588,7 +591,7 @@ class MainWindow(QMainWindow):
         if QApplication.activeModalWidget() is not None or QApplication.activePopupWidget() is not None:
             return
         if self.isFullScreen() or self._in_fullscreen:
-            self._exit_fullscreen()
+            self._exit_fullscreen(reason="escape_shortcut")
 
     # ------------------------------------------------------------------ Media loading
     @staticmethod
@@ -1591,18 +1594,30 @@ class MainWindow(QMainWindow):
         )
 
     # ------------------------------------------------------------------ Fullscreen / UI helpers
+    _MOUSE_FS_DEBOUNCE_S = 0.35
+    _WIN_FS_SETTLE_GUARD_S = 0.60
+
     def _toggle_fullscreen_from_mouse(self) -> None:
         """Toggle fullscreen from mouse click / double-click smoothly.
 
-        On Windows, shrinking a fullscreen window synchronously inside WM_LBUTTONDBLCLK
-        or WM_LBUTTONUP shrinks the window out from under the active cursor / pressed button
-        and causes DWM transition stutter. Deferring until after mouse release finishes the
-        button/click event cleanly before transitioning.
+        On Windows, resizing a window synchronously inside WM_LBUTTONDBLCLK or
+        WM_LBUTTONUP mutates the window out from under the active cursor / pressed
+        button. Deferring until after mouse release finishes the click sequence
+        cleanly, and a short cooldown blocks bounced duplicate double-clicks.
         """
+        now = time.monotonic()
+        if (now - self._last_mouse_fs_toggle_ts) < self._MOUSE_FS_DEBOUNCE_S:
+            logger.debug(
+                "Ignoring bounced mouse fullscreen toggle (elapsed=%.3fs)",
+                now - self._last_mouse_fs_toggle_ts,
+            )
+            return
         if not sys.platform.startswith("win"):
+            self._last_mouse_fs_toggle_ts = now
             self.action_toggle_fullscreen()
             return
         if self._fullscreen_mouse_pending:
+            logger.debug("Ignoring duplicate pending mouse fullscreen toggle")
             return
         self._fullscreen_mouse_pending = True
         self._finish_deferred_fullscreen_toggle(retries_left=12)
@@ -1621,40 +1636,75 @@ class MainWindow(QMainWindow):
             self._fullscreen_mouse_pending = False
             return
         self._fullscreen_mouse_pending = False
+        now = time.monotonic()
+        if (now - self._last_mouse_fs_toggle_ts) < self._MOUSE_FS_DEBOUNCE_S:
+            logger.debug(
+                "Ignoring bounced deferred mouse fullscreen toggle (elapsed=%.3fs)",
+                now - self._last_mouse_fs_toggle_ts,
+            )
+            return
+        self._last_mouse_fs_toggle_ts = now
         self.action_toggle_fullscreen()
 
-    def _set_qt_windows_fullscreen_border(self, enabled: bool) -> None:
-        if not sys.platform.startswith("win"):
-            return
-        win_handle = self.windowHandle()
-        if win_handle is not None:
-            try:
-                ni = win_handle.nativeInterface()
-                set_border = getattr(ni, "setHasBorderInFullScreen", None)
-                if callable(set_border):
-                    set_border(bool(enabled))
-            except Exception:
-                pass
+    def _enter_qt_fullscreen(self) -> None:
+        # On Windows, avoid leaving WindowMaximized OR'd with WindowFullScreen when entering
+        # from a maximized window; Qt's QWindowsWindow handles a pure WindowFullScreen state
+        # cleanly without conflicting WS_MAXIMIZE/WS_BORDER style mutations.
+        if sys.platform.startswith("win") and self._pre_fullscreen_was_maximized and self.isVisible():
+            clean_state = (
+                self.windowState()
+                & ~Qt.WindowState.WindowMinimized
+                & ~Qt.WindowState.WindowMaximized
+            ) | Qt.WindowState.WindowFullScreen
+            self.setWindowState(clean_state)
+            if not self.isVisible():
+                self.show()
+        else:
+            self.showFullScreen()
 
-    def _apply_windows_fullscreen_border_hint(self, enabled: bool) -> None:
-        if not sys.platform.startswith("win"):
+    def _reassert_windows_fullscreen(self, epoch: int | None = None) -> None:
+        if (
+            self._closing
+            or not self._in_fullscreen
+            or self._fullscreen_transitioning
+            or self.isMinimized()
+            or self.isFullScreen()
+            or (epoch is not None and epoch != self._fullscreen_epoch)
+        ):
             return
-        self._set_qt_windows_fullscreen_border(enabled)
+        logger.info("Re-asserting Windows fullscreen after transient WindowStateChange drop")
+        self._fullscreen_transitioning = True
         try:
-            hwnd = int(self.winId())
-        except Exception:
-            hwnd = 0
-        if hwnd:
-            set_windows_fullscreen_border_hint(
-                hwnd, enabled, always_on_top=bool(self.cfg.window.always_on_top)
-            )
+            if self.isVisible() and self.isMaximized():
+                self.setWindowState(
+                    (
+                        self.windowState()
+                        & ~Qt.WindowState.WindowMinimized
+                        & ~Qt.WindowState.WindowMaximized
+                    )
+                    | Qt.WindowState.WindowFullScreen
+                )
+            else:
+                self.showFullScreen()
+            self._fullscreen_confirmed = bool(self.isFullScreen())
+            self.raise_()
+            self.activateWindow()
+            self.video_widget.setFocus(Qt.FocusReason.OtherFocusReason)
+        finally:
+            self._fullscreen_transitioning = False
+        if not self.isFullScreen():
+            logger.warning("OS rejected fullscreen re-assert; restoring window chrome cleanly")
+            self._exit_fullscreen(reason="reassert_rejected")
+            return
+        self.video_widget._position_overlays()
+        self.video_widget.update()
 
     def action_toggle_fullscreen(self) -> None:
         if self._fullscreen_transitioning:
             return
         self._fullscreen_mouse_pending = False
         if self.isFullScreen() or self._in_fullscreen:
-            self._exit_fullscreen()
+            self._exit_fullscreen(reason="toggle")
         else:
             self._fullscreen_transitioning = True
             try:
@@ -1671,6 +1721,9 @@ class MainWindow(QMainWindow):
 
                 self._in_fullscreen = True
                 self._fullscreen_confirmed = False
+                self._fullscreen_reasserted = False
+                self._fullscreen_epoch += 1
+                self._fullscreen_entered_ts = time.monotonic()
                 self.menuBar().hide()
                 self.status_bar.hide()
                 self.control_bar.show()
@@ -1680,13 +1733,11 @@ class MainWindow(QMainWindow):
                     app_inst.installEventFilter(self)
                     self._fullscreen_filter_installed = True
 
-                # Tell Qt6 Windows BEFORE showFullScreen() to use borderless DWM composition
-                # so the very first enter never triggers an exclusive-fullscreen OpenGL lockup.
-                if sys.platform.startswith("win"):
-                    self._set_qt_windows_fullscreen_border(True)
-                self.showFullScreen()
-                if sys.platform.startswith("win"):
-                    self._apply_windows_fullscreen_border_hint(True)
+                # Let Qt6 own Win32 GWL_STYLE / SWP_FRAMECHANGED completely. In PySide6,
+                # QWindow has no nativeInterface().setHasBorderInFullScreen(), so mutating
+                # WS_BORDER + SWP_FRAMECHANGED behind Qt's back causes frame/state desync
+                # and bounces Windows straight back out of fullscreen.
+                self._enter_qt_fullscreen()
                 self._fullscreen_confirmed = bool(self.isFullScreen())
                 self.raise_()
                 self.activateWindow()
@@ -1695,11 +1746,19 @@ class MainWindow(QMainWindow):
                 self.video_widget.unsetCursor()
             finally:
                 self._fullscreen_transitioning = False
+            logger.info(
+                "Entered fullscreen (platform=%s, was_max=%s, is_fs=%s, state=0x%x, geom=%s)",
+                sys.platform,
+                self._pre_fullscreen_was_maximized,
+                self.isFullScreen(),
+                int(self.windowState().value),
+                self.geometry().getRect(),
+            )
             self.video_widget._position_overlays()
             self.video_widget.update()
             self._autohide_timer.start(int(max(1, getattr(self.cfg.player, "controls_autohide_s", 2)) * 1000))
 
-    def _exit_fullscreen(self) -> None:
+    def _exit_fullscreen(self, reason: str = "user") -> None:
         if not (self.isFullScreen() or self._in_fullscreen) or self._fullscreen_transitioning:
             return
         self._fullscreen_transitioning = True
@@ -1714,6 +1773,9 @@ class MainWindow(QMainWindow):
 
             self._in_fullscreen = False
             self._fullscreen_confirmed = False
+            self._fullscreen_reasserted = False
+            self._fullscreen_epoch += 1
+            self._fullscreen_entered_ts = 0.0
             self.menuBar().show()
             self.status_bar.show()
             self.control_bar.show()
@@ -1723,12 +1785,10 @@ class MainWindow(QMainWindow):
             pre_geom = getattr(self, "_pre_fullscreen_geom", None)
 
             if sys.platform.startswith("win"):
-                # Clear Qt border hint, then call showNormal() directly so Qt clears BOTH
-                # WindowFullScreen and WindowMaximized atomically (never passing through a
-                # direct FullScreen->Maximized DWM/OpenGL transition on Windows).
-                self._set_qt_windows_fullscreen_border(False)
+                # Call showNormal() first so Qt clears WindowFullScreen/WindowMaximized
+                # cleanly without a direct FullScreen->Maximized DWM/OpenGL transition
+                # or manual Win32 GWL_STYLE mutation behind Qt6's back.
                 self.showNormal()
-                self._apply_windows_fullscreen_border_hint(False)
                 if was_max:
                     self.showMaximized()
                 elif pre_geom is not None and pre_geom.isValid() and self.geometry() != pre_geom:
@@ -1761,6 +1821,14 @@ class MainWindow(QMainWindow):
             self.video_widget.setFocus(Qt.FocusReason.OtherFocusReason)
         finally:
             self._fullscreen_transitioning = False
+        logger.info(
+            "Exited fullscreen (reason=%s, was_max=%s, is_fs=%s, state=0x%x, geom=%s)",
+            reason,
+            bool(getattr(self, "_pre_fullscreen_was_maximized", False)),
+            self.isFullScreen(),
+            int(self.windowState().value),
+            self.geometry().getRect(),
+        )
         self.video_widget._position_overlays()
         self.update()
         self.video_widget.update()
@@ -1819,29 +1887,52 @@ class MainWindow(QMainWindow):
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if self._is_fullscreen_exit_key(event):
-            self._exit_fullscreen()
+            self._exit_fullscreen(reason="key_press")
             event.accept()
             return
         super().keyPressEvent(event)
 
     def changeEvent(self, event: QEvent) -> None:
         super().changeEvent(event)
-        if event.type() != QEvent.Type.WindowStateChange:
+        if event.type() != QEvent.Type.WindowStateChange or self._closing:
             return
-        if self._in_fullscreen and self.isFullScreen():
+        if not self._in_fullscreen:
+            return
+        if self.isFullScreen():
             self._fullscreen_confirmed = True
+            return
+        if self.isMinimized():
             return
         old_state = event.oldState() if hasattr(event, "oldState") else Qt.WindowState.WindowNoState
         was_os_fullscreen = bool(old_state & Qt.WindowState.WindowFullScreen)
         # Ignore intermediate async WM/compositor state updates while entering fullscreen
         # (Wayland, X11, and Windows may emit WindowStateChange before isFullScreen() turns True).
-        if (
-            not self._fullscreen_transitioning
-            and self._in_fullscreen
-            and not self.isFullScreen()
-            and (self._fullscreen_confirmed or was_os_fullscreen)
-        ):
-            self._exit_fullscreen()
+        if not self._fullscreen_transitioning:
+            elapsed = time.monotonic() - self._fullscreen_entered_ts if self._fullscreen_entered_ts else float("inf")
+            if sys.platform.startswith("win") and elapsed < self._WIN_FS_SETTLE_GUARD_S:
+                logger.warning(
+                    "Unexpected WindowStateChange exiting fullscreen on Windows "
+                    "(elapsed=%.3fs, old=0x%x, new=0x%x, reasserted=%s, geom=%s)",
+                    elapsed,
+                    int(old_state.value),
+                    int(self.windowState().value),
+                    self._fullscreen_reasserted,
+                    self.geometry().getRect(),
+                )
+                if not self._fullscreen_reasserted:
+                    self._fullscreen_reasserted = True
+                    ep = self._fullscreen_epoch
+                    QTimer.singleShot(0, self, lambda e=ep: self._reassert_windows_fullscreen(e))
+                    return
+            if self._fullscreen_confirmed or was_os_fullscreen:
+                logger.info(
+                    "External WindowStateChange left fullscreen (platform=%s, elapsed=%.3fs, old=0x%x, new=0x%x)",
+                    sys.platform,
+                    elapsed,
+                    int(old_state.value),
+                    int(self.windowState().value),
+                )
+                self._exit_fullscreen(reason="os_state_change")
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
         if self.isFullScreen() or self._in_fullscreen:
@@ -1854,7 +1945,7 @@ class MainWindow(QMainWindow):
                 ev_type = event.type()
                 if ev_type == QEvent.Type.KeyPress and isinstance(event, QKeyEvent):
                     if self._is_fullscreen_exit_key(event):
-                        self._exit_fullscreen()
+                        self._exit_fullscreen(reason="event_filter_key")
                         event.accept()
                         return True
                 elif ev_type in (
@@ -1902,11 +1993,10 @@ class MainWindow(QMainWindow):
             self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, ontop)
             if was_fullscreen:
                 self._in_fullscreen = True
-                if sys.platform.startswith("win"):
-                    self._set_qt_windows_fullscreen_border(True)
+                self._fullscreen_epoch += 1
+                self._fullscreen_entered_ts = time.monotonic()
+                self._fullscreen_reasserted = False
                 self.showFullScreen()
-                if sys.platform.startswith("win"):
-                    self._apply_windows_fullscreen_border_hint(True)
                 self._fullscreen_confirmed = bool(self.isFullScreen())
             elif was_maximized:
                 self.showMaximized()
