@@ -228,3 +228,56 @@ def test_adaptive_slow_video_overflow_proactive_and_replan_no_double_count():
     assert late_seg[0].plan.tempo == pytest.approx(1.40)
 
 
+def test_high_multiplier_user_speed_preserves_1x_rules_up_to_4x():
+    from livedub.dub.planner import SmoothSpeedController
+
+    # At 2.5x and 4.0x, relative audio bounds scale proportionally (1.40 * 2.5 = 3.50, 1.40 * 4.0 = 5.60)
+    cfg = PlannerConfig(
+        min_audio_speed=0.95,
+        max_audio_speed=1.40,
+        min_video_speed=0.80,
+        max_video_speed=1.50,
+        overflow_strategy="pause_video",
+        sync_tolerance=2.0,
+        inter_sentence_gap=0.22,
+        max_bridge_gap=6.0,
+    )
+    for spd in (2.5, 3.0, 4.0):
+        segs = [
+            _seg(1, 0.0, 6.0, 6.0),
+            _seg(2, 6.2, 12.2, 6.0),
+        ]
+        st = PlannerState()
+        plan_segments(segs, st, cfg, user_speed=spd)
+        assert segs[0].plan is not None and segs[1].plan is not None
+        assert segs[0].plan.tempo >= spd
+        assert segs[0].plan.tempo <= spd * 1.40 + 1e-6
+        assert segs[1].plan.hold == 0.0  # No fake holds caused by clamping audio to 1.40x/2.0x!
+
+    ctrl = SmoothSpeedController()
+    eff_floor, eff_max, base_pace = ctrl._effective_bounds(4.0, 0.95, 1.40)
+    assert eff_floor == pytest.approx(0.95)
+    assert base_pace == pytest.approx(4.0)
+    assert eff_max == pytest.approx(5.60)
+
+    # Lagging at 4.0x scales ramp rate and catch-up headroom proportionally
+    s0 = _seg(1, 0.0, 6.0, 6.0)
+    s1 = _seg(2, 6.2, 12.2, 6.0)
+    ctrl.reset(base_rate=4.0, min_audio_speed=eff_floor, max_audio_speed=eff_max)
+    r0 = ctrl.decide_chunk_start(
+        s0, [s1], 0.0, user_speed=4.0, min_audio_speed=0.95, max_audio_speed=1.40, max_drift_s=5.0
+    )
+    assert r0 == pytest.approx(4.0, abs=0.05)
+    h_r, lag_s, _, _ = ctrl.compute_horizon_rate(
+        s0, [s1], 24.0, 6.0, user_speed=4.0, min_audio_speed=0.95, max_audio_speed=1.40, max_drift_s=5.0
+    )
+    assert lag_s == pytest.approx(6.0, abs=0.05)
+    assert h_r > 4.8 and h_r <= 5.60
+    ctrl.update_mid_chunk_target(
+        s0, [s1], 24.0, 6.0, dt_s=0.25, user_speed=4.0, min_audio_speed=0.95, max_audio_speed=1.40, max_drift_s=5.0
+    )
+    stepped = ctrl.step_ramp(0.25, user_speed=4.0, min_audio_speed=0.95, max_audio_speed=1.40, lag_s=lag_s, max_drift_s=5.0)
+    assert stepped > 4.10
+
+
+

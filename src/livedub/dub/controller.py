@@ -230,8 +230,8 @@ class SyncController(QObject):
             spd_raw = float(self._mpv.speed or 1.0)
         except (TypeError, ValueError):
             spd_raw = 1.0
-        self._user_speed = max(0.25, spd_raw if math.isfinite(spd_raw) else 1.0)
-        self._speed_suspended = self._user_speed > 2.0
+        self._user_speed = max(0.25, min(4.0, spd_raw if math.isfinite(spd_raw) else 1.0))
+        self._speed_suspended = False
 
         self._set_state("loading")
         self._dub_player.set_volume(self._effective_dub_volume())
@@ -457,48 +457,54 @@ class SyncController(QObject):
                 self._dub_player.resume()
 
     def handle_user_speed_change(self, new_speed: float) -> None:
-        self._user_speed = max(0.25, float(new_speed))
+        try:
+            raw_spd = float(new_speed)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(raw_spd):
+            return
+        self._user_speed = max(0.25, min(4.0, raw_spd))
         if not self._active:
             return
-        if self._user_speed > 2.0 and not self._speed_suspended:
-            self._speed_suspended = True
-            self._dub_player.stop()
-            self._duck.configure(
-                self._cfg.player.volume,
-                self._cfg.dub.original_volume_during_speech,
-                self._cfg.dub.original_volume_otherwise,
-                dub_active=False,
+        # Keep dubbing and all 1x sync/buffering/ducking rules active across the full 0.25x..4.0x range.
+        self._speed_suspended = False
+        self._duck.configure(
+            self._cfg.player.volume,
+            self._cfg.dub.original_volume_during_speech,
+            self._cfg.dub.original_volume_otherwise,
+            dub_active=not self._pipeline.is_degraded,
+        )
+        self._sync_original_mute()
+        eff_floor, eff_max, base_pace = SmoothSpeedController._effective_bounds(
+            self._user_speed,
+            self._cfg.dub.min_audio_speed,
+            self._cfg.dub.max_audio_speed,
+        )
+        self._speed_ctrl.reset(
+            base_rate=base_pace,
+            min_audio_speed=eff_floor,
+            max_audio_speed=eff_max,
+        )
+        if self._active_seg is not None and not self._dub_player.is_idle:
+            seeded = self._speed_ctrl.seed_pace(
+                base_pace,
+                user_speed=self._user_speed,
+                min_audio_speed=self._cfg.dub.min_audio_speed,
+                max_audio_speed=self._cfg.dub.max_audio_speed,
             )
-            self._sync_original_mute()
-            self.toast_requested.emit("dub.speed_suspended")
-        elif self._user_speed <= 2.0 and self._speed_suspended:
-            self._speed_suspended = False
-            self._duck.configure(
-                self._cfg.player.volume,
-                self._cfg.dub.original_volume_during_speech,
-                self._cfg.dub.original_volume_otherwise,
-                dub_active=True,
-            )
-            self._sync_original_mute()
-            self._replan_remaining()
-            self._sync_active_clip_tempo(self._effective_media_pos())
-            self.toast_requested.emit("dub.speed_resumed")
-        elif not self._speed_suspended:
-            eff_floor, eff_max, base_pace = SmoothSpeedController._effective_bounds(
-                self._user_speed,
-                self._cfg.dub.min_audio_speed,
-                self._cfg.dub.max_audio_speed,
-            )
-            self._speed_ctrl.reset(
-                base_rate=base_pace,
-                min_audio_speed=eff_floor,
-                max_audio_speed=eff_max,
-            )
-            self._replan_remaining()
-            self._sync_active_clip_tempo(self._effective_media_pos())
-            if self._in_slow_zone and self._active_seg is None and not self._queue:
-                self._in_slow_zone = False
-                self._mpv.set_speed(self._user_speed)
+            if self._active_seg.plan is not None:
+                self._active_seg.plan.tempo = seeded
+            self._last_applied_tempo = seeded
+            self._last_applied_tempo_seg_id = self._active_seg.id
+            self._last_retarget_ts = 0.0
+            self._last_tempo_tick_ts = time.monotonic()
+            set_tempo_fn = getattr(self._dub_player, "set_tempo", None)
+            if callable(set_tempo_fn):
+                set_tempo_fn(seeded)
+        self._replan_remaining()
+        if self._in_slow_zone and self._active_seg is None and not self._queue:
+            self._in_slow_zone = False
+            self._mpv.set_speed(self._user_speed)
 
     def _clear_eof_state(self) -> None:
         self._eof_pending = False
@@ -759,13 +765,15 @@ class SyncController(QObject):
         ):
             # If an Error-Pool segment recovers mid-sentence well after English audio already started,
             # avoid talking late over it right now (seeking back later will clear _played_ids and play it).
+            spd_scale = max(1.0, self._user_speed)
             for s in newly_ready:
-                if s.src_start < eff_pos - 1.5 and s.src_end > eff_pos:
+                if s.src_start < eff_pos - 1.5 * spd_scale and s.src_end > eff_pos:
                     self._played_ids.add(s.id)
         self._replan_remaining(from_pos=eff_pos)
 
         # If waiting for chunk (startup or buffering) and we now have a playable clip in queue:
         if (self._waiting_for_startup or self._buffering) and self._queue:
+            spd_scale = max(1.0, self._user_speed)
             nxt = self._queue[0]
             has_earlier_in_progress = any(
                 s.status in ("pending", "translated")
@@ -775,7 +783,7 @@ class SyncController(QObject):
             )
             near_playhead = (
                 nxt.src_start <= self._timeline.barrier_position() + 0.5
-                or nxt.src_start <= eff_pos + max(15.0, float(self._cfg.dub.startup_window_seconds))
+                or nxt.src_start <= eff_pos + max(15.0, float(self._cfg.dub.startup_window_seconds)) * spd_scale
             )
             if not has_earlier_in_progress and near_playhead and not self._speed_suspended and not self._pipeline.is_degraded:
                 self._waiting_for_startup = False
@@ -785,7 +793,7 @@ class SyncController(QObject):
                 self.status_message.emit("Dubbing active")
                 if not self._user_paused:
                     self._mpv.play()
-                if self._dub_player.is_idle and nxt.src_start <= eff_pos + 1.0:
+                if self._dub_player.is_idle and nxt.src_start <= eff_pos + 1.0 * spd_scale:
                     self._pending_clip = None
                     self._pending_wait_since = None
                     self._start_clip(nxt)
@@ -817,7 +825,7 @@ class SyncController(QObject):
             self._mpv.play()
             if not self._speed_suspended and self._dub_player.is_idle and self._queue:
                 nxt = self._queue[0]
-                if nxt.src_start <= eff_pos + 1.0:
+                if nxt.src_start <= eff_pos + 1.0 * max(1.0, self._user_speed):
                     self._pending_clip = None
                     self._pending_wait_since = None
                     self._start_clip(nxt)
@@ -1039,7 +1047,17 @@ class SyncController(QObject):
                 self._start_clip(nxt)
 
         # 1. Underrun / Buffering hysteresis with Hard Synchronization Barrier
-        has_playable_ahead = bool(self._queue) and (self._queue[-1].src_end - media_pos) >= 2.0
+        spd_now = max(0.1, float(self._user_speed))
+        spd_scale = max(1.0, spd_now)
+        has_playable_ahead = bool(self._queue) and (self._queue[-1].src_end - media_pos) >= 2.0 * spd_scale
+        resume_need = max(
+            2.0,
+            min(
+                float(self._cfg.dub.resume_lookahead_seconds) * spd_scale,
+                float(self._cfg.dub.buffer_seconds) * 0.75,
+            ),
+        )
+        barrier_pad = 0.20 * spd_scale
         # Exit buffering OUTSIDE `if not forward_done:` so finishing the pipeline never deadlocks `_buffering=True`!
         dur_total = float(getattr(self._pipeline, "_duration", 0.0) or 0.0)
         if self._buffering:
@@ -1048,7 +1066,7 @@ class SyncController(QObject):
                 self.buffering_changed.emit(False)
             elif (
                 forward_done
-                or ahead >= float(self._cfg.dub.resume_lookahead_seconds)
+                or ahead >= resume_need
                 or has_playable_ahead
                 or (dur_total > 0.0 and barrier >= dur_total - 0.5)
             ):
@@ -1064,7 +1082,7 @@ class SyncController(QObject):
         if not forward_done and not self._eof_pending:
             if (
                 not has_playable_ahead
-                and media_pos >= barrier - 0.20
+                and media_pos >= barrier - barrier_pad
                 and (dur_total <= 0.0 or barrier < dur_total - 0.5)
             ):
                 self._buffering = True
@@ -1241,7 +1259,7 @@ class SyncController(QObject):
                             hold_thresh = self._effective_hold_threshold()
                             if (
                                 self._pending_wait_since is not None
-                                and (media_pos - self._pending_wait_since) > hold_thresh
+                                and ((media_pos - self._pending_wait_since) / spd_now) > hold_thresh
                                 and self._cfg.dub.overflow_strategy != "none"
                                 and not self._holding_video
                             ):
@@ -1278,7 +1296,7 @@ class SyncController(QObject):
                 self.caption_progress_changed.emit(prog)
 
         cur_tempo = self._active_seg.plan.tempo if (self._active_seg and self._active_seg.plan) else 1.0
-        cur_lag = max(0.0, media_pos - (self._active_seg.src_start if self._active_seg else media_pos))
+        cur_lag = max(0.0, (media_pos - (self._active_seg.src_start if self._active_seg else media_pos)) / spd_now)
         detail_key = (int(ahead) if math.isfinite(ahead) else -1, round(cur_tempo, 2), round(cur_lag, 1))
         if detail_key != self._last_detail_key:
             self._last_detail_key = detail_key

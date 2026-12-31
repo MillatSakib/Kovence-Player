@@ -1254,6 +1254,135 @@ def test_backward_mid_clip_seek_plays_proportional_slice_at_natural_speed(tmp_pa
     assert 1 in ctrl._played_ids
 
 
+def test_high_speed_dubbing_2_5x_and_4x_keeps_dub_active_muted_and_buffers(tmp_path: Path):
+    """At 2.5x..4.0x, dubbing must stay active (never suspend to English) and follow 1x buffering/tempo rules."""
+    import pytest
+    from unittest.mock import MagicMock
+    from PySide6.QtCore import QCoreApplication
+    from livedub.config import AppConfig
+    from livedub.dub.controller import SyncController
+    from livedub.dub.timeline import ClipPlan, DubSegment, DubTimeline
+    from livedub.player.dub_audio_player import DubAudioPlayer
+
+    _ = QCoreApplication.instance() or QCoreApplication([])
+
+    # 1. DubAudioPlayer clamps up to 8.0x (not 2.5x) so 4.0x + catch-up headroom works cleanly
+    fake_mpv_inst = MagicMock()
+    dap = DubAudioPlayer()
+    dap._mpv = fake_mpv_inst
+    clip = tmp_path / "hi.mp3"
+    clip.write_bytes(b"audio")
+    dap.play(1, clip, tempo=4.0, volume=100)
+    assert fake_mpv_inst.speed == pytest.approx(4.0)
+    dap.set_tempo(5.6)
+    assert fake_mpv_inst.speed == pytest.approx(5.6)
+    dap.set_tempo(9.5)
+    assert fake_mpv_inst.speed == pytest.approx(8.0)
+
+    # 2. SyncController never suspends at 2.5x or 4.0x, keeps English ducked, updates active tempo immediately,
+    #    and buffers/pauses video when dub audio is not ready ahead.
+    cfg = AppConfig()
+    cfg.dub.enabled = True
+    cfg.dub.original_volume_during_speech = 0
+    cfg.dub.original_volume_otherwise = 0
+    cfg.dub.min_audio_speed = 0.95
+    cfg.dub.max_audio_speed = 1.40
+    cfg.dub.resume_lookahead_seconds = 8
+    cfg.dub.buffer_seconds = 90
+
+    mpv = _FakeMpv()
+    mpv.speed = 4.0
+    mpv.is_paused = False
+    mpv.time_pos = 10.0
+
+    class _TempoDubPlayer(_FakeDubPlayer):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tempos: list[float] = []
+
+        def set_tempo(self, t: float) -> None:
+            self.tempos.append(t)
+
+    dub_player = _TempoDubPlayer()
+    duck = MagicMock()
+    timeline = DubTimeline()
+    timeline._window_start = 0.0
+    timeline._asr_until = 60.0
+    timeline._ready_until = 60.0
+    pipeline = MagicMock()
+    pipeline.generation = 1
+    pipeline.is_degraded = False
+    pipeline._duration = 120.0
+
+    s1 = DubSegment(
+        id=1, src_start=8.0, src_end=16.0, src_text="Hello world.", dst_text="হ্যালো ওয়ার্ল্ড।",
+        clip_path=clip, clip_duration=8.0, status="ready", plan=ClipPlan(start=8.0, tempo=1.0),
+    )
+    s2 = DubSegment(
+        id=2, src_start=16.5, src_end=24.5, src_text="Next sentence.", dst_text="পরের বাক্য।",
+        clip_path=clip, clip_duration=8.0, status="ready",
+    )
+    timeline.add_segments([s1, s2])
+
+    ctrl = SyncController(cfg, mpv, dub_player, duck, timeline, pipeline)
+    toasts: list[str] = []
+    ctrl.toast_requested.connect(toasts.append)
+
+    # Starting directly at 4.0x must NOT suspend dubbing or unmute original audio
+    ctrl.start_for_media("v.mp4", 120.0, 10.0, 0)
+    assert ctrl._speed_suspended is False
+    assert ctrl._user_speed == pytest.approx(4.0)
+    assert duck.configure.call_args.kwargs["dub_active"] is True
+    assert mpv.muted is True
+
+    # Live switching 1.0x -> 2.5x -> 4.0x mid-sentence must keep dub active & immediately snap active clip tempo
+    ctrl._waiting_for_startup = False
+    ctrl._active_seg = s1
+    dub_player.is_idle = False
+    dub_player.stop = MagicMock()
+    ctrl.handle_user_speed_change(1.0)
+    ctrl.handle_user_speed_change(2.5)
+    assert ctrl._speed_suspended is False
+    assert dub_player.stop.call_count == 0
+    assert dub_player.tempos[-1] == pytest.approx(2.5)
+    assert "dub.speed_suspended" not in toasts
+    assert duck.configure.call_args.kwargs["dub_active"] is True
+
+    ctrl.handle_user_speed_change(4.0)
+    assert ctrl._speed_suspended is False
+    assert dub_player.tempos[-1] == pytest.approx(4.0)
+    assert s1.plan is not None and s1.plan.tempo == pytest.approx(4.0)
+    assert mpv.muted is True
+
+    # When dub audio isn't ready at 4.0x, video pauses and buffers just like 1.0x (barrier_pad = 0.80s)
+    timeline._ready_until = 10.5
+    timeline._asr_until = 10.5
+    ctrl._queue = []
+    ctrl._active_seg = None
+    dub_player.is_idle = True
+    mpv.time_pos = 10.0
+    mpv.is_paused = False
+    ctrl._on_tick()
+    assert ctrl._buffering is True
+    assert mpv.is_paused is True
+
+    # Ahead = 20.0s (< 8 * 4 = 32.0s media lookahead) stays buffering; >= 32.0s resumes playback
+    timeline._ready_until = 30.0
+    timeline._asr_until = 30.0
+    ctrl._on_tick()
+    assert ctrl._buffering is True
+    timeline._ready_until = 43.0
+    timeline._asr_until = 43.0
+    ctrl._on_tick()
+    assert ctrl._buffering is False
+    assert mpv.is_paused is False
+
+    # EOF with remaining dub clip at 4.0x still waits just like 1.0x
+    dub_player.is_idle = False
+    assert ctrl.handle_eof() is True
+
+
+
 
 
 

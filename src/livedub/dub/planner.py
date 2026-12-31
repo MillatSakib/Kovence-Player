@@ -304,8 +304,9 @@ class SmoothSpeedController:
         spd = max(0.25, float(user_speed) if math.isfinite(float(user_speed)) else 1.0)
         min_a = max(0.50, min(1.00, float(min_audio_speed)))
         max_a = max(1.00, float(max_audio_speed))
-        # When watching faster than 1.0x, allow catch-up headroom above user_speed (capped at 2.0x).
-        eff_max = min(2.00, max(max_a, spd * 1.25)) if spd > 1.0 else max_a
+        # Scale catch-up headroom proportionally with user_speed (e.g. 1.40x at 1x -> 3.50x at 2.5x,
+        # 5.60x at 4.0x, capped at DubAudioPlayer's 8.0x ceiling) so higher speeds preserve 1x rules.
+        eff_max = min(8.00, max(max_a, spd * max_a)) if spd > 1.0 else max_a
         eff_floor = max(0.50, spd) if spd < min_a else min_a
         base_pace = _clamp_f(spd, eff_floor, eff_max)
         return eff_floor, eff_max, base_pace
@@ -467,6 +468,7 @@ class SmoothSpeedController:
         lag_rate = self._dual_regime_lag_rate(lag_s, drift_limit, base_pace, max_a)
         rate = max(bottleneck, lag_rate) if lag_s > self.LAG_IN_DEADBAND_RATIO * drift_limit else bottleneck
 
+        scale = max(1.0, spd)
         # Protect ultra-short words (< 0.9s) from abrupt speedup unless past 70% of drift budget
         if (
             rem_audio_s is None
@@ -474,10 +476,10 @@ class SmoothSpeedController:
             and lag_s < drift_limit * 0.7
             and len(horizon) == 1
         ):
-            rate = min(rate, base_pace + 0.12)
+            rate = min(rate, base_pace + 0.12 * scale)
 
         rate = _clamp_f(rate, eff_floor, max_a)
-        if abs(rate - base_pace) < 0.025 and lag_s < drift_limit * 0.5:
+        if abs(rate - base_pace) < 0.025 * scale and lag_s < drift_limit * 0.5:
             rate = base_pace
         return round(rate, 4), lag_s, lead_s, projected_early_s
 
@@ -523,6 +525,7 @@ class SmoothSpeedController:
         )
         self._lead_accel_down = is_ahead_or_early
 
+        scale = max(1.0, spd)
         chosen = horizon_rate
         next_target = horizon_rate
         if self._has_active_pace and not speed_changed:
@@ -532,7 +535,11 @@ class SmoothSpeedController:
                 else 0.0
             )
             is_real_pause = gap_wall >= self.SILENCE_GAP_MIN_S
-            extra_step = (gap_wall - self.SILENCE_GAP_MIN_S) * self.SILENCE_DECAY_PER_S if is_real_pause else 0.0
+            extra_step = (
+                (gap_wall - self.SILENCE_GAP_MIN_S) * self.SILENCE_DECAY_PER_S * scale
+                if is_real_pause
+                else 0.0
+            )
             recalibrating = lag_s > drift_limit
 
             # Decay accumulated drift integrator cleanly across real pauses or when ahead.
@@ -541,10 +548,10 @@ class SmoothSpeedController:
             elif is_real_pause:
                 self._lag_integrator = max(0.0, self._lag_integrator - (gap_wall - 0.5) * 0.12)
 
-            max_up = (self.MAX_RECAL_BOUNDARY_STEP_UP if recalibrating else self.MAX_BOUNDARY_STEP_UP) + extra_step
+            max_up = (self.MAX_RECAL_BOUNDARY_STEP_UP if recalibrating else self.MAX_BOUNDARY_STEP_UP) * scale + extra_step
             max_down = (
                 self.MAX_LEAD_BOUNDARY_STEP_DOWN if is_ahead_or_early else self.MAX_BOUNDARY_STEP_DOWN
-            ) + extra_step
+            ) * scale + extra_step
 
             if is_real_pause or is_ahead_or_early or recalibrating:
                 next_target = horizon_rate
@@ -564,10 +571,10 @@ class SmoothSpeedController:
                 chosen = next_target
         elif not self._has_active_pace and lag_s <= drift_limit:
             # First clip after start/seek starts gently near base_pace rather than jumping aggressively.
-            chosen = _clamp_f(horizon_rate, eff_floor, min(max_a, base_pace + 0.12))
+            chosen = _clamp_f(horizon_rate, eff_floor, min(max_a, base_pace + 0.12 * scale))
 
         chosen = round(_clamp_f(chosen, eff_floor, max_a), 4)
-        if abs(chosen - base_pace) < 0.025 and lag_s < drift_limit * 0.5:
+        if abs(chosen - base_pace) < 0.025 * scale and lag_s < drift_limit * 0.5:
             chosen = round(base_pace, 4)
 
         self._has_active_pace = True
@@ -632,7 +639,8 @@ class SmoothSpeedController:
         if in_tail and not recalibrating and (not is_ahead_or_early or horizon_rate >= self._target_rate):
             return round(self._target_rate, 4), lag_s
 
-        if abs(horizon_rate - self._target_rate) < self.MID_CHUNK_DEADBAND and not recalibrating:
+        scale = max(1.0, float(user_speed))
+        if abs(horizon_rate - self._target_rate) < self.MID_CHUNK_DEADBAND * scale and not recalibrating:
             return round(self._target_rate, 4), lag_s
 
         if recalibrating:
@@ -643,8 +651,8 @@ class SmoothSpeedController:
             blended = self._target_rate * (1.0 - self.MID_CHUNK_EMA_ALPHA) + horizon_rate * self.MID_CHUNK_EMA_ALPHA
             blended = _clamp_f(
                 blended,
-                self._chunk_start_rate - self.MID_CHUNK_MAX_DEVIATION,
-                self._chunk_start_rate + self.MID_CHUNK_MAX_DEVIATION,
+                self._chunk_start_rate - self.MID_CHUNK_MAX_DEVIATION * scale,
+                self._chunk_start_rate + self.MID_CHUNK_MAX_DEVIATION * scale,
             )
 
         self._target_rate = round(_clamp_f(blended, eff_floor, max_a), 4)
@@ -671,9 +679,10 @@ class SmoothSpeedController:
             self._current_rate = round(cur, 4)
             return self._current_rate
 
+        scale = max(1.0, float(user_speed))
         safe_dt = min(float(dt_s), 0.25)
         diff = tgt - cur
-        if abs(diff) <= 0.002:
+        if abs(diff) <= 0.002 * scale:
             self._current_rate = round(tgt, 4)
             return self._current_rate
 
@@ -685,11 +694,11 @@ class SmoothSpeedController:
                 ) * w
             else:
                 ramp_up = self.RAMP_UP_CALM_PER_S
-            step = min(diff, ramp_up * safe_dt, 0.06)
+            step = min(diff, ramp_up * scale * safe_dt, 0.06 * scale)
             nxt = cur + step
         else:
             ramp_down = self.RAMP_DOWN_LEAD_PER_S if self._lead_accel_down else self.RAMP_DOWN_CALM_PER_S
-            step = max(diff, -ramp_down * safe_dt, -0.06)
+            step = max(diff, -ramp_down * scale * safe_dt, -0.06 * scale)
             nxt = cur + step
 
         self._current_rate = round(_clamp_f(nxt, eff_floor, max_a), 4)
@@ -933,7 +942,12 @@ def plan_segments(
     (wall-clock seconds at the current playback speed).
     """
     spd = max(0.1, float(user_speed))
-    max_audio_speed = max(1.0, float(cfg.max_audio_speed))
+    base_max_audio_speed = max(1.0, float(cfg.max_audio_speed))
+    max_audio_speed = (
+        min(8.0, max(base_max_audio_speed, spd * base_max_audio_speed))
+        if spd > 1.0
+        else base_max_audio_speed
+    )
     min_audio_speed = max(0.5, min(1.0, float(cfg.min_audio_speed)))
     min_video_speed = max(0.1, min(1.0, float(cfg.min_video_speed)))
     max_video_speed = max(1.0, float(cfg.max_video_speed))

@@ -313,7 +313,7 @@ class DubAudioPlayer(QObject):
         except (TypeError, ValueError):
             f_tempo = 1.0
         safe_tempo = f_tempo if math.isfinite(f_tempo) else 1.0
-        clamped_tempo = max(0.5, min(2.5, safe_tempo))
+        clamped_tempo = max(0.5, min(8.0, safe_tempo))
         try:
             raw_off = float(start_offset_s)
         except (TypeError, ValueError):
@@ -378,7 +378,7 @@ class DubAudioPlayer(QObject):
             return
         if not math.isfinite(f_tempo):
             return
-        clamped = max(0.5, min(2.5, f_tempo))
+        clamped = max(0.5, min(8.0, f_tempo))
         with self._lock:
             if self._is_idle or self._mpv is None or abs(self._active_tempo - clamped) <= 0.010:
                 return
